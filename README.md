@@ -9,6 +9,7 @@
 3. 策略 `-r 1+s:4`：在 ClientHello 的 SNI 偏移处切出 4 个 TLS 记录，让中间设备拼不出完整 SNI；
 4. `dns-sync.sh` 开机把域名钉定写入 AdGuardHome 的 DNS 重写，避免被解析到已被黑洞的节点。
 
+
 ## 实测可用范围
 
 | 域名 | 状态 |
@@ -20,7 +21,6 @@
 | codeload.github.com | ✅ |
 | github.githubassets.com | ✅ |
 | gist.github.com | ❌ 被按 SNI 单独拦截，页面打不开；内容可走 `gist.githubusercontent.com` 或 `api.github.com/gists` |
-| Google / YouTube | ❌ 整个 IP 段被黑洞，客户端手段无解 |
 
 ## 安装
 
@@ -39,7 +39,7 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.2.
 
 - `ARGS`：ciadpi 参数。默认 `-r 1+s:4`（稳）。想更激进可换 `-s 1+s -f 1+s -t 8`（分片+假包，速度略快但高频使用更容易触发临时限速）。
 - `PIN_LIST`：域名=IP 的钉定表。
-- `AGH_USER` / `AGH_PASS`：AdGuardHome 管理页账号密码（默认 `root:root`）。
+
 
 改完重启模块或重启手机。
 
@@ -72,6 +72,9 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.github
 - **别连续快速刷同一个 GitHub 链接几十次**，会触发链路层临时封锁，几分钟自愈。
 - GitHub 的前端 IP（20.205.243.166 / 57.155.223.240）会轮流被临时封锁，DNS 或 `rotate.sh` 换一下即可。
 - 模块只接管 TCP 443，QUIC（UDP 443）本来就已被系统 REJECT，无需处理。
+- 模块是根据自己手机和网络环境做的，效果自测。
+- 可搭配https://github.com/521xueweihan/GitHub520。
+  
 
 ## 卸载
 
