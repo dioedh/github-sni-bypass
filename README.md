@@ -72,9 +72,8 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.github
 - **别连续快速刷同一个 GitHub 链接几十次**，会触发链路层临时封锁，几分钟自愈。
 - GitHub 的前端 IP（20.205.243.166 / 57.155.223.240）会轮流被临时封锁，DNS 或 `rotate.sh` 换一下即可。
 - 模块只接管 TCP 443，QUIC（UDP 443）本来就已被系统 REJECT，无需处理。
-- - 可搭配https://github.com/521xueweihan/GitHub520使用。
-- 模块是根据自己手机和网络环境做的，效果自测。
 - 可搭配https://github.com/521xueweihan/GitHub520使用。
+- 模块是根据自己手机和网络环境做的，效果自测。
   
 
 ## 卸载
