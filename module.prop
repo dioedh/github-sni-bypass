@@ -1,6 +1,6 @@
 id=github-sni-bypass
 name=GitHub SNI Bypass (ciadpi)
-version=v1.2
-versionCode=3
-author=doubao
-description=本机 ciadpi 透明代理 + iptables 443 重定向 + AdGuardHome DNS 钉定。策略：TLS 记录分片 1+s:4（ClientHello 切 4 段），绕过 GitHub 的 SNI 阻断。可用：github.com / api / raw / codeload / avatars。不占 VPN 槽、不做 MITM、不装证书。gist.github.com 被按 SNI 单独拦截，页面不可用（内容可走 raw 或 api）。
+version=v1.3
+versionCode=4
+author=Delete&
+description=v1.3 新增哨兵：定时自检 GitHub 连通性，代理或规则丢失自动修复，连续失败自动换节点。本机 ciadpi 透明代理 + iptables 443 重定向 + AdGuardHome DNS 钉定，策略 TLS 记录分片 1+s:4。可用：github.com / api / raw / codeload / avatars。不占 VPN 槽、不做 MITM、不装证书。
