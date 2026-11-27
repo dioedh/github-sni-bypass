@@ -47,3 +47,9 @@ log "iptables: 443 -> $CIPORT ready"
 
 # 后台同步 DNS 钉定（AGH 可能还没起来，脚本内部会重试）
 sh "$MODDIR/dns-sync.sh" >> "$LOG" 2>&1 &
+
+# 启动哨兵；GHSNI_NO_SENTINEL 由哨兵自己重跑 service.sh 时设置，避免递归拉起
+if [ -z "$GHSNI_NO_SENTINEL" ]; then
+  sh "$MODDIR/sentinel.sh" >> "$LOG" 2>&1 &
+  log "sentinel spawned"
+fi

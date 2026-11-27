@@ -1,8 +1,17 @@
 #!/system/bin/sh
-# 卸载时撤干净：停进程、删 iptables 规则、删除本模块写入的 DNS 重写
+# 卸载时撤干净：停进程、停哨兵、删 iptables 规则、删除本模块写入的 DNS 重写
 MODDIR=${0%/*}
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 CIPORT=${CIPORT:-1081}
+
+# 先停哨兵，否则它会把服务重新拉起来
+if [ -f /data/local/tmp/ghsni-st.pid ]; then
+  kill -9 "$(cat /data/local/tmp/ghsni-st.pid)" 2>/dev/null
+  rm -f /data/local/tmp/ghsni-st.pid
+fi
+for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/sentinel.sh/ && !/awk/ {print $1}'); do
+  kill -9 "$p" 2>/dev/null
+done
 
 if [ -f /data/local/tmp/ciadpi.pid ]; then
   kill -9 "$(cat /data/local/tmp/ciadpi.pid)" 2>/dev/null

@@ -1,13 +1,11 @@
 # bin/ciadpi
 
-本目录不存放二进制（arm64 可执行文件约 143 KB），避免仓库里塞大文件。
+本目录不放二进制（仓库里只保留说明），安装包 `github-sni-bypass-v1.3.zip` 里已内含 arm64 版 `ciadpi`。
 
-两种取得方式：
-
-1. 从 Release 里的 `github-sni-bypass-v1.2.zip` 解压，把里面的 `bin/ciadpi` 拷回来；
-2. 自行编译 [hufrea/byedpi](https://github.com/hufrea/byedpi)：
+自己构建的话：
 
 ```sh
+git clone https://github.com/hufrea/byedpi && cd byedpi
 AARCH64_CC=aarch64-linux-gnu-gcc make
 # 产物即 ciadpi，拷到本目录并 chmod 755
 ```
