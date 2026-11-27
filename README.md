@@ -53,7 +53,6 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.3.
 
 - `ARGS`：ciadpi 参数。默认 `-r 1+s:4`（稳）。想更激进可换 `-s 1+s -f 1+s -t 8`（分片+假包，速度略快但高频使用更容易触发临时限速）。
 - `PIN_LIST`：域名=IP 的钉定表。
-- `AGH_USER` / `AGH_PASS`：AdGuardHome 管理页账号密码（默认 `root:root`）。
 - `ST_INTERVAL` / `ST_FAILS` / `ST_URL`：哨兵参数。
 
 改完重启模块或重启手机。
@@ -88,6 +87,8 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.github
 - **别连续快速刷同一个 GitHub 链接几十次**，会触发链路层临时封锁，几分钟自愈。
 - GitHub 的前端 IP（20.205.243.166 / 57.155.223.240）会轮流被临时封锁，哨兵会自动换节点，也可以手动 `rotate.sh auto`。
 - 模块只接管 TCP 443，QUIC（UDP 443）本来就已被系统 REJECT，无需处理。
+- 可搭配AdGuardHome使用，https://github.com/521xueweihan/GitHub520 ，不要开ipv6解析，拦截模式不要开强力模式！！！！！
+- 模块是以本人手机测试为准的，安装后效果自测。
 
 ## 卸载
 
