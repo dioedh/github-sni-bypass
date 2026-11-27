@@ -17,6 +17,18 @@ fi
 echo "=== 重定向规则 ==="
 iptables -t nat -S OUTPUT | grep -- "--dport 443" || echo "缺失"
 
+echo "=== 哨兵 ==="
+if [ -f /data/local/tmp/ghsni-st.pid ]; then
+  p=$(cat /data/local/tmp/ghsni-st.pid 2>/dev/null)
+  if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+    echo "运行中 pid=$p interval=${ST_INTERVAL:-3600}s 阈值=${ST_FAILS:-3} 次"
+  else
+    echo "未运行（pid 文件残留，重启模块会重新拉起）"
+  fi
+else
+  echo "未运行"
+fi
+
 echo "=== DNS 钉定 ==="
 YAML=/data/adb/agh/bin/AdGuardHome.yaml
 PORT=$(sed -n '/^http:/,/^[a-z]/p' "$YAML" 2>/dev/null | grep -m1 'address:' | sed -E 's#.*:([0-9]+).*#\1#')
@@ -30,3 +42,6 @@ fi
 
 echo "=== 最近日志 ==="
 tail -8 /data/adb/ghsni.log 2>/dev/null
+
+echo "=== 哨兵记录 ==="
+grep '\[st\]' /data/adb/ghsni.log 2>/dev/null | tail -4
