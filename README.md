@@ -1,4 +1,6 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.2
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.3
+
+作者：Delete&
 
 在手机本地跑 [byedpi/ciadpi](https://github.com/hufrea/byedpi) 的透明代理，用 **TLS 记录分片** 绕过针对 `github.com` 的 SNI 阻断。不占 VPN 槽、不做 MITM、不装任何证书。
 
@@ -7,8 +9,20 @@
 1. `ciadpi` 监听 `127.0.0.1:1081`（透明代理模式，`-E`）；
 2. `iptables` 把出站 TCP 443 重定向到 1081（`uid 0` 例外，防止代理自己的上游连接死循环）；
 3. 策略 `-r 1+s:4`：在 ClientHello 的 SNI 偏移处切出 4 个 TLS 记录，让中间设备拼不出完整 SNI；
-4. `dns-sync.sh` 开机把域名钉定写入 AdGuardHome 的 DNS 重写，避免被解析到已被黑洞的节点。
+4. `dns-sync.sh` 开机把域名钉定写入 AdGuardHome 的 DNS 重写，避免被解析到已被黑洞的节点；
+5. `sentinel.sh` 定时自检（v1.3）。
 
+## v1.3 新增：哨兵
+
+`sentinel.sh` 每 `ST_INTERVAL` 秒（默认 3600）做一次检查：
+
+- **代理进程或 443 规则丢了** → 自动重跑 `service.sh` 拉起；
+- **探测失败**（以 `uid 2000` 请求 `raw.githubusercontent.com`，返回非 2xx/3xx）→ 累计计数；
+- **连续 `ST_FAILS` 次（默认 3）失败** → 自动执行 `rotate.sh auto` 换节点，10 秒后复测并写日志。
+
+日志在 `/data/adb/ghsni.log`，带 `[st]` 前缀。哨兵是单实例的，pid 在 `/data/local/tmp/ghsni-st.pid`。
+
+调参（`config.conf`）：`ST_INTERVAL=3600`、`ST_FAILS=3`、`ST_URL="https://raw.githubusercontent.com/"`。想快速验证改成 `ST_INTERVAL=300`。
 
 ## 实测可用范围
 
@@ -21,13 +35,13 @@
 | codeload.github.com | ✅ |
 | github.githubassets.com | ✅ |
 | gist.github.com | ❌ 被按 SNI 单独拦截，页面打不开；内容可走 `gist.githubusercontent.com` 或 `api.github.com/gists` |
+| Google / YouTube | ❌ 整个 IP 段被黑洞，客户端手段无解 |
 
 ## 安装
 
 ```sh
-# 把 zip 推到手机后
-adb push github-sni-bypass-v1.2.zip /data/local/tmp/
-adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.2.zip"
+adb push github-sni-bypass-v1.3.zip /data/local/tmp/
+adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.3.zip"
 # 或者直接在 Magisk App → 模块 → 从本地安装 选择该 zip
 ```
 
@@ -39,7 +53,8 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.2.
 
 - `ARGS`：ciadpi 参数。默认 `-r 1+s:4`（稳）。想更激进可换 `-s 1+s -f 1+s -t 8`（分片+假包，速度略快但高频使用更容易触发临时限速）。
 - `PIN_LIST`：域名=IP 的钉定表。
-
+- `AGH_USER` / `AGH_PASS`：AdGuardHome 管理页账号密码（默认 `root:root`）。
+- `ST_INTERVAL` / `ST_FAILS` / `ST_URL`：哨兵参数。
 
 改完重启模块或重启手机。
 
@@ -63,6 +78,7 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.github
 
 - 日志：`/data/adb/ghsni.log`
 - 代理是否在跑：`pidof ciadpi`
+- 哨兵是否在跑：`cat /data/local/tmp/ghsni-st.pid`，再 `kill -0 <pid>`
 - 规则是否在：`iptables -t nat -S OUTPUT | grep 443`
 - 验证（必须以非 root 身份，root 会绕过重定向）：
   `adb shell su 2000 -c "curl -s -o /dev/null -w '%{http_code}\n' https://api.github.com/"`
@@ -70,12 +86,14 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.github
 ## 注意
 
 - **别连续快速刷同一个 GitHub 链接几十次**，会触发链路层临时封锁，几分钟自愈。
-- GitHub 的前端 IP（20.205.243.166 / 57.155.223.240）会轮流被临时封锁，DNS 或 `rotate.sh` 换一下即可。
+- GitHub 的前端 IP（20.205.243.166 / 57.155.223.240）会轮流被临时封锁，哨兵会自动换节点，也可以手动 `rotate.sh auto`。
 - 模块只接管 TCP 443，QUIC（UDP 443）本来就已被系统 REJECT，无需处理。
-- 可搭配adgurdhome模块使用，https://github.com/521xueweihan/GitHub520 ，模块不要开ipv6解析，拦截模式一定不要开强力模式!!!!!强力模式一开就上不了GitHub了。
-- 模块是根据自己手机和网络环境做的，效果自测。
-  
 
 ## 卸载
 
-Magisk 里删除模块即可，`uninstall.sh` 会自动：杀掉 ciadpi、删掉 iptables 443 规则、删除本模块写入的 AGH 重写、清理日志。
+Magisk 里删除模块即可，`uninstall.sh` 会自动：停哨兵、杀掉 ciadpi、删掉 iptables 443 规则、删除本模块写入的 AGH 重写、清理日志。
+
+## 版本
+
+- v1.2：DNS 钉定修正（按候选 IP 逐个删除再 add，避免重复项堆积）
+- v1.3：新增哨兵，自动修复进程/规则丢失、连续失败自动换节点
