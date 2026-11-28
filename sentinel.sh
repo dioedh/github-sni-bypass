@@ -111,21 +111,62 @@ pincheck() {
 }
 
 fails=0
+# v1.5.3：轮换失败的连续次数，用于 10/30/60 分钟退避；long_wait 用来跨过冷却上限
+rot_fails=0
+long_wait=0
 # v1.4.7：失败到阈值时先重拉一次代理（ciadpi 进程在但转发卡死的情况换节点治不好），
 # 这个标记保证「重启」只做一次，重启后还失败才换节点
 restarted=0
 # v1.4.7：主目标连续靠兜底通过的轮数
 viafb_streak=0
 
-# v1.4.3：钉定校验与 github.com 复检按 ST_PINCHECK_EVERY 独立走（默认 15 分钟），
-# 探测本身仍按 ST_INTERVAL。github.com 从「彻底不通」到被换掉的窗口从近 1 小时缩到 15 分钟。
-PIN_EVERY=${ST_PINCHECK_EVERY:-900}
+# v1.4.3：钉定校验与 github.com 复检独立于探测节奏。
+# v1.5.3：改成自适应——正常时用 ST_PINCHECK_EVERY_OK（默认 1 小时），
+# 出现失败/轮换失败就收紧到 ST_PINCHECK_EVERY（默认 5 分钟）。
+# 依据：限速是按请求密度触发的，每 15 分钟一轮复检本身就在给自己加负载。
+PIN_OK=${ST_PINCHECK_EVERY_OK:-3600}
+PIN_FAIL=${ST_PINCHECK_EVERY:-300}
+PIN_EVERY=$PIN_OK
 now=$(date +%s)
 # 开机 45 秒先校验一次：那会儿网络刚起来，钉定的死节点不该撑到第一轮探测
 next_pin=$((now + 45))
-log "钉定校验间隔 ${PIN_EVERY}s（0 = 跟着探测走）"
+log "钉定校验间隔：正常 ${PIN_OK}s / 失败后 ${PIN_FAIL}s（0 = 跟着探测走）"
+
+pin_tighten() {
+  [ "$PIN_FAIL" = "0" ] && return 0
+  [ "$PIN_EVERY" = "$PIN_FAIL" ] && return 0
+  PIN_EVERY=$PIN_FAIL
+  next_pin=$(( $(date +%s) + PIN_FAIL ))
+  log "钉定校验收紧到 ${PIN_FAIL}s"
+}
+pin_relax() {
+  [ "$PIN_EVERY" = "$PIN_OK" ] && return 0
+  PIN_EVERY=$PIN_OK
+  next_pin=$(( $(date +%s) + PIN_OK ))
+  log "钉定校验放宽回 ${PIN_OK}s"
+}
+
+# v1.5.4：进程/规则存活巡检。原来这段只在「整轮探测之后」跑一次，默认
+# ST_INTERVAL=3600 时 ciadpi 挂掉最长要等一小时才被发现、才被拉回来（实测杀进程后
+# 200 秒无恢复）。现在挂进 tick，分片睡眠每 60 秒一片就查一次。
+# 重拉本身带冷却（ST_REVIVE_COOLDOWN），避免服务起不来时每分钟反复重拉。
+REVIVE_COOL=${ST_REVIVE_COOLDOWN:-120}
+revive_at=0
+revive_guard() {
+  [ -z "$(pidof ciadpi)" ] || ! rules_ok || return 0
+  now=$(date +%s)
+  [ "$now" -lt "${revive_at:-0}" ] 2>/dev/null && return 0
+  log "巡检：代理进程或重定向规则缺失，重拉 service.sh"
+  GHSNI_NO_SENTINEL=1 sh "$MODDIR/service.sh" >> "$LOG" 2>&1
+  rc=$?
+  [ "$rc" = "3" ] && log "重拉被互斥锁挡住（另一个 service.sh 正在跑）"
+  revive_at=$((now + REVIVE_COOL))
+  return 0
+}
 
 tick() {
+  # 每分钟必做：进程与规则活着没有（v1.5.4，不再依赖整轮间隔）
+  revive_guard
   [ "$PIN_EVERY" = "0" ] && return 0
   now=$(date +%s)
   [ "$now" -lt "$next_pin" ] 2>/dev/null && return 0
@@ -159,6 +200,12 @@ while true; do
   else
     wait_s=$INTERVAL
   fi
+  # v1.5.3：轮换失败的长退避（10/30/60 分钟）不能被冷却的 180s 上限截断
+  if [ "${long_wait:-0}" -gt "$wait_s" ] 2>/dev/null; then
+    wait_s=$long_wait
+    log "长退避：${wait_s}s 后再试"
+  fi
+  long_wait=0
   # 分片睡（每片最多 60 秒），片与片之间检查钉定校验是否到期
   slept=0
   while [ "$slept" -lt "$wait_s" ]; do
@@ -187,6 +234,8 @@ while true; do
   if [ "$code" = "000" ] && throttle_like "$time"; then
     pr_set cooldown_until $(( $(date +%s) + 120 ))
     log "探测返回 000 且耗时 ${time}s（3 秒级 RST 特征）→ 判为链路限速，进 120s 冷却，不换节点"
+    # v1.5.3：限速也是一种故障信号，把钉定校验收紧，尽早发现被连带打死的钉定
+    pin_tighten
     fails=0
     continue
   fi
@@ -211,9 +260,12 @@ while true; do
     if [ "$MIN_KBPS" != "0" ] && [ "$viafb" != "1" ] && awk -v r="$rate" -v m="$MIN_KBPS" 'BEGIN{exit !(r+0 < m+0)}'; then
       fails=$((fails+1))
       log "探测通过但速度过慢 http=$code ${rate}KB/s < ${MIN_KBPS}KB/s（连续第 $fails 次）"
+      pin_tighten
     else
       if [ "$fails" -gt 0 ]; then log "已恢复 http=$code ${rate}KB/s，失败计数清零"; fi
       fails=0
+      # v1.5.3：这一轮通了，钉定校验放回正常节奏
+      pin_relax
       # v1.3.7：探测成功就刷新冷却
       # v1.4.8：探测只测了 raw 一个域，不能拿它当「钉定全部可用」的结论，
       # 所以单独记 probe_ok；verify 只认自己写的 cache_ok，免得钉定校验被跳过
@@ -232,6 +284,7 @@ while true; do
     fails=$((fails+1))
     viafb_streak=0
     log "探测失败 http=$code ${rate}KB/s（连续第 $fails 次）"
+    pin_tighten
   fi
 
   if [ "$fails" -ge "$THRESHOLD" ]; then
@@ -259,9 +312,28 @@ while true; do
     # rotate 自身受冷却拦截时会直接返回；这里先清冷却，保证阈值到了真的会换节点
     pr_set cooldown_until 0
     sh "$MODDIR/rotate.sh" auto >> "$LOG" 2>&1
+    rot_rc=$?
     sleep 10
     set -- $(probe)
     log "轮换后复测 http=$1 ${2}B/$3s"
+    if [ "$rot_rc" != "0" ]; then
+      # v1.5.3：候选全不可用（限速期）时不再干等下一个探测周期，按 10/30/60 分钟退避重试
+      rot_fails=$((rot_fails + 1))
+      case "$rot_fails" in
+        1) rb=600 ;;
+        2) rb=1800 ;;
+        *) rb=3600 ;;
+      esac
+      long_wait=$rb
+      log "本轮轮换失败（rc=$rot_rc，连续第 $rot_fails 次），${rb}s 后再试"
+      pin_tighten
+    else
+      rot_fails=0
+      case "$1" in
+        200|204|301|302) : ;;
+        *) long_wait=120; log "轮换成功但复测仍不通，120s 后补测" ;;
+      esac
+    fi
     fails=0
   else
     # v1.3.7：未到阈值才做退避（30s / 60s），避免失败后立刻又打一轮把自己锁更久

@@ -1,4 +1,4 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.5.2
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.5.4
 
 作者：Delete&
 
@@ -10,7 +10,7 @@
 - **TLS 分片过阻断**。策略 `-r 1+s:4`，在 ClientHello 的 SNI 位置切出 4 个 TLS 记录，让中间设备拼不出完整 SNI。
 - **hosts 自己写自己挂**。开机把钉定写进 `/data/adb/ghsni-hosts`，bind mount 到 `/system/etc/hosts`，写后 `chcon u:object_r:system_file:s0`。**不向 AdGuardHome 写任何东西，不依赖任何其他模块**。
 - **hosts 表自动更新**。每 6 小时拉 `https://raw.hellogithub.com/hosts`（GitHub520 项目发布的实时表），补齐 `api` / `codeload` / `*.githubassets.com` 等主域；自己的钉定优先，同域名不重复写入。
-- **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），之后每 15 分钟复检一次；不通过就按 `GH520_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni-520-bad`，24 小时内直接跳过。
+- **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），之后按自适应节奏复检：正常 1 小时一次，出现失败就收紧到 5 分钟；不通过就按 `GH520_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni-520-bad`，24 小时内直接跳过。
 - **表外的 GitHub IP 也管**。自动表里 release 附件（S3）、`github.blog`、pipelines、fastly CDN 这些域名指向的 IP 不在那 15 个网段里，光靠静态规则等于裸连。`sync` 时把 hosts 里出现、但不在 `GH_CIDRS` 里的 GitHub 域名 IP 自动补成 `/32` 重定向规则（上限 `DYN_MAX=24` 条），hosts 一变就同步，下次重写时按新表增删。
 - **哨兵自愈**。进程或规则丢了自动拉起；探测连续失败自动换节点（见下一节）。
 - **两个附带工具**。`gist.sh` 走 API 读写 gist（网页被按 SNI 阻断，打不开）；`clean.sh` 在模块目录被手动删掉后负责收尾。
@@ -28,17 +28,23 @@
 
 ## 哨兵
 
-`sentinel.sh` 里有两个节奏，别混在一起看：
+`sentinel.sh` 里有三个节奏，别混在一起看：
+
+**巡检，每 60 秒一片（分片睡眠的每一片都查一次）**
+
+- 代理进程（`pidof ciadpi`）或 443 规则没了 → 立刻重跑 `service.sh` 拉起，不受探测间隔影响。规则检查是 15 个网段**逐条 `-C` 校验**，丢一半也会被抓到；
+- 重拉带冷却 `ST_REVIVE_COOLDOWN`（默认 120 秒），服务起不来时不会每分钟反复重拉；被互斥锁挡住（`exit 3`）时只记一行日志，等另一个实例自己起；
+- v1.5.4 之前这一步只在整轮探测之后做，默认 `ST_INTERVAL=3600` 意味着进程挂了最长一小时才被发现（实测杀进程后 200 秒没有任何动作）。
 
 **探测循环，每 `ST_INTERVAL` 秒（默认 3600）**
 
-- 代理进程或 443 规则丢了 → 重跑 `service.sh` 拉起。规则检查是 15 个网段**逐条 `-C` 校验**，丢一半也会被抓到；
+- 整轮结束前再核对一次代理与规则（和上面的巡检同一套检查，防漏）；
 - 以 `uid 2000` 请求 35KB 的 `LICENSE`，算 KB/s；响应码异常**或**速率低于 `ST_MIN_KBPS`（默认 10）都记一次失败；主目标不通时用 `ST_URL2`（默认 `https://api.github.com/`）兜一层，该轮跳过速率判定；
 - 兜底连续 `ST_VIAFB_MAX` 轮（默认 3）都是 api 撑着 → 单独给 `raw` 重选钉定（`rotate.sh reprobe`），不让 api 的假象把死掉的 raw 盖住；
 - 连续 `ST_FAILS` 次（默认 3）失败 → **先重拉一次代理**（`GHSNI_FAST=1 sh service.sh`），专治进程在、规则在、转发卡死；重拉后还失败才 `rotate.sh auto` 换节点，10 秒后复测；未到阈值才做 30/120 秒退避；
 - 成功时顺带跑一次 `gh520.sh maybe`，判断自动表要不要刷新。
 
-**校验 tick，每 `ST_PINCHECK_EVERY` 秒（默认 900，即 15 分钟；开机 45 秒先跑一次）**
+**校验 tick，自适应间隔（正常 `ST_PINCHECK_EVERY_OK` 默认 3600 秒即 1 小时，失败后收紧到 `ST_PINCHECK_EVERY` 默认 300 秒即 5 分钟；开机 45 秒先跑一次）**
 
 - 先查 hosts：bind 还在不在、标记还在不在，不在就重写重挂。`rotate.sh verify` 用的是 `--resolve`、绕过了 hosts，所以这一步必须单独做；
 - `rotate.sh verify light`：只做走代理的端到端判定（3 次 curl），不通就换。手动跑 `verify`（不带 `light`）仍是两层校验。**判死改为 3 次里过 2 次**：第一次就过只花 1 次请求，第一次不过才补测两次，两次都过也算活。单次 3 秒 RST 不再当成死节点。
@@ -46,7 +52,7 @@
 - 重写完顺手 `dyn_apply`，让动态 `/32` 规则跟着新的 hosts 增删（`GH520=0` 时也会跑）；
 - 顺带 `log_rotate`：日志超过 `LOG_MAX`（默认 200KB）就截到最近 400 行。
 
-把 `ST_PINCHECK_EVERY` 设 0 就退回旧行为（两项校验跟着探测走，即 1 小时一次）。
+把 `ST_PINCHECK_EVERY_OK` 和 `ST_PINCHECK_EVERY` 都设 0 就退回旧行为（两项校验跟着探测走）。
 
 单实例，pid 在 `/data/local/tmp/ghsni-st.pid`，日志带 `[st]` 前缀。想快速验证就把 `ST_INTERVAL` 改 300。
 
@@ -103,7 +109,9 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.5.
 - `GH520` / `GH520_URL` / `GH520_MAX_AGE` / `GH520_GH_FALLBACK`：自动表开关、数据源、刷新间隔（默认 21600 秒）、`github.com` 兜底候选。`GH520=0` 关掉自动表，不影响 `PIN_LIST`。
 - `DYN_RULES` / `DYN_MAX` / `DYN_SUFFIX`：动态 `/32` 规则开关（默认 1）、条数上限（默认 24）、只对这些域名后缀生效（默认 `github githubusercontent githubassets ghcr.io`）。关掉就只保留 15 条静态网段。
 - `ST_INTERVAL` / `ST_FAILS` / `ST_URL` / `ST_URL2`：探测间隔、失败阈值、探测目标、兜底目标。
-- `ST_MIN_KBPS` / `ST_PINCHECK` / `ST_PINCHECK_EVERY` / `VERIFY_CACHE_TTL`：速率下限（0 = 关闭）、钉定自检开关、校验 tick 间隔（默认 900 秒，0 = 退回跟着探测走）、verify 结论复用时长（默认 600 秒，只对手动连续调用有意义）。
+- `ST_MIN_KBPS` / `ST_PINCHECK` / `ST_PINCHECK_EVERY_OK` / `ST_PINCHECK_EVERY` / `VERIFY_CACHE_TTL`：速率下限（0 = 关闭）、钉定自检开关、正常时的校验间隔（默认 3600 秒）、失败后的校验间隔（默认 300 秒，两项都设 0 = 跟着探测走）、verify 结论复用时长（默认 600 秒，只对手动连续调用有意义）。
+- `ST_REVIVE_COOLDOWN`：进程/规则巡检发现缺失后，两次重拉之间的最短间隔（默认 120 秒，0 = 不冷却）。
+- `ST_FASTLY_IPS`：只允许钉到 `raw` 域的 IP 段（默认 `151.101.16.133`）。这批 IP 不参与三域分散，避免 `raw` 通了就把 `avatars` / `objects` 也算通。
 - `ST_VIAFB_MAX`：兜底连续多少轮就单独给 `raw` 重选钉定，默认 3，设 0 关闭。
 - `LOG_MAX`：日志上限，默认 204800 字节。超了截到最近 400 行。
 
@@ -149,7 +157,7 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 - 模块只接管 TCP 443，QUIC（UDP 443）已被系统 REJECT，无需处理；ssh（22）/ git 协议（9418）不覆盖。
 - `gist.github.com` 是按 SNI 单独拦截的，分片无效，页面打不开属正常。
 - 换了网络（Wi-Fi 与移动数据互切）后建议跑一次 `rotate.sh test`，钉定的 185.199.x 在不同链路上表现不同。
-- 候选地址只有 `185.199.109 / 110 / 111 / 108` 四个（按本机实测的稳定性排序），`185.199.112.133` 实测一触即断，已从候选里去掉。
+- 候选地址 `185.199.109 / 110 / 111 / 108` 四个（按本机实测的稳定性排序），外加 `151.101.16.133`（Fastly 段）作为第五候选兜底，只在前面四个都不健康时才会轮到。**Fastly 段只钉 `raw`**：实测它对 `avatars` 一轮 200 一轮 000、`objects` 404/000，所以不参与三域分散，`avatars` / `objects` 只用 `185.199` 段。`185.199.112.133` 实测一触即断，已去掉。
 - 改完 `config.conf`（含哨兵参数）需重启模块或重启手机才生效。
 - **别用 `rm -rf /data/adb/modules/github-sni-bypass` 卸载**：那样 `uninstall.sh` 不执行，进程和 iptables 规则会留下。真发生了就跑 `clean.sh`，再重启。
 - **别手动改 `/system/etc/hosts`**：它是 bind mount，文件级覆盖，重启后被重写。要加条目写进 `/data/adb/ghsni-hosts-base`，或把 `HOSTS_PIN` 设 0。
@@ -178,11 +186,25 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 就跳过该域剩下的请求。这条链路对请求密度敏感，短时间连打十几次会把 `185.199.109~111` 打进限速态（表现是整段约 3 秒后断开，冷却 3~5 分钟才恢复），所以连打不能当稳定性测试用。
 
 判读方式：`SUB ok=2/2` 正常；`code=000 t≈3.06s` 是限速态，不等于节点坏；汇总里的 `限速态标记=1` 说明本轮出现过限速，重测前先等几分钟。
+
+另有三个脚本专门补「故障路径」，热加载不会自动跑它们：
+
+- `sentinel-unit.sh`：从生产 `sentinel.sh` 里抽出函数和代码块做单元测试（17 项），覆盖自适应钉定校验（收紧 / 放宽 / 幂等 / `PIN_FAIL=0` 关闭）、轮换失败退避档位 600/1800/3600、长退避不被 180s 冷却截断。只读、不联网、不改模块文件：`su 2000 -c "sh /data/local/tmp/sentinel-unit.sh /data/local/tmp/modsrc/sentinel.sh"`。
+- `probe-domains.sh`：候选 × 三个域（raw / avatars / objects）各两轮，验「同一个 IP 对三域都可用」。它自己的探测密度就不低，跑完可能把 `185.199` 段打进限速态，别和 sweep 连着跑。
+- `heal-test.sh`：`kill -9` 掉 ciadpi，量哨兵多久拉回来（期望 ≤ 70 秒；200 秒没恢复就说明自愈有问题），再复检规则 / hosts / 连通：`su -c "sh /data/local/tmp/heal-test.sh"`。
+
+## 相关仓库
+
+同作者的另外两个项目，彼此独立、互不依赖，可以只装其中一个：
+
+- `dioedh/github-sni-bypass-pc` — 同一套思路的 Windows 桌面版（PAC 局部代理 + WinDivert 把出站 SYN 反射成入站），不是本模块的依赖，也不共享配置文件；
+- `dioedh/coloros-cloud-block` — ColorOS 云控拦截模块，跟 GitHub 加速无关。
+
 ## 版本
 
-当前版本 **v1.5.2**（versionCode 27）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+当前版本 **v1.5.4**（versionCode 29）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
 
-- v1.5.2：只动文档与流程，功能性代码与 v1.5.1 一致（14 个文件逐字节校验相同）。①测试脚本化：无参跑 `hotload.ps1` 自动完成热加载 → 体检 → 网络 sweep，sweep 走低频版（每域 2 次、组间 5 秒、遇到约 3 秒 RST 就跳过），避免密集探测把 `185.199.109~111` 打进限速态；②选源改为源码优先，避免拿旧 zip 把已装版本降级；③README 重写：版本区只留最新一版，删掉正文里的历史版本标注，新增「测试（热加载）」章节。
+- v1.5.4：修自愈死角与两处降载。①进程 / 规则存活检查原来只在整轮探测之后跑一次，默认 `ST_INTERVAL=3600` 时 ciadpi 挂了最长一小时才被发现（实测杀进程 200 秒无恢复）；现在挂进每分钟巡检，发现就重拉 `service.sh`，重拉间隔由 `ST_REVIVE_COOLDOWN`（默认 120 秒）限制；②Fastly 段（`151.101.16.133`）降级为只钉 `raw`，`avatars` / `objects` 不再被它带走；③限速期降载：某候选首个请求就是 `000` 且耗时 3 秒级时，直接跳过它的补测，不再 5 个候选各打 3 次。
 
 ## 许可证
 

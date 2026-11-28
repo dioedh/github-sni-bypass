@@ -1,6 +1,6 @@
 {
-  "version": "v1.5.2",
-  "versionCode": 27,
-  "changelog": "v1.5.2：只动文档与测试流程，功能性代码与 v1.5.1 完全一致（14 个文件逐字节相同）。①无参跑 hotload.ps1 即完成 热加载→体检→网络 sweep，sweep 为低频版（每域 2 次、组间 5 秒、遇 3 秒 RST 即跳过），避免密集探测把 185.199.109~111 打进限速态；②选源改为源码优先，避免用旧 zip 把已装版本降级；③README 重写：版本区只留最新一版、删掉正文历史版本标注、新增「测试（热加载）」章节。",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.5.2/github-sni-bypass-v1.5.2.zip"
+  "versionCode": 29,
+  "changelog": "v1.5.4：①修复自愈死角——进程/规则存活检查原来只在整轮探测之后跑一次，默认 ST_INTERVAL=3600 时 ciadpi 挂掉最长一小时才被发现（实测杀进程后 200 秒无恢复）；现在挪进每分钟巡检，发现没了就重拉 service.sh，重拉间隔受 ST_REVIVE_COOLDOWN（默认 120s）限制；②Fastly 段（151.101.16.133）降级为「只钉 raw」——实测它对 avatars 一轮 200 一轮 000、objects 404/000，不再跟着三域分散机制走，避免 raw 通了就算三个域都通；③限速期降载：某候选首次就是 000 且耗时 3 秒级时直接跳过它的补测，不再 5 个候选各打 3 次。",
+  "version": "v1.5.4",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.5.4/github-sni-bypass-v1.5.4.zip"
 }
