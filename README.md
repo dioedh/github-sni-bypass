@@ -1,4 +1,4 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.4.3
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.4.8
 
 作者：Delete&
 
@@ -32,16 +32,19 @@
 
 **探测循环，每 `ST_INTERVAL` 秒（默认 3600）**
 
-- 代理进程或 443 规则丢了 → 重跑 `service.sh` 拉起；
-- 以 `uid 2000` 请求 35KB 的 `LICENSE`，算 KB/s；响应码异常**或**速率低于 `ST_MIN_KBPS`（默认 10）都记一次失败；
-- 连续 `ST_FAILS` 次（默认 3）失败 → `rotate.sh auto` 换节点，10 秒后复测；未到阈值才做 30/120 秒退避；
+- 代理进程或 443 规则丢了 → 重跑 `service.sh` 拉起。规则检查是 15 个网段**逐条 `-C` 校验**，丢一半也会被抓到（v1.4.5）；
+- 以 `uid 2000` 请求 35KB 的 `LICENSE`，算 KB/s；响应码异常**或**速率低于 `ST_MIN_KBPS`（默认 10）都记一次失败；主目标不通时用 `ST_URL2`（默认 `https://api.github.com/`）兜一层，该轮跳过速率判定（v1.4.5）；
+- 兜底连续 `ST_VIAFB_MAX` 轮（默认 3）都是 api 撑着 → 单独给 `raw` 重选钉定（`rotate.sh reprobe`），不让 api 的假象把死掉的 raw 盖住（v1.4.7）；
+- 连续 `ST_FAILS` 次（默认 3）失败 → **先重拉一次代理**（`GHSNI_FAST=1 sh service.sh`），专治进程在、规则在、转发卡死；重拉后还失败才 `rotate.sh auto` 换节点，10 秒后复测；未到阈值才做 30/120 秒退避（v1.4.7）；
 - 成功时顺带跑一次 `gh520.sh maybe`，判断自动表要不要刷新。
 
 **校验 tick，每 `ST_PINCHECK_EVERY` 秒（默认 900，即 15 分钟；开机 45 秒先跑一次）**
 
-- `rotate.sh verify`：`PIN_LIST` 每一条做裸链 TCP + 走代理的端到端两层校验，不通就换；
+- 先查 hosts：bind 还在不在、标记还在不在，不在就重写重挂（v1.4.5）。`rotate.sh verify` 用的是 `--resolve`、绕过了 hosts，所以这一步必须单独做；
+- `rotate.sh verify light`：只做走代理的端到端判定（3 次 curl），不通就换。手动跑 `verify`（不带 `light`）仍是两层校验。**判死改为 3 次里过 2 次**：第一次就过只花 1 次请求，第一次不过才补测两次，两次都过也算活（v1.4.6）。单次 3 秒 RST 不再当成死节点。
 - `gh520.sh check`：复检 hosts 里 `github.com` 的 IP 还活不活，不活就切候选并重写 hosts；
-- 重写完顺手 `dyn_apply`，让动态 `/32` 规则跟着新的 hosts 增删。
+- 重写完顺手 `dyn_apply`，让动态 `/32` 规则跟着新的 hosts 增删（`GH520=0` 时也会跑，v1.4.7）；
+- 顺带 `log_rotate`：日志超过 `LOG_MAX`（默认 200KB）就截到最近 400 行。
 
 把 `ST_PINCHECK_EVERY` 设 0 就退回旧行为（两项校验跟着探测走，即 1 小时一次）。
 
@@ -99,8 +102,10 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.4.
 - `HOSTS_PIN`：1 = 接管 hosts；0 = 不写 hosts，只靠分片。
 - `GH520` / `GH520_URL` / `GH520_MAX_AGE` / `GH520_GH_FALLBACK`：自动表开关、数据源、刷新间隔（默认 21600 秒）、`github.com` 兜底候选。`GH520=0` 关掉自动表，不影响 `PIN_LIST`。
 - `DYN_RULES` / `DYN_MAX` / `DYN_SUFFIX`：动态 `/32` 规则开关（默认 1）、条数上限（默认 24）、只对这些域名后缀生效（默认 `github githubusercontent githubassets ghcr.io`）。关掉就只保留 15 条静态网段。
-- `ST_INTERVAL` / `ST_FAILS` / `ST_URL`：探测间隔、失败阈值、探测目标。
-- `ST_MIN_KBPS` / `ST_PINCHECK` / `ST_PINCHECK_EVERY`：速率下限（0 = 关闭）、钉定自检开关、校验 tick 间隔（默认 900 秒，0 = 退回跟着探测走）。
+- `ST_INTERVAL` / `ST_FAILS` / `ST_URL` / `ST_URL2`：探测间隔、失败阈值、探测目标、兜底目标（v1.4.5）。
+- `ST_MIN_KBPS` / `ST_PINCHECK` / `ST_PINCHECK_EVERY` / `VERIFY_CACHE_TTL`：速率下限（0 = 关闭）、钉定自检开关、校验 tick 间隔（默认 900 秒，0 = 退回跟着探测走）、verify 结论复用时长（默认 600 秒，只对手动连续调用有意义）。
+- `ST_VIAFB_MAX`：兜底连续多少轮就单独给 `raw` 重选钉定，默认 3，设 0 关闭（v1.4.7）。
+- `LOG_MAX`：日志上限，默认 204800 字节（v1.4.5）。超了截到最近 400 行。
 
 改完重启模块或重启手机。
 
@@ -114,7 +119,7 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/action.sh"
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh auto"
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh test"
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh verify"
-adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.githubusercontent.com 185.199.108.133"
+adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.githubusercontent.com 185.199.109.133"
 
 # 自动表：立即拉 / 看内容 / 只校验 github.com
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/gh520.sh sync"
@@ -138,12 +143,13 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 
 ## 注意
 
-- **装了 AdGuardHome 模块的，这两项千万别开**：①DNS 设置里的 **IPv6 解析**（本模组的 hosts 只有 IPv4 条目，一开 v6 解析，请求就从 IPv6 路径出去，既不走 GH_CIDRS 也没被钉定，GitHub 直接不通）；拦截模式的 **强力模式**！！！！！两个一开都会造成 GitHub 打不开，不是本模组能修的。
+- **装了 AdGuardHome 模块的，这两项千万别开**：①DNS 设置里的 **IPv6 解析**（本模组的 hosts 只有 IPv4 条目，一开 v6 解析，请求就从 IPv6 路径出去，既不走 GH_CIDRS 也没被钉定，GitHub 直接不通）；②拦截模式的 **强力模式**。两个一开都会造成 GitHub 打不开，不是本模组能修的。
 - **别连续快速刷同一个 GitHub 链接几十次**，会触发链路层临时封锁，几分钟自愈。
 - GitHub 的前端 IP（20.205.243.166 / 57.155.223.240）会轮流被临时封锁，哨兵会自动换，也可手动 `rotate.sh auto`。
 - 模块只接管 TCP 443，QUIC（UDP 443）已被系统 REJECT，无需处理；ssh（22）/ git 协议（9418）不覆盖。
 - `gist.github.com` 是按 SNI 单独拦截的，分片无效，页面打不开属正常。
 - 换了网络（Wi-Fi 与移动数据互切）后建议跑一次 `rotate.sh test`，钉定的 185.199.x 在不同链路上表现不同。
+- 候选地址只有 `185.199.109 / 110 / 111 / 108` 四个（按本机实测的稳定性排序），`185.199.112.133` 实测一触即断，已从候选里去掉（v1.4.6）。
 - 改完 `config.conf`（含哨兵参数）需重启模块或重启手机才生效。
 - **别用 `rm -rf /data/adb/modules/github-sni-bypass` 卸载**：那样 `uninstall.sh` 不执行，进程和 iptables 规则会留下。真发生了就跑 `clean.sh`，再重启。
 - **别手动改 `/system/etc/hosts`**：v1.3.4 起它是 bind mount，文件级覆盖，重启后被重写。要加条目写进 `/data/adb/ghsni-hosts-base`，或把 `HOSTS_PIN` 设 0。
@@ -167,6 +173,11 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 - v1.4.1：自动表雏形（内置快照方案，随后被否决）
 - v1.4.2：自动表改为 `https://raw.hellogithub.com/hosts`，每 6 小时拉一次；`github.com` 交给自动表并加双次 TLS 校验、每小时复检、坏 IP 24 小时记忆
 - v1.4.3：补齐两个薄弱点。①自动表里不在 15 个静态网段的 GitHub IP（S3 附件、`github.blog`、pipelines、fastly）自动补成 `/32` 重定向规则，hosts 一变就同步，按新表增删；②`github.com` 复检与钉定校验从 1 小时缩到 15 分钟（独立 tick，探测仍按 `ST_INTERVAL`）
+- v1.4.4：修动态规则的增删判定。v1.4.3 里 `want` 是换行分隔，`case` 的 `" ip "` 匹配不到换行边界，导致每轮 tick 把动态规则全删再全补——规则数不变但日志一直报「新增 9 条」，中间有毫秒级空窗。改成空格分隔后重复调用完全静默，只有真变化才增删（实测：手动删一条，apply 只补回那 1 条）
+- v1.4.5：把「自愈」补成真的会自愈。①哨兵的规则检查从「有没有任意一条 443 规则」改成 15 个网段逐条 `-C` 校验，丢一半也能发现；②tick 里加 hosts 挂载与标记检查（`rotate.sh verify` 走 `--resolve` 绕过了 hosts，挂载掉了它也是全绿）；③`DYN_RULES=0` / `HOSTS_PIN=0` 时把已加的动态 `/32` 规则撤掉，不再只「以后不加」；④`DYN_MAX` 截断时写日志告警；⑤日志超过 `LOG_MAX`（默认 200KB）自动截到最近 400 行；⑥主探测目标不通时用 `ST_URL2` 兜底且跳过速率判定；⑦tick 的校验改 `verify light`（只做端到端，curl 次数从 6 降到 3）；⑧卸载与 `clean.sh` 补删 `/data/adb/ghsni-dyn`
+- v1.4.6：钉定候选按实测重排。①本机把 `185.199.108~111` 各连打 5 次全通（0.6~1.0s），`185.199.112.133` 0/3 一触即断，候选表去掉 112、顺序改成 109 → 110 → 111 → 108，三个 githubusercontent 域的种子值统一换 `185.199.109.133`；②`verify` / `rotate.sh auto` 的判死从「单次失败」改成「3 次里过 2 次」，避开那种一两分钟就自己恢复的 3 秒 RST 抽风（第一次就过只花 1 次请求）；③所有脚本补 `MODDIR` 兜底，相对路径启动（`cd` 进模块目录再 `sh xxx.sh`）不再报 `Not a directory`
+- v1.4.7：把「兜底掩盖故障」「代理卡死无解」这几处补掉。①主目标连续 `ST_VIAFB_MAX`（默认 3）轮都靠 `api.github.com` 兜底通过时，单独给 `raw` 重选钉定（`rotate.sh reprobe`），不再让 api 的假象把死掉的 raw 钉定永远盖住；②连续失败到阈值时**先重拉一次代理**（`GHSNI_FAST=1 sh service.sh`）再判，专治 ciadpi 进程在、规则在、但转发卡死的情况，重启后还失败才换节点；③开机清掉 `/data/adb/ghsni-probe`，重启前那份「钉定全部可用」的结论不再被首轮 tick 复用（原来会把刚开机最该验的一次跳过）；④三个 githubusercontent 域**分散到不同 IP**（首选 + 其余可用节点轮着分），不再一锅端；⑤动态 `/32` 同步挪出 `GH520` 判断，`GH520=0` 时丢了也能补；⑥单实例守卫改成等两秒再确认，避开「旧进程正在退」时新实例直接退出的竞态；⑦限速判定不再看 TCP 是否连通，只看 http 与耗时——实测遇到「tcp 连得上、http 全 000 卡 3 秒」的限速期，旧判据会让限速判定失效，白白换节点还清掉缓存
+- v1.4.8：修上一轮留下的三处。①`restarted` 只在「重拉后还失败」时复位，重拉就恢复的话标记会一直是 1，下次真卡死时跳过重拉直接去换节点——现在只要当轮通了（含 api 兜底通）就复位；②哨兵探测成功改记 `probe_ok`，不再占用 verify 的 `cache_ok`——探测只测 raw 一个域，被它当「钉定全部可用」会让 `verify light` 长期命中缓存、三个钉定一个都不验；③新增 `HOSTS_SPREAD`（默认 1），开机写 hosts 时也做一次分散，重启后不再退回「几个域压同一个 IP」；④`state_init` 在 `PIN_LIST` 为空时直接跳过修剪——config 没读到（MODDIR 指错、文件损坏）时白名单是空的，旧逻辑会把整张钉定表清成 0 条；另外兜底目标超时从 20 秒缩到 10 秒、日志轮转换到循环开头（`ST_PINCHECK_EVERY=0` 时也不会无限长）、`pincheck` 的多行结论逐行带时间戳
 
 ## 许可证
 

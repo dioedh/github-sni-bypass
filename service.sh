@@ -1,5 +1,6 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
+[ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 LOG=/data/adb/ghsni.log
 PIDFILE=/data/local/tmp/ciadpi.pid
 
@@ -11,12 +12,26 @@ ARGS=${ARGS:-"-E -i 127.0.0.1 -p $CIPORT -r 1+s:4"}
 
 chmod 755 "$MODDIR/bin/ciadpi" 2>/dev/null
 
-# 等开机完成，最多 2 分钟
-i=0
-while [ "$(getprop sys.boot_completed)" != "1" ] && [ $i -lt 60 ]; do
-  sleep 2; i=$((i+1))
-done
-sleep 15
+# v1.4.5：开机顺手清一次超长日志（哨兵 tick 里也会调）
+if [ -f "$MODDIR/hosts-conf.sh" ]; then
+  . "$MODDIR/hosts-conf.sh"
+  log_rotate
+fi
+
+# 等开机完成，最多 2 分钟；哨兵重拉代理时带 GHSNI_FAST，跳过等待直接干活
+if [ -z "$GHSNI_FAST" ]; then
+  i=0
+  while [ "$(getprop sys.boot_completed)" != "1" ] && [ $i -lt 60 ]; do
+    sleep 2; i=$((i+1))
+  done
+  sleep 15
+  # v1.4.7：清掉重启前的探测缓存/冷却。以前开机首轮 tick 会「复用 X 秒前的结论」，
+  # 把最该验的那一次跳过（实测重启后 5 分钟还在用重启前的结论）
+  if [ "$(cut -d. -f1 /proc/uptime 2>/dev/null)" -lt 300 ] 2>/dev/null; then
+    rm -f /data/adb/ghsni-probe
+    log "已清掉重启前的探测缓存"
+  fi
+fi
 
 # 停掉旧实例
 if [ -f "$PIDFILE" ]; then

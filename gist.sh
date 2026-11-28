@@ -19,6 +19,7 @@
 # tokens，只需要 gist 权限）。不想写配置文件就临时用：GIST_TOKEN=xxx sh gist.sh mine
 
 MODDIR=${0%/*}
+[ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 TOKEN=${GIST_TOKEN:-}
 API=https://api.github.com

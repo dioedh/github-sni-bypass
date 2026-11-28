@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # Magisk 模块操作按钮：显示运行状态
 MODDIR=${0%/*}
+[ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 CIPORT=${CIPORT:-1081}
 

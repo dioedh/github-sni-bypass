@@ -1,5 +1,6 @@
 {
-  "version": "v1.4.3",
-  "versionCode": 18,
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.4.3/github-sni-bypass-v1.4.3.zip"
+  "version": "v1.4.8",
+  "versionCode": 23,
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.4.8/github-sni-bypass-v1.4.8.zip",
+  "changelog": "v1.4.8：①restarted 只在「重拉后还失败」时复位，重拉就恢复的话下次真卡死会跳过重拉——现在当轮通了就复位；②探测成功改记 probe_ok，不再占用 verify 的 cache_ok，钉定校验不会被单域探测的结论顶掉；③HOSTS_SPREAD 开机也做一次分散；④state_init 在 PIN_LIST 为空时不再修剪钉定表（config 没读到会把整张表清成 0 条）；兜底目标超时 20s→10s，日志轮转换到循环开头。"
 }

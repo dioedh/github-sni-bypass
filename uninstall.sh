@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # 卸载时撤干净：停进程、停哨兵、删 iptables 规则、解除 hosts 钉定
 MODDIR=${0%/*}
+[ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 CIPORT=${CIPORT:-1081}
 
@@ -33,6 +34,6 @@ while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/n
 if mount 2>/dev/null | grep -q " /system/etc/hosts "; then
   umount /system/etc/hosts 2>/dev/null
 fi
-rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad
+rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new
 
 rm -f /data/adb/ghsni.log

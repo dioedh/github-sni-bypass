@@ -61,7 +61,7 @@ if mount 2>/dev/null | grep -q " /system/etc/hosts "; then
   umount /system/etc/hosts 2>/dev/null
   log "hosts bind 已解除"
 fi
-rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad
+rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new
 
 echo
 log "清理完成，建议 adb reboot。"

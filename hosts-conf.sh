@@ -38,6 +38,9 @@ state_init() {
   fi
   # 老版本遗留的域名（从 PIN_LIST 里删掉的，比如 github.com 改由自动表管）
   # 从状态文件里清掉，否则会一直压着自动表给的值
+  # v1.4.8：PIN_LIST 为空时直接跳过修剪。config.conf 没读到（MODDIR 指错、文件损坏）
+  # 的场合，白名单是空的，修剪会把整张钉定表清成 0 条——一次意外就把 hosts 钉定全废。
+  [ -n "$PIN_LIST" ] || return 0
   hosts_pin_list > "$STATE.allowed"
   awk 'NR == FNR {allow[$1] = 1; next}
        ($1 != "" && ($1 in allow))' "$STATE.allowed" "$STATE" > "$STATE.prune"
@@ -71,7 +74,8 @@ hosts_off() {
 }
 
 write_hosts() {
-  if [ "$HOSTS_PIN" = "0" ]; then hosts_off; return 0; fi
+  # v1.4.5：不接管 hosts 时，动态规则也没有依据了，一并撤掉（原来是直接 return，规则会留在表里）
+  if [ "$HOSTS_PIN" = "0" ]; then hosts_off; dyn_apply; return 0; fi
   state_init
   hosts_base
   {
@@ -109,13 +113,15 @@ write_hosts() {
 # 的 IP 不在 GH_CIDRS 里，静态规则管不到，等于裸连，被阻断时表现为大附件下载失败/极慢。
 # 这里把 hosts 里实际出现的 GitHub 域名 IP 补成 /32 规则，只增删自己加的那部分。
 DYNSTATE=/data/adb/ghsni-dyn
+DYN_WARN=/data/local/tmp/.ghsni-dynwarn
 
 dyn_wanted() {
   [ -f "$WORK" ] || return 0
   printf '%s\n' ${GH_CIDRS:-} > /data/local/tmp/.ghsni-cidr || return 0
-  awk -v max="${DYN_MAX:-24}" -v sfx="${DYN_SUFFIX:-github githubusercontent githubassets ghcr.io}" '
+  rm -f "$DYN_WARN"
+  awk -v max="${DYN_MAX:-24}" -v sfx="${DYN_SUFFIX:-github githubusercontent githubassets ghcr.io}" -v warnf="$DYN_WARN" '
     function ip2int(s,  a) { split(s, a, "."); return (a[1]*256+a[2])*65536+a[3]*256+a[4] }
-    BEGIN { n = split(sfx, S, " "); k = 0; out = 0 }
+    BEGIN { n = split(sfx, S, " "); k = 0; out = 0; total = 0 }
     NR == FNR {
       if ($0 == "") next
       if (index($0, "/") > 0) { split($0, p, "/"); cn = p[1]; cb = p[2] + 0 }
@@ -136,18 +142,44 @@ dyn_wanted() {
       }
       if (cov || saw[ip]) next
       saw[ip] = 1
+      total++
       if (out >= max) next
       out++; print ip
     }
+    END { if (total > max) print total > warnf }
   ' /data/local/tmp/.ghsni-cidr "$WORK"
   rm -f /data/local/tmp/.ghsni-cidr
 }
 
+# 把已加的动态规则全部撤掉（开关关掉、hosts 关掉、模块卸载时都要用）
+dyn_purge() {
+  port=${CIPORT:-1081}
+  n=0
+  if [ -f "$DYNSTATE" ]; then
+    for ip in $(cat "$DYNSTATE" 2>/dev/null); do
+      while iptables -t nat -D OUTPUT -p tcp -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do
+        n=$((n + 1))
+      done
+    done
+  fi
+  rm -f "$DYNSTATE" "$DYNSTATE.new" "$DYN_WARN"
+  [ "$n" -gt 0 ] && log_h "动态网段：已清掉 $n 条动态 /32 规则（开关关闭）"
+  return 0
+}
+
 # 与 hosts 同步增量补规则；-C 判重所以可重复调用
 dyn_apply() {
-  [ "${DYN_RULES:-1}" = "1" ] || return 0
+  # v1.4.5：关掉开关要顺手把已经加进去的规则撤掉，不能只是「以后不再加」
+  if [ "${DYN_RULES:-1}" != "1" ]; then dyn_purge; return 0; fi
   port=${CIPORT:-1081}
-  want=$(dyn_wanted)
+  # v1.4.4：want 必须是空格分隔，否则下面 case 里的 " ip " 匹配不到换行边界，
+  # 每条都被判成「不在新集合里」，结果是每轮 tick 把 9 条规则全删再全补。
+  want=" $(dyn_wanted | tr '\n' ' ') "
+  # v1.4.5：超出 DYN_MAX 被截断时要出声，不能静默丢
+  if [ -s "$DYN_WARN" ]; then
+    log_h "动态网段：表里共有 $(head -n 1 "$DYN_WARN") 个不在 GH_CIDRS 的 GitHub IP，超过上限 ${DYN_MAX:-24}，多出的未加规则"
+    rm -f "$DYN_WARN"
+  fi
   if [ -f "$DYNSTATE" ]; then
     for ip in $(cat "$DYNSTATE" 2>/dev/null); do
       case " $want " in
@@ -222,6 +254,33 @@ hosts_set_all() { # ip
   write_hosts
 }
 
+# v1.4.7：把几个域分散到不同 IP（第一个参数是首选，其余按顺序补）。
+# 原来三个域全指向同一个 IP，那个 IP 一抽风，raw/头像/对象三条一起断。
+hosts_set_spread() { # ip1 [ip2 ...]
+  [ -z "$1" ] && return 1
+  state_init
+  n=$#
+  : > "$STATE.new"
+  i=0
+  while read -r d _; do
+    [ -z "$d" ] && continue
+    fixed=0
+    for f in $PIN_FIXED_DOMAINS; do
+      [ "$d" = "$f" ] && fixed=1
+    done
+    if [ "$fixed" = "1" ]; then
+      echo "$d $(pr_get_fixed "$d")" >> "$STATE.new"
+      continue
+    fi
+    i=$((i + 1))
+    k=$(( (i - 1) % n + 1 ))
+    eval "ip=\${$k}"
+    echo "$d $ip" >> "$STATE.new"
+  done < "$STATE"
+  mv "$STATE.new" "$STATE"
+  write_hosts
+}
+
 # 读某个固定域名当前钉的 IP（不存在就返回空）
 pr_get_fixed() {
   awk -v d="$1" '$1 == d {print $2; exit}' "$STATE" 2>/dev/null
@@ -235,4 +294,20 @@ hosts_set_one() { # 域名 ip
   echo "$1 $2" >> "$STATE.new"
   mv "$STATE.new" "$STATE"
   write_hosts
+}
+
+# ---- 日志轮转（v1.4.5）----
+# 哨兵每小时一轮、每 15 分钟一个 tick，日志只增不减；超过上限就截到最近 400 行。
+LOGF=/data/adb/ghsni.log
+log_rotate() {
+  [ -f "$LOGF" ] || return 0
+  sz=$(wc -c < "$LOGF" 2>/dev/null) || return 0
+  max=${LOG_MAX:-204800}
+  [ "$sz" -le "$max" ] 2>/dev/null && return 0
+  tail -n 400 "$LOGF" > "$LOGF.t" 2>/dev/null && mv "$LOGF.t" "$LOGF"
+  # 行很长时 400 行也可能还超，再压一次
+  sz=$(wc -c < "$LOGF" 2>/dev/null)
+  [ "$sz" -gt "$max" ] 2>/dev/null && { tail -n 50 "$LOGF" > "$LOGF.t" 2>/dev/null && mv "$LOGF.t" "$LOGF"; }
+  echo "$(date '+%F %T') [log] 日志超过 $((max / 1024))KB，已截断，只保留最近的记录" >> "$LOGF"
+  return 0
 }
