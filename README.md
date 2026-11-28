@@ -1,4 +1,4 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.3.2
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.3.3
 
 作者：Delete&
 
@@ -12,17 +12,24 @@
 4. `dns-sync.sh` 开机把域名钉定写入 AdGuardHome 的 DNS 重写，避免被解析到已被黑洞的节点；
 5. `sentinel.sh` 定时自检（v1.3）。
 
-## 哨兵（v1.3 引入）
+## v1.3 新增：哨兵
 
 `sentinel.sh` 每 `ST_INTERVAL` 秒（默认 3600）做一次检查：
 
 - **代理进程或 443 规则丢了** → 自动重跑 `service.sh` 拉起；
-- **探测失败**（以 `uid 2000` 请求 `raw.githubusercontent.com`，返回非 2xx/3xx）→ 累计计数；
+- **探测失败**（以 `uid 2000` 请求 `ST_URL`，返回非 2xx/3xx）→ 累计计数；
 - **连续 `ST_FAILS` 次（默认 3）失败** → 自动执行 `rotate.sh auto` 换节点，10 秒后复测并写日志。
 
 日志在 `/data/adb/ghsni.log`，带 `[st]` 前缀。哨兵是单实例的，pid 在 `/data/local/tmp/ghsni-st.pid`。
 
-调参（`config.conf`）：`ST_INTERVAL=3600`、`ST_FAILS=3`、`ST_URL="https://raw.githubusercontent.com/"`。想快速验证改成 `ST_INTERVAL=300`。
+调参（`config.conf`）：`ST_INTERVAL=3600`、`ST_FAILS=3`、`ST_URL="https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE"`。想快速验证改成 `ST_INTERVAL=300`。
+
+### v1.3.3：探测加「速度」维度，钉定加「存活」校验
+
+- **探测改成下载+计时**：不再只看 HTTP code。现在每次真下 35KB（本仓库 LICENSE），算出 KB/s，低于 `ST_MIN_KBPS`（默认 10）即使握手成功、返回 200 也记一次失败。治的是「连得上但被限速到几 KB/s」这种以前哨兵看不见的情况。本机实测约 47KB/s，所以 10 是安全线。
+- **钉定节点自检**：`rotate.sh verify` 对 `PIN_LIST` 每一条做两层校验——裸链 TCP 建连（root 下测，绕开重定向才测得到真实 IP）+ 走代理的端到端响应码。任一层不通就判死节点，直接 `rotate.sh auto` 换掉。哨兵开机 45 秒后先跑一次，之后每轮（成功时）再跑。
+- **换节点也升了级**：`rotate.sh auto` 不再只看 TCP 能不能 connect，还会对每个候选真发一次请求，只有响应码正常（200/301/302/404）才选它。所以像 `185.199.110.133` 这种「TCP 连得上但服务不通」的节点不会被误选。
+- 两个开关都在 `config.conf`：`ST_MIN_KBPS=10`（设 0 关闭速度判定）、`ST_PINCHECK=1`（设 0 关闭钉定校验）。
 
 ## 实测可用范围
 
@@ -51,8 +58,8 @@ gist.githubusercontent.com → 301（0.85s）；api.github.com/gists → 200
 ## 安装
 
 ```sh
-adb push github-sni-bypass-v1.3.2.zip /data/local/tmp/
-adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.3.2.zip"
+adb push github-sni-bypass-v1.3.3.zip /data/local/tmp/
+adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.3.3.zip"
 # 或者直接在 Magisk App → 模块 → 从本地安装 选择该 zip
 ```
 
@@ -72,6 +79,7 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.3.
 - `PIN_LIST`：域名=IP 的钉定表。
 - `AGH_USER` / `AGH_PASS`：AdGuardHome 管理页账号密码（默认 `root:root`）。
 - `ST_INTERVAL` / `ST_FAILS` / `ST_URL`：哨兵参数。
+- `ST_MIN_KBPS` / `ST_PINCHECK`：速度下限（KB/s，0 = 关闭）与钉定自检开关（v1.3.3）。
 
 改完重启模块或重启手机。
 
@@ -86,6 +94,9 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh auto"
 
 # 只测候选节点
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh test"
+
+# 校验当前钉定 IP 是否还活着，死了自动换（v1.3.3）
+adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh verify"
 
 # 手动钉定单条
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.githubusercontent.com 185.199.108.133"
@@ -128,7 +139,7 @@ GPL-3.0（见 `LICENSE`）。改造后如果要分发，同样得开源。
 
 它会按固定条目顺序把 `module.prop`、各脚本、`README.md`、`bin/ciadpi` 打进 `../github-sni-bypass-<version>.zip` 并打印 sha256。
 
-**不要用 Windows 文件管理器压缩**：它不保留 unix 权限位，`bin/ciadpi` 装到手机上会变成不可执行，模块直接起不来。
+**不要用 Windows 资源管理器压缩**：它不保留 unix 权限位，`bin/ciadpi` 装到手机上会变成不可执行，模块直接起不来。
 
 ## 卸载
 
@@ -141,3 +152,4 @@ Magisk 里删除模块即可，`uninstall.sh` 会自动：停哨兵、杀掉 cia
 - v1.3+：补充 gist.github.com 的实测边界（同 IP 换 SNI 对照）
 - v1.3.1：README 的「注意」补充 gist 拦截、换网络校验、改配置需重启三条；无功能变更
 - v1.3.2：加 Magisk 自动更新源（update.json / updateJson）、独立清理脚本 clean.sh、GPL-3.0 许可证与 build.sh；无功能变更
+- v1.3.3：哨兵探测改为下载+计时（`ST_MIN_KBPS`，限速也告警）、新增 `rotate.sh verify` 钉定节点存活校验并在每轮自动跑
