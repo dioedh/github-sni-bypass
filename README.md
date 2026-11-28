@@ -2,8 +2,6 @@
 
 作者：Delete&
 
-> **Windows 桌面版**：同一套思路做成了独立程序（hosts 钉定 + 本地 SOCKS + PAC + 网段重定向，单按钮开关），单独一个仓库：[dioedh/github-sni-bypass-pc](https://github.com/dioedh/github-sni-bypass-pc)。
-
 在手机本地跑 [byedpi/ciadpi](https://github.com/hufrea/byedpi)，用 TLS 记录分片绕过针对 `github.com` 的 SNI 阻断；同时用自己的 hosts 表解 DNS 污染。全程不占 VPN 槽、不做 MITM、不装证书。
 
 ## 它现在做什么
@@ -158,6 +156,28 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 - 探测用的是 `su 2000 -c`，这是 Magisk 的语法；KernelSU / APatch 下大概率失效。
 - 没有 IPv6 处理，也没法排除单个应用（全局生效）。
 
+## 测试（热加载）
+
+改完脚本不用重启手机，PC 侧一条命令跑完整套：
+
+```
+& "C:\Users\83845\ghsni-hotload\hotload.ps1"
+```
+
+无参时按顺序做：选源（源码优先，没有再退到目录里最新的 zip）→ 推 14 个文件到 `/data/local/tmp/modsrc` → 停哨兵、按需停代理、`cmp` 只替换变化的文件 → 跑 `service.sh` → 体检 → 网络 sweep。中途失败会自动回滚到 `/data/local/tmp/ghsni-backup-*` 并把代理恢复起来。
+
+常用参数：
+
+- `-Src <目录>`：指定源目录
+- `-Zip <zip>`：直接测某个包
+- `-Rollback`：回滚到上一次热加载前的状态
+- `-NoCheck` / `-NoSweep`：跳过体检 / 跳过网络 sweep
+
+网络类请求必须用 `uid 2000` 执行——root 命中 `uid 0 RETURN` 例外，会绕过代理，测出来的是直连。所以 sweep 的调用形式是 `su 2000 -c "sh /data/local/tmp/sweep.sh"`；写成 `su 2000 sh 脚本` 会卡在 su 的 socket 上不动，别用。
+
+sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 就跳过该域剩下的请求。这条链路对请求密度敏感，短时间连打十几次会把 `185.199.109~111` 打进限速态（表现是整段约 3 秒后断开，冷却 3~5 分钟才恢复），所以连打不能当稳定性测试用。
+
+判读方式：`SUB ok=2/2` 正常；`code=000 t≈3.06s` 是限速态，不等于节点坏；汇总里的 `限速态标记=1` 说明本轮出现过限速，重测前先等几分钟。
 ## 版本
 
 当前版本 **v1.5.1**（versionCode 26）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
