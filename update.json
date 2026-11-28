@@ -1,6 +1,6 @@
 {
-  "version": "v1.5.1",
-  "versionCode": 26,
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.5.1/github-sni-bypass-v1.5.1.zip",
-  "changelog": "v1.5.1：①service.sh 抢锁改成 mkdir 建目录，原子抢占，两个实例同时启动不会都看到「没锁」；②write_hosts 只要挂载点仍绑着自己的文件就只就地改写（同一 inode，改完立即生效），不再 umount+bind，去掉那几毫秒钉定失效空窗；③hosts_mounted 从「/proc/mounts 有没有 /system/etc/hosts」改成比 inode（本机该路径本身是 f2fs 挂载点，旧判据永远为真），uninstall.sh 同理，不再误卸系统挂载点；④把历史版本叠出的多层 bind 压回一层；⑤uninstall.sh / clean.sh 补删锁目录。"
+  "version": "v1.5.2",
+  "versionCode": 27,
+  "changelog": "v1.5.2：只动文档与测试流程，功能性代码与 v1.5.1 完全一致（14 个文件逐字节相同）。①无参跑 hotload.ps1 即完成 热加载→体检→网络 sweep，sweep 为低频版（每域 2 次、组间 5 秒、遇 3 秒 RST 即跳过），避免密集探测把 185.199.109~111 打进限速态；②选源改为源码优先，避免用旧 zip 把已装版本降级；③README 重写：版本区只留最新一版、删掉正文历史版本标注、新增「测试（热加载）」章节。",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.5.2/github-sni-bypass-v1.5.2.zip"
 }
