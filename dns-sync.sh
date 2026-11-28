@@ -1,55 +1,25 @@
 #!/system/bin/sh
+# 开机把 PIN_LIST 的钉定装上，只走 hosts（v1.3.4）
+# 不写 AdGuardHome、不依赖任何其他模块：AGH 装没装、开没开都跟这里无关。
 MODDIR=${0%/*}
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh"
 
-YAML=/data/adb/agh/bin/AdGuardHome.yaml
-AGH_USER=${AGH_USER:-root}
-AGH_PASS=${AGH_PASS:-root}
+write_hosts
+rc=$?
 
-log() { echo "$(date '+%F %T') [dns] $*"; }
-
-if [ ! -f "$YAML" ]; then
-  log "未发现 AdGuardHome（$YAML），跳过 DNS 钉定"
+# 自检：挂上了 + 标签对，两个条件都满足才算生效
+if [ "$HOSTS_PIN" = "0" ]; then
+  echo "$(date '+%F %T') [dns] HOSTS_PIN=0，本次不写 hosts"
   exit 0
 fi
-
-PORT=$(sed -n '/^http:/,/^[a-z]/p' "$YAML" | grep -m1 'address:' | sed -E 's#.*:([0-9]+).*#\1#')
-if [ -z "$PORT" ]; then
-  log "解析不到 AGH 管理端口，跳过"
+if mount 2>/dev/null | grep -q " /system/etc/hosts "; then
+  lab=$(ls -lZ /system/etc/hosts 2>/dev/null | awk '{print $5}')
+  case "$lab" in
+    *system_file*) echo "$(date '+%F %T') [dns] 生效：$(wc -l <"$STATE") 条钉定已挂到 /system/etc/hosts（$lab）" ;;
+    *) echo "$(date '+%F %T') [dns] 警告：已挂载但标签是 $lab，系统会忽略这个 hosts（chcon 失败？）" ;;
+  esac
   exit 0
 fi
-
-AUTH="$AGH_USER:$AGH_PASS"
-API="http://127.0.0.1:$PORT/control"
-
-# 等 AGH 起来（最多 60 秒）
-n=0
-while [ $n -lt 20 ]; do
-  code=$(curl -s -o /dev/null -m 3 -u "$AUTH" -w '%{http_code}' "$API/status")
-  [ "$code" = "200" ] && break
-  sleep 3; n=$((n+1))
-done
-if [ "$code" != "200" ]; then
-  log "AGH API 未就绪（http=$code），跳过 DNS 钉定"
-  exit 0
-fi
-
-AGH_DEL_IPS="185.199.108.133 185.199.109.133 185.199.110.133 185.199.111.133"
-
-echo "$PIN_LIST" | while IFS= read -r line; do
-  [ -z "$line" ] && continue
-  d=${line%%=*}
-  ip=${line#*=}
-  [ -z "$d" ] && continue
-  # AGH 的 delete 必须带 answer，才会删掉该 domain+answer 的所有匹配项
-  for old in $AGH_DEL_IPS "$ip"; do
-    curl -s -o /dev/null -m 5 -u "$AUTH" -H 'Content-Type: application/json' \
-      -X POST -d "{\"domain\":\"$d\",\"answer\":\"$old\"}" "$API/rewrite/delete"
-  done
-  out=$(curl -s -o /dev/null -m 5 -u "$AUTH" -H 'Content-Type: application/json' \
-    -X POST -d "{\"domain\":\"$d\",\"answer\":\"$ip\"}" -w '%{http_code}' "$API/rewrite/add")
-  log "$d -> $ip (http=$out)"
-done
-
-# 清 DNS 缓存，避免旧解析还在
-curl -s -o /dev/null -m 5 -u "$AUTH" -X POST "$API/cache_clear" && log "cache cleared"
+echo "$(date '+%F %T') [dns] 失败：hosts 未挂上（rc=$rc）"
+exit 1

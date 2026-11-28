@@ -1,7 +1,7 @@
 id=github-sni-bypass
 name=GitHub SNI Bypass (ciadpi)
-version=v1.3.3
-versionCode=7
+version=v1.4.2
+versionCode=17
 author=Delete&
 updateJson=https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/update.json
-description=v1.3.3：哨兵探测改为「下载+计时」，握手通但低于 ST_MIN_KBPS 也算失败；每轮自动校验 PIN_LIST 节点是否还活着、死节点自动换。本机 ciadpi 透明代理 + iptables 443 重定向 + AdGuardHome DNS 钉定，策略 TLS 记录分片 1+s:4。可用：github.com / api / raw / codeload / avatars。不占 VPN 槽、不做 MITM、不装证书。
+description=主要功能：① TLS 分片绕开 GitHub 的 SNI 阻断，只接管 15 个 GitHub 网段，其余网页完全不受影响；② hosts 钉定（含 SELinux 标签修正），GitHub 域名不再被解析到不可达 IP；③ 每 6 小时自动更新 hosts 表（raw.hellogithub.com，无内置快照），github.com 的 IP 采纳前双次校验、运行时每小时复检，失效自动切候选并记忆坏 IP；④ 哨兵自检 + 限速识别 + 冷却退避 + 节点轮换，日志在 /data/adb/ghsni.log；⑤ 只改内存里的 hosts 挂载，不动系统分区，卸载即还原。
