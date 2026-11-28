@@ -48,7 +48,6 @@
 | avatars.githubusercontent.com | ✅ 200 |
 | github.githubassets.com | ✅ |
 | gist.github.com | ❌ 按 SNI 单独拦截，页面打不开；内容走 `gist.githubusercontent.com` 或 `api.github.com/gists` |
-| Google / YouTube | ❌ 整个 IP 段黑洞，客户端手段无解 |
 
 吞吐参考（真机）：956KB 文件首次 409KB/s、第二次 115KB/s（连续拉会递减）；3 路并发 773 / 649 / 180KB/s，聚合约 1.6MB/s。小文件看着只有几 KB/s 是握手占比造成的假象。
 
@@ -85,7 +84,7 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.4.
 编辑 `/data/adb/modules/github-sni-bypass/config.conf`：
 
 - `ARGS`：ciadpi 参数，默认 `-r 1+s:4`（稳）。更激进可试 `-s 1+s -f 1+s -t 8`（略快，但高频使用更容易触发临时限速）。
-- `GH_CIDRS`：需要重定向的网段，默认 15 段。自动表里若出现不属于这 15 段的 IP，那条域名就用不上模块的分片（实测 fastly、pipelines 几处就是这种情况）。
+- `GH_CIDRS`：需要重定向的网段，默认 15 段。自动表里若出现不属于这 15 段的 IP，那条域名就用不上模块的分片。
 - `PIN_LIST`：初始钉定表。首次启动生成 `/data/adb/ghsni-pins` 后以状态文件为准；改了想生效先删状态文件。
 - `HOSTS_PIN`：1 = 接管 hosts；0 = 不写 hosts，只靠分片。
 - `GH520` / `GH520_URL` / `GH520_MAX_AGE` / `GH520_GH_FALLBACK`：自动表开关、数据源、刷新间隔（默认 21600 秒）、`github.com` 兜底候选。`GH520=0` 关掉自动表，不影响 `PIN_LIST`。
