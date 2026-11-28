@@ -160,7 +160,7 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 
 当前版本 **v1.5.1**（versionCode 26）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
 
-- v1.5.1：修 v1.5.0 留下的两个细节。①`service.sh` 抢锁从「先看文件再写文件」改成「`mkdir` 建目录」——`mkdir` 是原子的，两个实例同时启动不会都看到「没锁」（实测 20 个并发 3 轮：抢到 1 个、被挡 19 个；旧写法同样场景没复现出双实例，属毫秒级理论缝隙，现在彻底堵掉）；②`write_hosts` 以前每次都是「先 umount 再 bind」，中间几毫秒 `/system/etc/hosts` 会退回系统原始文件、钉定短暂失效——现在只要挂载点仍绑着自己的文件就只就地改写内容（同一个 inode，改完立刻生效），；③`hosts_mounted` 原来是「/proc/mounts 里有没有 /system/etc/hosts」，本机这个路径本身就是个 f2fs 挂载点（`/dev/block/dm-NN`），判定永远为真——改成比 inode（挂载点上的文件与 `$WORK` 同一个 inode 才算我们自己挂的），`uninstall.sh` 同理，不再误卸系统自带的挂载点；④顺手把历史版本「卸一层挂一层」叠出来的多层 bind 压回一层（每层都指向同一个 inode，卸掉不改变内容）
+- v1.5.1：修 v1.5.0 留下的两个细节。①`service.sh` 抢锁从「先看文件再写文件」改成「`mkdir` 建目录」——`mkdir` 是原子的，两个实例同时启动不会都看到「没锁」（实测 20 个并发 3 轮：抢到 1 个、被挡 19 个；旧写法同样场景没复现出双实例，属毫秒级理论缝隙，现在彻底堵掉）；②`write_hosts` 以前每次都是「先 umount 再 bind」，中间几毫秒 `/system/etc/hosts` 会退回系统原始文件、钉定短暂失效——现在只要挂载点仍绑着自己的文件就只就地改写内容（同一个 inode，改完立刻生效）；③`hosts_mounted` 原来是「/proc/mounts 里有没有 /system/etc/hosts」，本机这个路径本身就是个 f2fs 挂载点（`/dev/block/dm-NN`），判定永远为真——改成比 inode（挂载点上的文件与 `$WORK` 同一个 inode 才算我们自己挂的），`uninstall.sh` 同理，不再误卸系统自带的挂载点；④顺手把历史版本「卸一层挂一层」叠出来的多层 bind 压回一层（每层都指向同一个 inode，卸掉不改变内容）
 
 ## 许可证
 
