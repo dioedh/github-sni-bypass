@@ -37,6 +37,17 @@
 | gist.github.com | ❌ 被按 SNI 单独拦截，页面打不开；内容可走 `gist.githubusercontent.com` 或 `api.github.com/gists` |
 | Google / YouTube | ❌ 整个 IP 段被黑洞，客户端手段无解 |
 
+### 已知边界：gist.github.com（2026-11-28 实测，模块运行中，策略 `-r 1+s:4`）
+
+```
+gist.github.com           连续 3 次 000 | rc=35（TLS 握手被重置，0.12–0.17s）
+20.6.7.17 / 140.82.113.4 / 185.199.108.133   三个 IP 全部 000 rc=35
+同一 IP 20.6.7.17：SNI=github.com → 200 ；SNI=gist.github.com → 000 rc=35
+gist.githubusercontent.com → 301（0.85s）；api.github.com/gists → 200
+```
+
+同 IP 只换 SNI 就一成功一失败，可判定为**按 SNI 值精确打击**，不是 DNS 或节点问题，记录分片对该域名无效。gist 内容读写仍可用，走 raw 或 API 即可。
+
 ## 安装
 
 ```sh
@@ -53,6 +64,7 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.3.
 
 - `ARGS`：ciadpi 参数。默认 `-r 1+s:4`（稳）。想更激进可换 `-s 1+s -f 1+s -t 8`（分片+假包，速度略快但高频使用更容易触发临时限速）。
 - `PIN_LIST`：域名=IP 的钉定表。
+- `AGH_USER` / `AGH_PASS`：AdGuardHome 管理页账号密码（默认 `root:root`）。
 - `ST_INTERVAL` / `ST_FAILS` / `ST_URL`：哨兵参数。
 
 改完重启模块或重启手机。
@@ -87,8 +99,6 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.github
 - **别连续快速刷同一个 GitHub 链接几十次**，会触发链路层临时封锁，几分钟自愈。
 - GitHub 的前端 IP（20.205.243.166 / 57.155.223.240）会轮流被临时封锁，哨兵会自动换节点，也可以手动 `rotate.sh auto`。
 - 模块只接管 TCP 443，QUIC（UDP 443）本来就已被系统 REJECT，无需处理。
-- 可搭配AdGuardHome使用，https://github.com/521xueweihan/GitHub520 ，不要开ipv6解析，拦截模式不要开强力模式！！！！！
-- 模块是以本人手机测试为准的，安装后效果自测。
 
 ## 卸载
 
@@ -98,3 +108,4 @@ Magisk 里删除模块即可，`uninstall.sh` 会自动：停哨兵、杀掉 cia
 
 - v1.2：DNS 钉定修正（按候选 IP 逐个删除再 add，避免重复项堆积）
 - v1.3：新增哨兵，自动修复进程/规则丢失、连续失败自动换节点
+- v1.3+：补充 gist.github.com 的实测边界（同 IP 换 SNI 对照）
