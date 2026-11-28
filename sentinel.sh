@@ -62,20 +62,47 @@ pincheck() {
 
 fails=0
 
-# 开机后先校验一次钉定，避免死节点一直撑到第一轮探测（开机初期网络还没稳）
-(sleep 45; pincheck) &
+# v1.4.3：钉定校验与 github.com 复检按 ST_PINCHECK_EVERY 独立走（默认 15 分钟），
+# 探测本身仍按 ST_INTERVAL。github.com 从「彻底不通」到被换掉的窗口从近 1 小时缩到 15 分钟。
+PIN_EVERY=${ST_PINCHECK_EVERY:-900}
+now=$(date +%s)
+# 开机 45 秒先校验一次：那会儿网络刚起来，钉定的死节点不该撑到第一轮探测
+next_pin=$((now + 45))
+log "钉定校验间隔 ${PIN_EVERY}s（0 = 跟着探测走）"
+
+tick() {
+  [ "$PIN_EVERY" = "0" ] && return 0
+  now=$(date +%s)
+  [ "$now" -lt "$next_pin" ] 2>/dev/null && return 0
+  next_pin=$((now + PIN_EVERY))
+  pincheck
+  if [ "${GH520:-1}" = "1" ] && [ -f "$MODDIR/gh520.sh" ]; then
+    sh "$MODDIR/gh520.sh" check >> "$LOG" 2>&1
+    # check 可能改写 hosts，动态 /32 规则跟着同步
+    ( . "$MODDIR/hosts-conf.sh" 2>/dev/null; dyn_apply ) >> "$LOG" 2>&1
+  fi
+}
 
 while true; do
   # v1.3.10：退避必须决定「下一次探测在多久之后」，不能先 sleep 一整个 INTERVAL
-  # 再看冷却——否则 ST_INTERVAL=3600 时 30/60 秒的退避等于不存在，一次瞬时失败要等一小时重试。
+  # 再看冷却——否则 ST_INTERVAL=3600 时 30/60 秒的退避等于不存在，一次瞬时失败要等一小时才重试。
   left=$(pr_cooldown_left)
   if [ "$left" -gt 0 ] 2>/dev/null; then
     [ "$left" -gt 180 ] && left=180
     log "冷却中（还剩 ${left}s），${left}s 后补测"
-    sleep "$left"
+    wait_s=$left
   else
-    sleep "$INTERVAL"
+    wait_s=$INTERVAL
   fi
+  # 分片睡（每片最多 60 秒），片与片之间检查钉定校验是否到期
+  slept=0
+  while [ "$slept" -lt "$wait_s" ]; do
+    step=60
+    [ $((wait_s - slept)) -lt 60 ] && step=$((wait_s - slept))
+    sleep "$step"
+    slept=$((slept + step))
+    tick
+  done
 
   # 代理或规则丢了先修（带 GHSNI_NO_SENTINEL，避免 service.sh 再拉一个哨兵）
   if [ -z "$(pidof ciadpi)" ] || ! iptables -t nat -S OUTPUT 2>/dev/null | grep -q -- "--dport 443"; then
@@ -109,9 +136,11 @@ while true; do
       pr_set cooldown_until 0
       # 每轮顺带检查 GitHub520 表是否需要刷新（距上次超过 GH520_MAX_AGE 才拉）
       [ -f "$MODDIR/gh520.sh" ] && sh "$MODDIR/gh520.sh" maybe >> "$LOG" 2>&1
-      # 顺带校验 hosts 里 github.com 的 IP 是否还通（自动表给的 IP 会被限速/失效）
-      [ -f "$MODDIR/gh520.sh" ] && sh "$MODDIR/gh520.sh" check >> "$LOG" 2>&1
-      pincheck
+      # v1.4.3：github.com 复检和钉定校验挪到 tick（默认 15 分钟一次），这里只在关闭 tick 时兜底
+      if [ "$PIN_EVERY" = "0" ]; then
+        [ -f "$MODDIR/gh520.sh" ] && sh "$MODDIR/gh520.sh" check >> "$LOG" 2>&1
+        pincheck
+      fi
       continue
     fi
   else

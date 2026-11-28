@@ -14,10 +14,11 @@ else
   echo "未运行"
 fi
 
-echo "=== 重定向规则（只作用于 GitHub 网段） ==="
+echo "=== 重定向规则（GitHub 网段 + 动态 /32） ==="
 cnt=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- "--dport 443")
+dyn=$(cat /data/adb/ghsni-dyn 2>/dev/null | grep -c '[0-9]')
 if [ "$cnt" -gt 0 ] 2>/dev/null; then
-  echo "共 $cnt 条（config 里 GH_CIDRS 有 $(echo "$GH_CIDRS" | wc -l) 个网段）"
+  echo "共 $cnt 条（静态网段 $(echo "$GH_CIDRS" | wc -l) 个，动态 /32 ${dyn:-0} 个，DYN_RULES=${DYN_RULES:-1}）"
   iptables -t nat -S OUTPUT | grep -- "--dport 443" | head -n 5
   [ "$cnt" -gt 5 ] && echo "  ..."
 else
@@ -29,7 +30,7 @@ if [ -f /data/local/tmp/ghsni-st.pid ]; then
   p=$(cat /data/local/tmp/ghsni-st.pid 2>/dev/null)
   if [ -n "$p" ] && kill -0 "$p" 2>/dev/null \
      && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q 'sentinel.sh'; then
-    echo "运行中 pid=$p interval=${ST_INTERVAL:-3600}s 阈值=${ST_FAILS:-3} 次"
+    echo "运行中 pid=$p interval=${ST_INTERVAL:-3600}s 阈值=${ST_FAILS:-3} 次 钉定校验=${ST_PINCHECK_EVERY:-900}s"
   else
     echo "未运行（pid 文件残留或已被其它进程复用，重启模块会重新拉起）"
   fi

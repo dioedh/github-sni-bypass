@@ -1,4 +1,4 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.4.2
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.4.3
 
 作者：Delete&
 
@@ -10,14 +10,15 @@
 - **TLS 分片过阻断**。策略 `-r 1+s:4`，在 ClientHello 的 SNI 位置切出 4 个 TLS 记录，让中间设备拼不出完整 SNI。
 - **hosts 自己写自己挂**。开机把钉定写进 `/data/adb/ghsni-hosts`，bind mount 到 `/system/etc/hosts`，写后 `chcon u:object_r:system_file:s0`。**不向 AdGuardHome 写任何东西，不依赖任何其他模块**（v1.3.4 / v1.4.0）。
 - **hosts 表自动更新**。每 6 小时拉 `https://raw.hellogithub.com/hosts`（GitHub520 项目发布的实时表），补齐 `api` / `codeload` / `*.githubassets.com` 等主域；自己的钉定优先，同域名不重复写入（v1.4.2）。
-- **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），哨兵每小时再复检一次；不通过就按 `GH520_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni-520-bad`，24 小时内直接跳过。
+- **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），之后每 15 分钟复检一次；不通过就按 `GH520_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni-520-bad`，24 小时内直接跳过。
+- **表外的 GitHub IP 也管**。自动表里 release 附件（S3）、`github.blog`、pipelines、fastly CDN 这些域名指向的 IP 不在那 15 个网段里，光靠静态规则等于裸连。`sync` 时把 hosts 里出现、但不在 `GH_CIDRS` 里的 GitHub 域名 IP 自动补成 `/32` 重定向规则（上限 `DYN_MAX=24` 条），hosts 一变就同步，下次重写时按新表增删（v1.4.3）。
 - **哨兵自愈**。进程或规则丢了自动拉起；探测连续失败自动换节点（见下一节）。
 - **两个附带工具**。`gist.sh` 走 API 读写 gist（网页被按 SNI 阻断，打不开）；`clean.sh` 在模块目录被手动删掉后负责收尾。
 
 ## 原理
 
 1. `ciadpi` 监听 `127.0.0.1:1081`（透明代理模式 `-E`）；
-2. `iptables -t nat` 只把 `GH_CIDRS` 里的出站 TCP 443 重定向过来，`uid 0` 提前 RETURN，防止代理自己的上游连接死循环；
+2. `iptables -t nat` 只把 `GH_CIDRS` 里的出站 TCP 443 重定向过来（15 条静态规则），`uid 0` 提前 RETURN，防止代理自己的上游连接死循环；静态网段管不到的 GitHub IP 由动态 `/32` 规则补齐（v1.4.3）；
 3. ciadpi 拆 TLS 记录，走原本线路发出去；
 4. hosts 先于 DNS 生效，把 `github.com` / `raw` / `api` / `codeload` / `avatars` / `objects` 等钉到实测可用的 IP；
 5. `dns-sync.sh` 负责组装 hosts 并挂载，`gh520.sh` 负责拉取与校验自动表；
@@ -27,13 +28,22 @@
 
 ## 哨兵
 
-`sentinel.sh` 每 `ST_INTERVAL` 秒（默认 3600）做一轮：
+`sentinel.sh` 里有两个节奏，别混在一起看：
+
+**探测循环，每 `ST_INTERVAL` 秒（默认 3600）**
 
 - 代理进程或 443 规则丢了 → 重跑 `service.sh` 拉起；
 - 以 `uid 2000` 请求 35KB 的 `LICENSE`，算 KB/s；响应码异常**或**速率低于 `ST_MIN_KBPS`（默认 10）都记一次失败；
-- 跑一次 `rotate.sh verify`：`PIN_LIST` 每一条做裸链 TCP + 走代理的端到端两层校验，不通就换节点；
-- 跑一次 `gh520.sh check`：复检 hosts 里 `github.com` 的 IP 还活不活，不活就切候选并重写 hosts；
-- 连续 `ST_FAILS` 次（默认 3）失败 → `rotate.sh auto` 换节点，10 秒后复测。
+- 连续 `ST_FAILS` 次（默认 3）失败 → `rotate.sh auto` 换节点，10 秒后复测；未到阈值才做 30/120 秒退避；
+- 成功时顺带跑一次 `gh520.sh maybe`，判断自动表要不要刷新。
+
+**校验 tick，每 `ST_PINCHECK_EVERY` 秒（默认 900，即 15 分钟；开机 45 秒先跑一次）**
+
+- `rotate.sh verify`：`PIN_LIST` 每一条做裸链 TCP + 走代理的端到端两层校验，不通就换；
+- `gh520.sh check`：复检 hosts 里 `github.com` 的 IP 还活不活，不活就切候选并重写 hosts；
+- 重写完顺手 `dyn_apply`，让动态 `/32` 规则跟着新的 hosts 增删。
+
+把 `ST_PINCHECK_EVERY` 设 0 就退回旧行为（两项校验跟着探测走，即 1 小时一次）。
 
 单实例，pid 在 `/data/local/tmp/ghsni-st.pid`，日志带 `[st]` 前缀。想快速验证就把 `ST_INTERVAL` 改 300。
 
@@ -88,8 +98,9 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.4.
 - `PIN_LIST`：初始钉定表。首次启动生成 `/data/adb/ghsni-pins` 后以状态文件为准；改了想生效先删状态文件。
 - `HOSTS_PIN`：1 = 接管 hosts；0 = 不写 hosts，只靠分片。
 - `GH520` / `GH520_URL` / `GH520_MAX_AGE` / `GH520_GH_FALLBACK`：自动表开关、数据源、刷新间隔（默认 21600 秒）、`github.com` 兜底候选。`GH520=0` 关掉自动表，不影响 `PIN_LIST`。
-- `ST_INTERVAL` / `ST_FAILS` / `ST_URL`：哨兵间隔、失败阈值、探测目标。
-- `ST_MIN_KBPS` / `ST_PINCHECK`：速率下限（0 = 关闭）、钉定自检开关。
+- `DYN_RULES` / `DYN_MAX` / `DYN_SUFFIX`：动态 `/32` 规则开关（默认 1）、条数上限（默认 24）、只对这些域名后缀生效（默认 `github githubusercontent githubassets ghcr.io`）。关掉就只保留 15 条静态网段。
+- `ST_INTERVAL` / `ST_FAILS` / `ST_URL`：探测间隔、失败阈值、探测目标。
+- `ST_MIN_KBPS` / `ST_PINCHECK` / `ST_PINCHECK_EVERY`：速率下限（0 = 关闭）、钉定自检开关、校验 tick 间隔（默认 900 秒，0 = 退回跟着探测走）。
 
 改完重启模块或重启手机。
 
@@ -119,7 +130,7 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 - 日志：`/data/adb/ghsni.log`
 - 代理在不在：`pidof ciadpi`
 - 哨兵在不在：`cat /data/local/tmp/ghsni-st.pid`，再 `kill -0 <pid>`
-- 规则在不在：`iptables -t nat -S OUTPUT | grep 443`（应该是 15 条左右）
+- 规则在不在：`iptables -t nat -S OUTPUT | grep 443`（15 条静态，可能再加几条动态 `/32`；`/data/adb/ghsni-dyn` 就是动态那批）
 - hosts 生效没：`mount | grep /system/etc/hosts`；`ls -lZ /system/etc/hosts` 标签必须是 `system_file`；`cat /system/etc/hosts` 看条目
 - 解析到哪：`adb shell ping -c 1 raw.githubusercontent.com`（第一行括号里就是 IP）
 - 测内容必须以非 root 身份（root 会绕过重定向）：
@@ -155,6 +166,7 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 - v1.4.0：修掉 hosts 钉定一直没生效的真因——bind mount 后 SELinux 标签是 `adb_data_file`，普通进程被拒读，补 `chcon system_file` 后当场生效；同时删除基于误诊的 AdGuardHome 判断
 - v1.4.1：自动表雏形（内置快照方案，随后被否决）
 - v1.4.2：自动表改为 `https://raw.hellogithub.com/hosts`，每 6 小时拉一次；`github.com` 交给自动表并加双次 TLS 校验、每小时复检、坏 IP 24 小时记忆
+- v1.4.3：补齐两个薄弱点。①自动表里不在 15 个静态网段的 GitHub IP（S3 附件、`github.blog`、pipelines、fastly）自动补成 `/32` 重定向规则，hosts 一变就同步，按新表增删；②`github.com` 复检与钉定校验从 1 小时缩到 15 分钟（独立 tick，探测仍按 `ST_INTERVAL`）
 
 ## 许可证
 

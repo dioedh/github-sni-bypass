@@ -1,7 +1,7 @@
 id=github-sni-bypass
 name=GitHub SNI Bypass (ciadpi)
-version=v1.4.2
-versionCode=17
+version=v1.4.3
+versionCode=18
 author=Delete&
 updateJson=https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/update.json
-description=主要功能：① TLS 分片绕开 GitHub 的 SNI 阻断，只接管 15 个 GitHub 网段，其余网页完全不受影响；② hosts 钉定（含 SELinux 标签修正），GitHub 域名不再被解析到不可达 IP；③ 每 6 小时自动更新 hosts 表（raw.hellogithub.com，无内置快照），github.com 的 IP 采纳前双次校验、运行时每小时复检，失效自动切候选并记忆坏 IP；④ 哨兵自检 + 限速识别 + 冷却退避 + 节点轮换，日志在 /data/adb/ghsni.log；⑤ 只改内存里的 hosts 挂载，不动系统分区，卸载即还原。
+description=主要功能：① TLS 分片绕开 GitHub 的 SNI 阻断，只接管 GitHub 自己的 IP（15 个静态网段 + 自动补的 /32 动态网段），其余网页完全不受影响；② hosts 钉定（含 SELinux 标签修正），GitHub 域名不再被解析到不可达 IP；③ 每 6 小时自动更新 hosts 表（raw.hellogithub.com，无内置快照），github.com 的 IP 采纳前双次校验、运行中每 15 分钟复检，失效自动切候选并记忆坏 IP；④ 哨兵自检 + 限速识别 + 冷却退避 + 节点轮换，日志在 /data/adb/ghsni.log；⑤ 只改内存里的 hosts 挂载，不动系统分区，卸载即还原。

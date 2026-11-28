@@ -58,6 +58,13 @@ for c in $GH_CIDRS; do
 done
 log "iptables: GitHub $n 个网段 443 -> $CIPORT ready"
 
+# v1.4.3：补上 hosts 里不在 GH_CIDRS 的 GitHub IP（/32 动态规则）
+if [ -f "$MODDIR/hosts-conf.sh" ]; then
+  . "$MODDIR/hosts-conf.sh"
+  dyn_apply
+  log "iptables: 动态 /32 规则 $(cat /data/adb/ghsni-dyn 2>/dev/null | wc -l) 条"
+fi
+
 # 后台写 DNS 钉定（只走 hosts，不碰任何其他模块）
 sh "$MODDIR/dns-sync.sh" >> "$LOG" 2>&1 &
 

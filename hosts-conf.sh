@@ -16,7 +16,7 @@ STATE520=/data/adb/ghsni-pins-520
 MB="# >>> ghsni pin >>>"
 ME="# <<< ghsni pin <<<"
 
-log_h() { echo "$(date '+%F %T') [dns] $*" ; }
+log_h() { echo "$(date '+%F %T') [dns] $*"; }
 
 # config.conf 的 PIN_LIST → "域名 IP" 行
 hosts_pin_list() {
@@ -100,6 +100,73 @@ write_hosts() {
     log_h "hosts bind 挂载失败"
     return 1
   fi
+  # v1.4.3：hosts 一变就有可能多出/少掉 GH_CIDRS 之外的 GitHub IP，规则跟着同步
+  dyn_apply
+}
+
+# ---- 动态网段（v1.4.3）----
+# 自动表里 release 附件（S3）、github.blog、pipelines.actions、fastly CDN 这些域名
+# 的 IP 不在 GH_CIDRS 里，静态规则管不到，等于裸连，被阻断时表现为大附件下载失败/极慢。
+# 这里把 hosts 里实际出现的 GitHub 域名 IP 补成 /32 规则，只增删自己加的那部分。
+DYNSTATE=/data/adb/ghsni-dyn
+
+dyn_wanted() {
+  [ -f "$WORK" ] || return 0
+  printf '%s\n' ${GH_CIDRS:-} > /data/local/tmp/.ghsni-cidr || return 0
+  awk -v max="${DYN_MAX:-24}" -v sfx="${DYN_SUFFIX:-github githubusercontent githubassets ghcr.io}" '
+    function ip2int(s,  a) { split(s, a, "."); return (a[1]*256+a[2])*65536+a[3]*256+a[4] }
+    BEGIN { n = split(sfx, S, " "); k = 0; out = 0 }
+    NR == FNR {
+      if ($0 == "") next
+      if (index($0, "/") > 0) { split($0, p, "/"); cn = p[1]; cb = p[2] + 0 }
+      else { cn = $0; cb = 32 }
+      k++; net[k] = ip2int(cn); bits[k] = cb
+      next
+    }
+    NF >= 2 {
+      ip = $1; d = $2
+      if (ip !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) next
+      matched = 0
+      for (j = 1; j <= n; j++) if (index(d, S[j]) > 0) matched = 1
+      if (!matched) next
+      v = ip2int(ip); cov = 0
+      for (j = 1; j <= k; j++) {
+        dv = 2 ^ (32 - bits[j])
+        if (int(v / dv) == int(net[j] / dv)) { cov = 1; break }
+      }
+      if (cov || saw[ip]) next
+      saw[ip] = 1
+      if (out >= max) next
+      out++; print ip
+    }
+  ' /data/local/tmp/.ghsni-cidr "$WORK"
+  rm -f /data/local/tmp/.ghsni-cidr
+}
+
+# 与 hosts 同步增量补规则；-C 判重所以可重复调用
+dyn_apply() {
+  [ "${DYN_RULES:-1}" = "1" ] || return 0
+  port=${CIPORT:-1081}
+  want=$(dyn_wanted)
+  if [ -f "$DYNSTATE" ]; then
+    for ip in $(cat "$DYNSTATE" 2>/dev/null); do
+      case " $want " in
+        *" $ip "*) ;;
+        *) while iptables -t nat -D OUTPUT -p tcp -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do :; done ;;
+      esac
+    done
+  fi
+  : > "$DYNSTATE.new"
+  added=0
+  for ip in $want; do
+    echo "$ip" >> "$DYNSTATE.new"
+    if ! iptables -t nat -C OUTPUT -p tcp -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; then
+      iptables -t nat -A OUTPUT -p tcp -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null && added=$((added + 1))
+    fi
+  done
+  mv -f "$DYNSTATE.new" "$DYNSTATE" 2>/dev/null
+  [ "$added" -gt 0 ] && log_h "动态网段：新增 $added 条 /32 规则（不在 GH_CIDRS 里的 GitHub IP）"
+  return 0
 }
 
 # ---- 探测节流 / 结果缓存 / 限速冷却（v1.3.7）----
