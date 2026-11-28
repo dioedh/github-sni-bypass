@@ -13,7 +13,7 @@
 LOG=/data/adb/ghsni.log
 PIDF=/data/local/tmp/ghsni-st.pid
 
-log() { echo "[clean] $*" ; echo "$(date '+%Y-%m-%d %H:%M:%S') [clean] $*" >>"$LOG" 2>/dev/null; }
+log() { echo "[clean] $*"; echo "$(date '+%Y-%m-%d %H:%M:%S') [clean] $*" >>"$LOG" 2>/dev/null; }
 
 # 1. 停哨兵（先停，否则它会立刻把 ciadpi 和规则拉回来）
 if [ -f "$PIDF" ]; then
@@ -39,10 +39,14 @@ if pidof ciadpi >/dev/null 2>&1; then
 fi
 rm -f /data/local/tmp/ciadpi.pid
 
-# 3. 删 443 重定向规则（循环删干净，可能有重复项）
+# 3. 删 443 重定向规则（v1.3.5 起是「按网段」多条，老的是一条全量，统一按特征清）
 del=0
-while iptables -t nat -C OUTPUT -p tcp --dport 443 -j REDIRECT --to-ports 1081 2>/dev/null; do
-  iptables -t nat -D OUTPUT -p tcp --dport 443 -j REDIRECT --to-ports 1081 2>/dev/null
+while :; do
+  r=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport 443" | head -n 1)
+  [ -z "$r" ] && break
+  set -- $r
+  shift
+  iptables -t nat -D "$@" 2>/dev/null || break
   del=$((del+1))
 done
 log "iptables 443 规则已删 $del 条"
@@ -52,8 +56,12 @@ while iptables -t nat -C OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/n
   iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null
 done
 
+# 5. hosts 兜底（v1.3.4）：解除 bind，删掉生成的文件
+if mount 2>/dev/null | grep -q " /system/etc/hosts "; then
+  umount /system/etc/hosts 2>/dev/null
+  log "hosts bind 已解除"
+fi
+rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad
+
 echo
-log "清理完成。AdGuardHome 里本模块写入的 DNS 重写（raw/avatars/objects.githubusercontent.com）"
-log "需要手动删：管理页 → 过滤器 → DNS 重写，或访问 API"
-log "  curl -u root:root -X POST 'http://127.0.0.1:<端口>/control/rewrite/delete' -d '{\"domain\":\"raw.githubusercontent.com\",\"answer\":\"185.199.111.133\"}'"
-log "完成后建议 adb reboot。"
+log "清理完成，建议 adb reboot。"

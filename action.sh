@@ -14,30 +14,53 @@ else
   echo "未运行"
 fi
 
-echo "=== 重定向规则 ==="
-iptables -t nat -S OUTPUT | grep -- "--dport 443" || echo "缺失"
+echo "=== 重定向规则（只作用于 GitHub 网段） ==="
+cnt=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- "--dport 443")
+if [ "$cnt" -gt 0 ] 2>/dev/null; then
+  echo "共 $cnt 条（config 里 GH_CIDRS 有 $(echo "$GH_CIDRS" | wc -l) 个网段）"
+  iptables -t nat -S OUTPUT | grep -- "--dport 443" | head -n 5
+  [ "$cnt" -gt 5 ] && echo "  ..."
+else
+  echo "缺失"
+fi
 
 echo "=== 哨兵 ==="
 if [ -f /data/local/tmp/ghsni-st.pid ]; then
   p=$(cat /data/local/tmp/ghsni-st.pid 2>/dev/null)
-  if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+  if [ -n "$p" ] && kill -0 "$p" 2>/dev/null \
+     && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q 'sentinel.sh'; then
     echo "运行中 pid=$p interval=${ST_INTERVAL:-3600}s 阈值=${ST_FAILS:-3} 次"
   else
-    echo "未运行（pid 文件残留，重启模块会重新拉起）"
+    echo "未运行（pid 文件残留或已被其它进程复用，重启模块会重新拉起）"
   fi
 else
   echo "未运行"
 fi
 
-echo "=== DNS 钉定 ==="
-YAML=/data/adb/agh/bin/AdGuardHome.yaml
-PORT=$(sed -n '/^http:/,/^[a-z]/p' "$YAML" 2>/dev/null | grep -m1 'address:' | sed -E 's#.*:([0-9]+).*#\1#')
-if [ -n "$PORT" ]; then
-  doms=$(echo "$PIN_LIST" | awk -F= 'NF{printf "%s%s", sep, $1; sep="|"}')
-  curl -s -m 4 -u "${AGH_USER:-root}:${AGH_PASS:-root}" "http://127.0.0.1:$PORT/control/rewrite/list" \
-    | tr '}' '\n' | grep -E "$doms" | sed 's/^.*"domain":"/  /;s/","answer":"/  ->  /;s/".*/  /' | head -10
+echo "=== DNS 钉定（hosts bind） ==="
+if mount 2>/dev/null | grep -q " /system/etc/hosts "; then
+  lab=$(ls -lZ /system/etc/hosts 2>/dev/null | awk '{print $5}')
+  case "$lab" in
+    *system_file*) echo "hosts bind：已挂载，标签 $lab（生效）" ;;
+    *) echo "hosts bind：已挂载，但标签 $lab —— 非 system_file 时系统解析会忽略，需重跑 dns-sync.sh" ;;
+  esac
 else
-  echo "AGH 未运行或无配置"
+  echo "hosts bind：未挂载（只靠 TLS 分片也能过 GitHub，钉定只是解析兜底）"
+fi
+if [ -f /data/adb/ghsni-pins ]; then
+  sed 's/^/  /' /data/adb/ghsni-pins | head -n 10
+else
+  echo "  状态文件 /data/adb/ghsni-pins 不存在"
+fi
+echo
+echo "=== GitHub520（主域 IP 表） ==="
+if [ -f /data/adb/ghsni-pins-520 ]; then
+  echo "  条数：$(wc -l < /data/adb/ghsni-pins-520)"
+  ts=$(cat /data/adb/ghsni-520-stamp 2>/dev/null)
+  [ -n "$ts" ] && echo "  最后更新：$(date -d "@$ts" '+%F %T' 2>/dev/null || echo "$ts")"
+  grep -E '^github\.com |^api\.github\.com ' /data/adb/ghsni-pins-520 | sed 's/^/  /'
+else
+  echo "  未同步（sh gh520.sh sync）"
 fi
 
 echo "=== 最近日志 ==="

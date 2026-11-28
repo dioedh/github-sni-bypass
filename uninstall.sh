@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# 卸载时撤干净：停进程、停哨兵、删 iptables 规则、删除本模块写入的 DNS 重写
+# 卸载时撤干净：停进程、停哨兵、删 iptables 规则、解除 hosts 钉定
 MODDIR=${0%/*}
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 CIPORT=${CIPORT:-1081}
@@ -19,20 +19,20 @@ if [ -f /data/local/tmp/ciadpi.pid ]; then
 fi
 for p in $(pidof ciadpi); do kill -9 "$p" 2>/dev/null; done
 
-while iptables -t nat -D OUTPUT -p tcp --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null; do :; done
+# 删掉所有 dport 443 的重定向规则（v1.3.5 起是「按网段」的多条规则，老版本是一条全量规则）
+while :; do
+  line=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport 443" | head -n 1)
+  [ -z "$line" ] && break
+  set -- $line
+  shift
+  iptables -t nat -D "$@" 2>/dev/null || break
+done
+while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
 
-YAML=/data/adb/agh/bin/AdGuardHome.yaml
-PORT=$(sed -n '/^http:/,/^[a-z]/p' "$YAML" 2>/dev/null | grep -m1 'address:' | sed -E 's#.*:([0-9]+).*#\1#')
-if [ -n "$PORT" ]; then
-  echo "$PIN_LIST" | while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    d=${line%%=*}
-    for old in 185.199.108.133 185.199.109.133 185.199.110.133 185.199.111.133 "${line#*=}"; do
-      curl -s -o /dev/null -m 5 -u "${AGH_USER:-root}:${AGH_PASS:-root}" -H 'Content-Type: application/json' \
-        -X POST -d "{\"domain\":\"$d\",\"answer\":\"$old\"}" "http://127.0.0.1:$PORT/control/rewrite/delete"
-    done
-  done
-  curl -s -o /dev/null -m 5 -u "${AGH_USER:-root}:${AGH_PASS:-root}" -X POST "http://127.0.0.1:$PORT/control/cache_clear"
+# hosts 钉定：先解除 bind，再清生成的文件（不清的话下次装会以旧状态为准）
+if mount 2>/dev/null | grep -q " /system/etc/hosts "; then
+  umount /system/etc/hosts 2>/dev/null
 fi
+rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad
 
 rm -f /data/adb/ghsni.log
