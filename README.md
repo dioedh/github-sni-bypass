@@ -2,7 +2,7 @@
 
 作者：Delete&
 
-> **Windows 桌面版**：同一套思路做成了独立程序（hosts 钉定 + 本地 SOCKS + PAC + 网段重定向，单按钮开关）。源码和安装包在 [pc/](pc/)。
+> **Windows 桌面版**：同一套思路做成了独立程序（hosts 钉定 + 本地 SOCKS + PAC + 网段重定向，单按钮开关），单独一个仓库：[dioedh/github-sni-bypass-pc](https://github.com/dioedh/github-sni-bypass-pc)。
 
 在手机本地跑 [byedpi/ciadpi](https://github.com/hufrea/byedpi)，用 TLS 记录分片绕过针对 `github.com` 的 SNI 阻断；同时用自己的 hosts 表解 DNS 污染。全程不占 VPN 槽、不做 MITM、不装证书。
 
