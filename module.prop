@@ -1,6 +1,6 @@
 id=github-sni-bypass
 name=GitHub SNI Bypass (ciadpi)
-version=v1.3
-versionCode=4
+version=v1.3.1
+versionCode=5
 author=Delete&
-description=v1.3 新增哨兵：定时自检 GitHub 连通性，代理或规则丢失自动修复，连续失败自动换节点。本机 ciadpi 透明代理 + iptables 443 重定向 + AdGuardHome DNS 钉定，策略 TLS 记录分片 1+s:4。可用：github.com / api / raw / codeload / avatars。不占 VPN 槽、不做 MITM、不装证书。
+description=v1.3.1：文档补齐（README 补 gist 边界与注意事项），功能与 v1.3 一致。本机 ciadpi 透明代理 + iptables 443 重定向 + AdGuardHome DNS 钉定 + 哨兵自检，策略 TLS 记录分片 1+s:4。可用：github.com / api / raw / codeload / avatars。不占 VPN 槽、不做 MITM、不装证书。
