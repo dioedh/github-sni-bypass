@@ -6,19 +6,19 @@
 
 ## 它现在做什么
 
-- **只管 GitHub 的流量**。iptables 只把 15 个 GitHub 网段（`config.conf` 的 `GH_CIDRS`）的出站 TCP 443 重定向到本地代理，其他网站的 443 完全不碰（v1.3.5 起）。
+- **只管 GitHub 的流量**。iptables 只把 15 个 GitHub 网段（`config.conf` 的 `GH_CIDRS`）的出站 TCP 443 重定向到本地代理，其他网站的 443 完全不碰。
 - **TLS 分片过阻断**。策略 `-r 1+s:4`，在 ClientHello 的 SNI 位置切出 4 个 TLS 记录，让中间设备拼不出完整 SNI。
-- **hosts 自己写自己挂**。开机把钉定写进 `/data/adb/ghsni-hosts`，bind mount 到 `/system/etc/hosts`，写后 `chcon u:object_r:system_file:s0`。**不向 AdGuardHome 写任何东西，不依赖任何其他模块**（v1.3.4 / v1.4.0）。
-- **hosts 表自动更新**。每 6 小时拉 `https://raw.hellogithub.com/hosts`（GitHub520 项目发布的实时表），补齐 `api` / `codeload` / `*.githubassets.com` 等主域；自己的钉定优先，同域名不重复写入（v1.4.2）。
+- **hosts 自己写自己挂**。开机把钉定写进 `/data/adb/ghsni-hosts`，bind mount 到 `/system/etc/hosts`，写后 `chcon u:object_r:system_file:s0`。**不向 AdGuardHome 写任何东西，不依赖任何其他模块**。
+- **hosts 表自动更新**。每 6 小时拉 `https://raw.hellogithub.com/hosts`（GitHub520 项目发布的实时表），补齐 `api` / `codeload` / `*.githubassets.com` 等主域；自己的钉定优先，同域名不重复写入。
 - **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），之后每 15 分钟复检一次；不通过就按 `GH520_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni-520-bad`，24 小时内直接跳过。
-- **表外的 GitHub IP 也管**。自动表里 release 附件（S3）、`github.blog`、pipelines、fastly CDN 这些域名指向的 IP 不在那 15 个网段里，光靠静态规则等于裸连。`sync` 时把 hosts 里出现、但不在 `GH_CIDRS` 里的 GitHub 域名 IP 自动补成 `/32` 重定向规则（上限 `DYN_MAX=24` 条），hosts 一变就同步，下次重写时按新表增删（v1.4.3）。
+- **表外的 GitHub IP 也管**。自动表里 release 附件（S3）、`github.blog`、pipelines、fastly CDN 这些域名指向的 IP 不在那 15 个网段里，光靠静态规则等于裸连。`sync` 时把 hosts 里出现、但不在 `GH_CIDRS` 里的 GitHub 域名 IP 自动补成 `/32` 重定向规则（上限 `DYN_MAX=24` 条），hosts 一变就同步，下次重写时按新表增删。
 - **哨兵自愈**。进程或规则丢了自动拉起；探测连续失败自动换节点（见下一节）。
 - **两个附带工具**。`gist.sh` 走 API 读写 gist（网页被按 SNI 阻断，打不开）；`clean.sh` 在模块目录被手动删掉后负责收尾。
 
 ## 原理
 
 1. `ciadpi` 监听 `127.0.0.1:1081`（透明代理模式 `-E`）；
-2. `iptables -t nat` 只把 `GH_CIDRS` 里的出站 TCP 443 重定向过来（15 条静态规则），`uid 0` 提前 RETURN，防止代理自己的上游连接死循环；静态网段管不到的 GitHub IP 由动态 `/32` 规则补齐（v1.4.3）；
+2. `iptables -t nat` 只把 `GH_CIDRS` 里的出站 TCP 443 重定向过来（15 条静态规则），`uid 0` 提前 RETURN，防止代理自己的上游连接死循环；静态网段管不到的 GitHub IP 由动态 `/32` 规则补齐；
 3. ciadpi 拆 TLS 记录，走原本线路发出去；
 4. hosts 先于 DNS 生效，把 `github.com` / `raw` / `api` / `codeload` / `avatars` / `objects` 等钉到实测可用的 IP；
 5. `dns-sync.sh` 负责组装 hosts 并挂载，`gh520.sh` 负责拉取与校验自动表；
@@ -32,18 +32,18 @@
 
 **探测循环，每 `ST_INTERVAL` 秒（默认 3600）**
 
-- 代理进程或 443 规则丢了 → 重跑 `service.sh` 拉起。规则检查是 15 个网段**逐条 `-C` 校验**，丢一半也会被抓到（v1.4.5）；
-- 以 `uid 2000` 请求 35KB 的 `LICENSE`，算 KB/s；响应码异常**或**速率低于 `ST_MIN_KBPS`（默认 10）都记一次失败；主目标不通时用 `ST_URL2`（默认 `https://api.github.com/`）兜一层，该轮跳过速率判定（v1.4.5）；
-- 兜底连续 `ST_VIAFB_MAX` 轮（默认 3）都是 api 撑着 → 单独给 `raw` 重选钉定（`rotate.sh reprobe`），不让 api 的假象把死掉的 raw 盖住（v1.4.7）；
-- 连续 `ST_FAILS` 次（默认 3）失败 → **先重拉一次代理**（`GHSNI_FAST=1 sh service.sh`），专治进程在、规则在、转发卡死；重拉后还失败才 `rotate.sh auto` 换节点，10 秒后复测；未到阈值才做 30/120 秒退避（v1.4.7）；
+- 代理进程或 443 规则丢了 → 重跑 `service.sh` 拉起。规则检查是 15 个网段**逐条 `-C` 校验**，丢一半也会被抓到；
+- 以 `uid 2000` 请求 35KB 的 `LICENSE`，算 KB/s；响应码异常**或**速率低于 `ST_MIN_KBPS`（默认 10）都记一次失败；主目标不通时用 `ST_URL2`（默认 `https://api.github.com/`）兜一层，该轮跳过速率判定；
+- 兜底连续 `ST_VIAFB_MAX` 轮（默认 3）都是 api 撑着 → 单独给 `raw` 重选钉定（`rotate.sh reprobe`），不让 api 的假象把死掉的 raw 盖住；
+- 连续 `ST_FAILS` 次（默认 3）失败 → **先重拉一次代理**（`GHSNI_FAST=1 sh service.sh`），专治进程在、规则在、转发卡死；重拉后还失败才 `rotate.sh auto` 换节点，10 秒后复测；未到阈值才做 30/120 秒退避；
 - 成功时顺带跑一次 `gh520.sh maybe`，判断自动表要不要刷新。
 
 **校验 tick，每 `ST_PINCHECK_EVERY` 秒（默认 900，即 15 分钟；开机 45 秒先跑一次）**
 
-- 先查 hosts：bind 还在不在、标记还在不在，不在就重写重挂（v1.4.5）。`rotate.sh verify` 用的是 `--resolve`、绕过了 hosts，所以这一步必须单独做；
-- `rotate.sh verify light`：只做走代理的端到端判定（3 次 curl），不通就换。手动跑 `verify`（不带 `light`）仍是两层校验。**判死改为 3 次里过 2 次**：第一次就过只花 1 次请求，第一次不过才补测两次，两次都过也算活（v1.4.6）。单次 3 秒 RST 不再当成死节点。
+- 先查 hosts：bind 还在不在、标记还在不在，不在就重写重挂。`rotate.sh verify` 用的是 `--resolve`、绕过了 hosts，所以这一步必须单独做；
+- `rotate.sh verify light`：只做走代理的端到端判定（3 次 curl），不通就换。手动跑 `verify`（不带 `light`）仍是两层校验。**判死改为 3 次里过 2 次**：第一次就过只花 1 次请求，第一次不过才补测两次，两次都过也算活。单次 3 秒 RST 不再当成死节点。
 - `gh520.sh check`：复检 hosts 里 `github.com` 的 IP 还活不活，不活就切候选并重写 hosts；
-- 重写完顺手 `dyn_apply`，让动态 `/32` 规则跟着新的 hosts 增删（`GH520=0` 时也会跑，v1.4.7）；
+- 重写完顺手 `dyn_apply`，让动态 `/32` 规则跟着新的 hosts 增删（`GH520=0` 时也会跑）；
 - 顺带 `log_rotate`：日志超过 `LOG_MAX`（默认 200KB）就截到最近 400 行。
 
 把 `ST_PINCHECK_EVERY` 设 0 就退回旧行为（两项校验跟着探测走，即 1 小时一次）。
@@ -81,8 +81,8 @@ sh gist.sh create <文件> [描述]   # 新建 gist（需 GIST_TOKEN，默认公
 ## 安装
 
 ```sh
-adb push github-sni-bypass-v1.4.2.zip /data/local/tmp/
-adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.4.2.zip"
+adb push github-sni-bypass-v1.5.1.zip /data/local/tmp/
+adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.5.1.zip"
 # 或 Magisk App → 模块 → 从本地安装，选该 zip
 ```
 
@@ -102,10 +102,10 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.4.
 - `HOSTS_PIN`：1 = 接管 hosts；0 = 不写 hosts，只靠分片。
 - `GH520` / `GH520_URL` / `GH520_MAX_AGE` / `GH520_GH_FALLBACK`：自动表开关、数据源、刷新间隔（默认 21600 秒）、`github.com` 兜底候选。`GH520=0` 关掉自动表，不影响 `PIN_LIST`。
 - `DYN_RULES` / `DYN_MAX` / `DYN_SUFFIX`：动态 `/32` 规则开关（默认 1）、条数上限（默认 24）、只对这些域名后缀生效（默认 `github githubusercontent githubassets ghcr.io`）。关掉就只保留 15 条静态网段。
-- `ST_INTERVAL` / `ST_FAILS` / `ST_URL` / `ST_URL2`：探测间隔、失败阈值、探测目标、兜底目标（v1.4.5）。
+- `ST_INTERVAL` / `ST_FAILS` / `ST_URL` / `ST_URL2`：探测间隔、失败阈值、探测目标、兜底目标。
 - `ST_MIN_KBPS` / `ST_PINCHECK` / `ST_PINCHECK_EVERY` / `VERIFY_CACHE_TTL`：速率下限（0 = 关闭）、钉定自检开关、校验 tick 间隔（默认 900 秒，0 = 退回跟着探测走）、verify 结论复用时长（默认 600 秒，只对手动连续调用有意义）。
-- `ST_VIAFB_MAX`：兜底连续多少轮就单独给 `raw` 重选钉定，默认 3，设 0 关闭（v1.4.7）。
-- `LOG_MAX`：日志上限，默认 204800 字节（v1.4.5）。超了截到最近 400 行。
+- `ST_VIAFB_MAX`：兜底连续多少轮就单独给 `raw` 重选钉定，默认 3，设 0 关闭。
+- `LOG_MAX`：日志上限，默认 204800 字节。超了截到最近 400 行。
 
 改完重启模块或重启手机。
 
@@ -149,10 +149,10 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 - 模块只接管 TCP 443，QUIC（UDP 443）已被系统 REJECT，无需处理；ssh（22）/ git 协议（9418）不覆盖。
 - `gist.github.com` 是按 SNI 单独拦截的，分片无效，页面打不开属正常。
 - 换了网络（Wi-Fi 与移动数据互切）后建议跑一次 `rotate.sh test`，钉定的 185.199.x 在不同链路上表现不同。
-- 候选地址只有 `185.199.109 / 110 / 111 / 108` 四个（按本机实测的稳定性排序），`185.199.112.133` 实测一触即断，已从候选里去掉（v1.4.6）。
+- 候选地址只有 `185.199.109 / 110 / 111 / 108` 四个（按本机实测的稳定性排序），`185.199.112.133` 实测一触即断，已从候选里去掉。
 - 改完 `config.conf`（含哨兵参数）需重启模块或重启手机才生效。
 - **别用 `rm -rf /data/adb/modules/github-sni-bypass` 卸载**：那样 `uninstall.sh` 不执行，进程和 iptables 规则会留下。真发生了就跑 `clean.sh`，再重启。
-- **别手动改 `/system/etc/hosts`**：v1.3.4 起它是 bind mount，文件级覆盖，重启后被重写。要加条目写进 `/data/adb/ghsni-hosts-base`，或把 `HOSTS_PIN` 设 0。
+- **别手动改 `/system/etc/hosts`**：它是 bind mount，文件级覆盖，重启后被重写。要加条目写进 `/data/adb/ghsni-hosts-base`，或把 `HOSTS_PIN` 设 0。
 - 探测用的是 `su 2000 -c`，这是 Magisk 的语法；KernelSU / APatch 下大概率失效。
 - 没有 IPv6 处理，也没法排除单个应用（全局生效）。
 
