@@ -102,6 +102,8 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.github
 - `gist.github.com` 是按 SNI 单独拦截的，记录分片对它无效（同 IP 换 SNI 可复现），页面打不开属正常，内容走 raw 或 API。
 - 换了网络（Wi-Fi 与移动数据互切）后建议跑一次 `rotate.sh test` 确认节点可达，因为钉定的 185.199.x 在不同链路上表现不同。
 - 改完 `config.conf`（含哨兵参数）需要重启模块或重启手机才生效。
+- 可搭配AdGuardHome使用， https://github.com/521xueweihan/GitHub520 ，不要开ipv6解析，拦截模式不要开强力模式！！！！！
+- 模块是以本人手机测试为准的，安装后效果自测。
 
 ## 卸载
 
