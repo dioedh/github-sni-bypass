@@ -1,4 +1,4 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.3.1
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.3.2
 
 作者：Delete&
 
@@ -51,12 +51,18 @@ gist.githubusercontent.com → 301（0.85s）；api.github.com/gists → 200
 ## 安装
 
 ```sh
-adb push github-sni-bypass-v1.3.1.zip /data/local/tmp/
-adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.3.1.zip"
+adb push github-sni-bypass-v1.3.2.zip /data/local/tmp/
+adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.3.2.zip"
 # 或者直接在 Magisk App → 模块 → 从本地安装 选择该 zip
 ```
 
 安装后重启生效（模块会在开机 `sys.boot_completed` 后启动）。
+
+## 更新
+
+模块自带更新源（`module.prop` 里的 `updateJson` 指向本仓库 `main` 分支的 `update.json`）。Magisk App 的模块页会显示「有更新」，点一下直接下载新 zip 装上去，不用自己盯仓库。
+
+发新版时只需要改三处：`module.prop` 的 `version` / `versionCode`、`update.json` 里同样的两个字段和 `zipUrl`（指向新 Release 的附件直链）。`versionCode` 必须递增，否则 Magisk 不认为有新版本。
 
 ## 配置
 
@@ -83,6 +89,10 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh test"
 
 # 手动钉定单条
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.githubusercontent.com 185.199.108.133"
+
+# 模块目录被手动删除后的兜底清理（不依赖模块目录，单独拷出来跑）
+adb push clean.sh /data/local/tmp/
+adb shell su -c "sh /data/local/tmp/clean.sh"
 ```
 
 ## 排查
@@ -102,8 +112,23 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.github
 - `gist.github.com` 是按 SNI 单独拦截的，记录分片对它无效（同 IP 换 SNI 可复现），页面打不开属正常，内容走 raw 或 API。
 - 换了网络（Wi-Fi 与移动数据互切）后建议跑一次 `rotate.sh test` 确认节点可达，因为钉定的 185.199.x 在不同链路上表现不同。
 - 改完 `config.conf`（含哨兵参数）需要重启模块或重启手机才生效。
-- 可搭配AdGuardHome使用， https://github.com/521xueweihan/GitHub520 ，不要开ipv6解析，拦截模式不要开强力模式！！！！！
-- 模块是以本人手机测试为准的，安装后效果自测。
+- **别用 `rm -rf /data/adb/modules/github-sni-bypass` 卸载**：那样 `uninstall.sh` 不会执行，ciadpi 进程和 iptables 那两条规则会留在系统里。真发生了就跑上一节的 `clean.sh`（会顺手删规则、杀进程），再重启。
+
+## 许可证
+
+GPL-3.0（见 `LICENSE`）。改造后如果要分发，同样得开源。
+
+## 自己打包
+
+仓库根的 `build.sh` 一条命令出包：
+
+```sh
+./build.sh     # 依赖 zip、sha256sum；Termux 下 pkg install zip coreutils
+```
+
+它会按固定条目顺序把 `module.prop`、各脚本、`README.md`、`bin/ciadpi` 打进 `../github-sni-bypass-<version>.zip` 并打印 sha256。
+
+**不要用 Windows 文件管理器压缩**：它不保留 unix 权限位，`bin/ciadpi` 装到手机上会变成不可执行，模块直接起不来。
 
 ## 卸载
 
@@ -115,3 +140,4 @@ Magisk 里删除模块即可，`uninstall.sh` 会自动：停哨兵、杀掉 cia
 - v1.3：新增哨兵，自动修复进程/规则丢失、连续失败自动换节点
 - v1.3+：补充 gist.github.com 的实测边界（同 IP 换 SNI 对照）
 - v1.3.1：README 的「注意」补充 gist 拦截、换网络校验、改配置需重启三条；无功能变更
+- v1.3.2：加 Magisk 自动更新源（update.json / updateJson）、独立清理脚本 clean.sh、GPL-3.0 许可证与 build.sh；无功能变更
