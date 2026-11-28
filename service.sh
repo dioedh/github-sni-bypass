@@ -10,6 +10,30 @@ log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 CIPORT=${CIPORT:-1081}
 ARGS=${ARGS:-"-E -i 127.0.0.1 -p $CIPORT -r 1+s:4"}
 
+# v1.4.9：service.sh 加互斥。它开头会「杀掉所有 ciadpi 再启动」，
+# 两个实例撞在一起时，先起的那个刚起来就被后来的杀掉，后来的又抢不到端口，
+# 结果是两头空（日志里表现为「ERROR ciadpi 启动失败」+ 几秒没代理）。
+# v1.5.1：抢锁改成「建目录」——mkdir 是原子的，不会出现两个实例同时看到「没锁」
+# 再把 pid 写进同名文件（给排查和体检看）。.d 目录存在就代表锁被占。
+LOCK=/data/local/tmp/ghsni-svc.lock
+LOCKD="$LOCK.d"
+if ! mkdir "$LOCKD" 2>/dev/null; then
+  lp=$(cat "$LOCK" 2>/dev/null)
+  if [ -n "$lp" ] && [ -r "/proc/$lp/cmdline" ] && \
+     tr '\0' ' ' < "/proc/$lp/cmdline" 2>/dev/null | grep -q 'service\.sh'; then
+    log "另一个 service.sh 正在跑（pid=$lp），本次直接退出（exit 3）"
+    exit 3
+  fi
+  # 残留锁（上个实例被 kill -9）：清掉再抢一次
+  rm -rf "$LOCKD"; rm -f "$LOCK"
+  if ! mkdir "$LOCKD" 2>/dev/null; then
+    log "抢锁失败（另一个实例刚抢到），本次退出（exit 3）"
+    exit 3
+  fi
+fi
+echo $$ > "$LOCK"
+trap 'rm -f "$LOCK"; rmdir "$LOCKD" 2>/dev/null' EXIT INT TERM
+
 chmod 755 "$MODDIR/bin/ciadpi" 2>/dev/null
 
 # v1.4.5：开机顺手清一次超长日志（哨兵 tick 里也会调）
@@ -46,7 +70,7 @@ sleep 1
 sleep 2
 
 if [ -z "$(pidof ciadpi)" ]; then
-  log "ERROR ciadpi 启动失败"
+  log "ERROR ciadpi 启动失败（端口 $CIPORT 可能被占用，或 bin/ciadpi 不可执行）"
   exit 1
 fi
 log "ciadpi started pid=$(cat "$PIDFILE" 2>/dev/null) args=$ARGS"

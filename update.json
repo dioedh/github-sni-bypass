@@ -1,6 +1,6 @@
 {
-  "version": "v1.4.8",
-  "versionCode": 23,
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.4.8/github-sni-bypass-v1.4.8.zip",
-  "changelog": "v1.4.8：①restarted 只在「重拉后还失败」时复位，重拉就恢复的话下次真卡死会跳过重拉——现在当轮通了就复位；②探测成功改记 probe_ok，不再占用 verify 的 cache_ok，钉定校验不会被单域探测的结论顶掉；③HOSTS_SPREAD 开机也做一次分散；④state_init 在 PIN_LIST 为空时不再修剪钉定表（config 没读到会把整张表清成 0 条）；兜底目标超时 20s→10s，日志轮转换到循环开头。"
+  "version": "v1.5.1",
+  "versionCode": 26,
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.5.1/github-sni-bypass-v1.5.1.zip",
+  "changelog": "v1.5.1：①service.sh 抢锁改成 mkdir 建目录，原子抢占，两个实例同时启动不会都看到「没锁」；②write_hosts 只要挂载点仍绑着自己的文件就只就地改写（同一 inode，改完立即生效），不再 umount+bind，去掉那几毫秒钉定失效空窗；③hosts_mounted 从「/proc/mounts 有没有 /system/etc/hosts」改成比 inode（本机该路径本身是 f2fs 挂载点，旧判据永远为真），uninstall.sh 同理，不再误卸系统挂载点；④把历史版本叠出的多层 bind 压回一层；⑤uninstall.sh / clean.sh 补删锁目录。"
 }

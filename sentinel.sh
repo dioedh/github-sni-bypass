@@ -172,7 +172,9 @@ while true; do
   # 代理或规则丢了先修（带 GHSNI_NO_SENTINEL，避免 service.sh 再拉一个哨兵）
   if [ -z "$(pidof ciadpi)" ] || ! rules_ok; then
     log "检测到代理进程或重定向规则缺失，重跑 service.sh"
-    GHSNI_NO_SENTINEL=1 sh "$MODDIR/service.sh" &
+    # v1.5.0：同步执行并看返回值。exit 3 = 被互斥锁挡住（另一个实例正在跑）
+    GHSNI_NO_SENTINEL=1 sh "$MODDIR/service.sh" >> "$LOG" 2>&1
+    [ "$?" = "3" ] && log "重拉被互斥锁挡住（另一个 service.sh 正在跑），本轮只等它自己起来"
     sleep 20
   fi
 
@@ -237,7 +239,15 @@ while true; do
     # 换节点永远换不好，重拉一次 service.sh 才有用。
     if [ "$restarted" = "0" ]; then
       log "连续 $fails 次失败，先重拉代理（service.sh）再看是不是节点问题"
+      # v1.5.0：被互斥锁挡住（exit 3）说明另一个实例正在拉，这一轮不算「重拉完成」，
+      # 否则会把 restarted 置 1，下次直接跳去 rotate.sh auto 换节点（换节点治不好卡死）
       GHSNI_FAST=1 GHSNI_NO_SENTINEL=1 sh "$MODDIR/service.sh" >> "$LOG" 2>&1
+      rc=$?
+      if [ "$rc" = "3" ]; then
+        log "重拉被互斥锁挡住（另一个 service.sh 正在跑），本轮保留失败计数"
+        pr_set cooldown_until $(( $(date +%s) + 30 ))
+        continue
+      fi
       restarted=1
       fails=0
       sleep 5

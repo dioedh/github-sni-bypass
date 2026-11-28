@@ -38,6 +38,8 @@ if pidof ciadpi >/dev/null 2>&1; then
   done
 fi
 rm -f /data/local/tmp/ciadpi.pid
+rm -f /data/local/tmp/ghsni-svc.lock
+rm -rf /data/local/tmp/ghsni-svc.lock.d
 
 # 3. 删 443 重定向规则（v1.3.5 起是「按网段」多条，老的是一条全量，统一按特征清）
 del=0

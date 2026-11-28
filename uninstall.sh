@@ -31,9 +31,15 @@ done
 while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
 
 # hosts 钉定：先解除 bind，再清生成的文件（不清的话下次装会以旧状态为准）
-if mount 2>/dev/null | grep -q " /system/etc/hosts "; then
+# 只卸「绑的是我们自己的文件」那一层，别误卸系统自带的 /system/etc/hosts 挂载点
+a=$(stat -c '%d:%i' /system/etc/hosts 2>/dev/null)
+b=$(stat -c '%d:%i' /data/adb/ghsni-hosts 2>/dev/null)
+if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
   umount /system/etc/hosts 2>/dev/null
 fi
 rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new
+
+rm -f /data/local/tmp/ghsni-svc.lock
+rm -rf /data/local/tmp/ghsni-svc.lock.d
 
 rm -f /data/adb/ghsni.log

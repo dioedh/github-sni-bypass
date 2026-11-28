@@ -64,7 +64,15 @@ hosts_base() {
   fi
 }
 
-hosts_mounted() { mount 2>/dev/null | grep -q " /system/etc/hosts "; }
+# v1.5.1：不能用「/proc/mounts 里有没有 /system/etc/hosts」判断——本机 /system/etc/hosts
+# 自己就是一个 f2fs 挂载点（/dev/block/dm-NN），这条永远在，判定永远为真。
+# 改成比 inode：bind 挂载点上看到的文件 inode 和我们的 $WORK 相同，才算「我们挂上了」。
+hosts_mounted() {
+  [ -f "$WORK" ] || return 1
+  a=$(stat -c '%d:%i' /system/etc/hosts 2>/dev/null)
+  b=$(stat -c '%d:%i' "$WORK" 2>/dev/null)
+  [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]
+}
 
 hosts_off() {
   if hosts_mounted; then
@@ -96,8 +104,23 @@ write_hosts() {
   # 无权限读取 → hosts 写得再对也不参与解析（实测：写 9.9.9.9 仍解析成 DNS 结果）。
   # 改成 system_file 后立即生效。
   command -v chcon >/dev/null 2>&1 && chcon u:object_r:system_file:s0 "$WORK" 2>/dev/null
-  # 先卸再挂，避免 bind 叠 bind
-  if hosts_mounted; then umount /system/etc/hosts 2>/dev/null; fi
+  # v1.5.1：已经绑着这个文件时，内容在上面几行就「就地改好了」（同一个 inode），
+  # bind 挂载点读到的是文件实时内容 → 不需要卸了再挂（旧写法那几毫秒会看到系统原始 hosts）。
+  # v1.5.1：历史版本每次「卸一层再挂一层」，实际可能叠出多层 bind（都指向同一个 inode，
+  # 卸掉任意一层都不改变内容）。这里先压成一层，再判断要不要重挂。
+  while [ "$(grep -c ' /system/etc/hosts ' /proc/self/mountinfo 2>/dev/null)" -gt 1 ]; do
+    a_i=$(stat -c '%d:%i' /system/etc/hosts 2>/dev/null)
+    b_i=$(stat -c '%d:%i' "$WORK" 2>/dev/null)
+    [ "$a_i" = "$b_i" ] || break
+    umount /system/etc/hosts 2>/dev/null || break
+  done
+  if hosts_mounted; then
+    # 挂载点上看到的就是 $WORK 这个文件（inode 相同）→ 上面的内容已经就地生效，不用重挂
+    log_h "hosts 就地更新：$(wc -l <"$STATE") 条钉定$([ -f "$STATE520" ] && echo " + $(wc -l <"$STATE520") 条 520")"
+    dyn_apply
+    return 0
+  fi
+  if mount 2>/dev/null | grep -q " /system/etc/hosts "; then umount /system/etc/hosts 2>/dev/null; fi
   if mount -o bind "$WORK" /system/etc/hosts 2>/dev/null; then
     log_h "hosts 已挂载：$(wc -l <"$STATE") 条钉定$([ -f "$STATE520" ] && echo " + $(wc -l <"$STATE520") 条 520")"
   else
