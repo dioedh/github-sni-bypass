@@ -1,4 +1,4 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.3
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.3.1
 
 作者：Delete&
 
@@ -12,7 +12,7 @@
 4. `dns-sync.sh` 开机把域名钉定写入 AdGuardHome 的 DNS 重写，避免被解析到已被黑洞的节点；
 5. `sentinel.sh` 定时自检（v1.3）。
 
-## v1.3 新增：哨兵
+## 哨兵（v1.3 引入）
 
 `sentinel.sh` 每 `ST_INTERVAL` 秒（默认 3600）做一次检查：
 
@@ -51,8 +51,8 @@ gist.githubusercontent.com → 301（0.85s）；api.github.com/gists → 200
 ## 安装
 
 ```sh
-adb push github-sni-bypass-v1.3.zip /data/local/tmp/
-adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.3.zip"
+adb push github-sni-bypass-v1.3.1.zip /data/local/tmp/
+adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.3.1.zip"
 # 或者直接在 Magisk App → 模块 → 从本地安装 选择该 zip
 ```
 
@@ -99,6 +99,9 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.github
 - **别连续快速刷同一个 GitHub 链接几十次**，会触发链路层临时封锁，几分钟自愈。
 - GitHub 的前端 IP（20.205.243.166 / 57.155.223.240）会轮流被临时封锁，哨兵会自动换节点，也可以手动 `rotate.sh auto`。
 - 模块只接管 TCP 443，QUIC（UDP 443）本来就已被系统 REJECT，无需处理。
+- `gist.github.com` 是按 SNI 单独拦截的，记录分片对它无效（同 IP 换 SNI 可复现），页面打不开属正常，内容走 raw 或 API。
+- 换了网络（Wi-Fi 与移动数据互切）后建议跑一次 `rotate.sh test` 确认节点可达，因为钉定的 185.199.x 在不同链路上表现不同。
+- 改完 `config.conf`（含哨兵参数）需要重启模块或重启手机才生效。
 
 ## 卸载
 
@@ -109,3 +112,4 @@ Magisk 里删除模块即可，`uninstall.sh` 会自动：停哨兵、杀掉 cia
 - v1.2：DNS 钉定修正（按候选 IP 逐个删除再 add，避免重复项堆积）
 - v1.3：新增哨兵，自动修复进程/规则丢失、连续失败自动换节点
 - v1.3+：补充 gist.github.com 的实测边界（同 IP 换 SNI 对照）
+- v1.3.1：README 的「注意」补充 gist 拦截、换网络校验、改配置需重启三条；无功能变更
