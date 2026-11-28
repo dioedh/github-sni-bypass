@@ -1,6 +1,6 @@
 # bin/ciadpi
 
-本目录不放二进制（仓库里只保留说明），安装包 `github-sni-bypass-v1.3.zip` 里已内含 arm64 版 `ciadpi`。
+本目录不放二进制（仓库里只保留说明），安装包 `github-sni-bypass-v1.4.2.zip` 里已内含 arm64 版 `ciadpi`。
 
 自己构建的话：
 

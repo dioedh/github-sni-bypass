@@ -3,9 +3,9 @@
 #
 # 依赖：zip、sha256sum（Termux: pkg install zip coreutils；Debian: apt install zip）
 # 用法：./build.sh
-# 产物：../github-sni-bypass-<version>.zip
+# 产物：./github-sni-bypass-<version>.zip
 #
-# 注意：bin/ciadpi 的权限位会被 zip 原样保存，不要用 Windows 文件管理器压缩，
+# 注意：bin/ciadpi 的权限位会被 zip 原样保存，不要用 Windows 资源管理器压缩，
 # 它不保留 unix 权限，装到手机上会变成不可执行。
 
 set -e
@@ -19,13 +19,13 @@ rm -f "$OUT"
 
 # 条目顺序固定，方便对比两份包的内容差异
 zip -X -r "$OUT" \
-  module.prop config.conf service.sh dns-sync.sh rotate.sh \
-  action.sh uninstall.sh sentinel.sh clean.sh README.md bin/ciadpi
+  module.prop config.conf service.sh dns-sync.sh hosts-conf.sh rotate.sh \
+  action.sh uninstall.sh sentinel.sh clean.sh gist.sh gh520.sh README.md bin/ciadpi
 
 echo
- echo "产物：$OUT"
+echo "产物：$OUT"
 echo "大小：$(wc -c <"$OUT") 字节"
 echo "sha256："
 sha256sum "$OUT"
 echo
-echo "检查 bin/ciadpi 权限：unzip -Z1 "$OUT" | grep ciadpi"
+echo "确认 ciadpi 权限：unzip -Z1 $OUT | head -n 20 之后检查 bin/ciadpi 是否 -rwxr-xr-x"
