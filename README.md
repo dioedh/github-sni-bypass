@@ -1,4 +1,4 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.4.8
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.5.1
 
 作者：Delete&
 
@@ -158,29 +158,10 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 
 ## 版本
 
-- v1.2：DNS 钉定修正（按候选 IP 逐个删除再 add，避免重复堆积）
-- v1.3：新增哨兵，自动修复进程/规则丢失、连续失败自动换节点
-- v1.3.1：README 补充 gist 拦截、换网络校验、改配置需重启三条；无功能变更
-- v1.3.2：加 Magisk 自动更新源（update.json / updateJson）、独立清理脚本 clean.sh、GPL-3.0 许可证与 build.sh；无功能变更
-- v1.3.3：哨兵探测改为下载+计时（`ST_MIN_KBPS`，限速也告警）、新增 `rotate.sh verify` 钉定节点存活校验
-- v1.3.4：DNS 钉定改为模块自持（hosts bind mount + `/data/adb/ghsni-pins`），不再往 AdGuardHome 写任何东西；新增 `gist.sh`
-- v1.3.5：443 重定向从「全量接管」改为「只接管 GitHub 的 IP 网段」（`GH_CIDRS`）。全量会把所有网站的 TLS 握手拆碎，表现为「只有 GitHub 能开」
-- v1.3.7：探测节流（`cache_ok`）与 30/60/120 秒指数退避；四个候选同时 000 且耗时卡 3 秒时判为链路限速、不覆盖钉定
-- v1.3.8：删掉 AdGuardHome 重写方案的残留代码
-- v1.3.9：修「连续失败永远不换节点」（退避把 rotate 拦掉）与 `rotate.sh test` 伪写 `cache_ok`
-- v1.3.10：修退避被 `sleep ST_INTERVAL` 吞掉的问题
-- v1.4.0：修掉 hosts 钉定一直没生效的真因——bind mount 后 SELinux 标签是 `adb_data_file`，普通进程被拒读，补 `chcon system_file` 后当场生效；同时删除基于误诊的 AdGuardHome 判断
-- v1.4.1：自动表雏形（内置快照方案，随后被否决）
-- v1.4.2：自动表改为 `https://raw.hellogithub.com/hosts`，每 6 小时拉一次；`github.com` 交给自动表并加双次 TLS 校验、每小时复检、坏 IP 24 小时记忆
-- v1.4.3：补齐两个薄弱点。①自动表里不在 15 个静态网段的 GitHub IP（S3 附件、`github.blog`、pipelines、fastly）自动补成 `/32` 重定向规则，hosts 一变就同步，按新表增删；②`github.com` 复检与钉定校验从 1 小时缩到 15 分钟（独立 tick，探测仍按 `ST_INTERVAL`）
-- v1.4.4：修动态规则的增删判定。v1.4.3 里 `want` 是换行分隔，`case` 的 `" ip "` 匹配不到换行边界，导致每轮 tick 把动态规则全删再全补——规则数不变但日志一直报「新增 9 条」，中间有毫秒级空窗。改成空格分隔后重复调用完全静默，只有真变化才增删（实测：手动删一条，apply 只补回那 1 条）
-- v1.4.5：把「自愈」补成真的会自愈。①哨兵的规则检查从「有没有任意一条 443 规则」改成 15 个网段逐条 `-C` 校验，丢一半也能发现；②tick 里加 hosts 挂载与标记检查（`rotate.sh verify` 走 `--resolve` 绕过了 hosts，挂载掉了它也是全绿）；③`DYN_RULES=0` / `HOSTS_PIN=0` 时把已加的动态 `/32` 规则撤掉，不再只「以后不加」；④`DYN_MAX` 截断时写日志告警；⑤日志超过 `LOG_MAX`（默认 200KB）自动截到最近 400 行；⑥主探测目标不通时用 `ST_URL2` 兜底且跳过速率判定；⑦tick 的校验改 `verify light`（只做端到端，curl 次数从 6 降到 3）；⑧卸载与 `clean.sh` 补删 `/data/adb/ghsni-dyn`
-- v1.4.6：钉定候选按实测重排。①本机把 `185.199.108~111` 各连打 5 次全通（0.6~1.0s），`185.199.112.133` 0/3 一触即断，候选表去掉 112、顺序改成 109 → 110 → 111 → 108，三个 githubusercontent 域的种子值统一换 `185.199.109.133`；②`verify` / `rotate.sh auto` 的判死从「单次失败」改成「3 次里过 2 次」，避开那种一两分钟就自己恢复的 3 秒 RST 抽风（第一次就过只花 1 次请求）；③所有脚本补 `MODDIR` 兜底，相对路径启动（`cd` 进模块目录再 `sh xxx.sh`）不再报 `Not a directory`
-- v1.4.7：把「兜底掩盖故障」「代理卡死无解」这几处补掉。①主目标连续 `ST_VIAFB_MAX`（默认 3）轮都靠 `api.github.com` 兜底通过时，单独给 `raw` 重选钉定（`rotate.sh reprobe`），不再让 api 的假象把死掉的 raw 钉定永远盖住；②连续失败到阈值时**先重拉一次代理**（`GHSNI_FAST=1 sh service.sh`）再判，专治 ciadpi 进程在、规则在、但转发卡死的情况，重启后还失败才换节点；③开机清掉 `/data/adb/ghsni-probe`，重启前那份「钉定全部可用」的结论不再被首轮 tick 复用（原来会把刚开机最该验的一次跳过）；④三个 githubusercontent 域**分散到不同 IP**（首选 + 其余可用节点轮着分），不再一锅端；⑤动态 `/32` 同步挪出 `GH520` 判断，`GH520=0` 时丢了也能补；⑥单实例守卫改成等两秒再确认，避开「旧进程正在退」时新实例直接退出的竞态；⑦限速判定不再看 TCP 是否连通，只看 http 与耗时——实测遇到「tcp 连得上、http 全 000 卡 3 秒」的限速期，旧判据会让限速判定失效，白白换节点还清掉缓存
-- v1.4.8：修上一轮留下的三处。①`restarted` 只在「重拉后还失败」时复位，重拉就恢复的话标记会一直是 1，下次真卡死时跳过重拉直接去换节点——现在只要当轮通了（含 api 兜底通）就复位；②哨兵探测成功改记 `probe_ok`，不再占用 verify 的 `cache_ok`——探测只测 raw 一个域，被它当「钉定全部可用」会让 `verify light` 长期命中缓存、三个钉定一个都不验；③新增 `HOSTS_SPREAD`（默认 1），开机写 hosts 时也做一次分散，重启后不再退回「几个域压同一个 IP」；④`state_init` 在 `PIN_LIST` 为空时直接跳过修剪——config 没读到（MODDIR 指错、文件损坏）时白名单是空的，旧逻辑会把整张钉定表清成 0 条；另外兜底目标超时从 20 秒缩到 10 秒、日志轮转换到循环开头（`ST_PINCHECK_EVERY=0` 时也不会无限长）、`pincheck` 的多行结论逐行带时间戳
-- v1.4.9：`service.sh` 加互斥锁（`/data/local/tmp/ghsni-svc.lock`）。它开头会「杀掉所有 ciadpi 再启动」，两个实例撞车时先起的被后来的杀掉、后来的又抢不到端口，结果两头空——日志里就是一条 `ERROR ciadpi 启动失败` 加几秒没代理。现在第二个实例看到锁里有活着的 `service.sh` 就直接退出；锁里的 pid 已死（残留锁）则照常接管。启动失败的日志也补上了可能原因（端口被占 / 二进制不可执行）
-- v1.5.0：修 v1.4.9 互斥锁留下的两处。①`service.sh` 被锁挡住时从 `exit 0` 改成 `exit 3`，调用方能分辨「跳过」和「干完了」；②哨兵重拉代理时同步执行并看返回值——拿到 3 就记「被互斥锁挡住」、保留失败计数、不进 `restarted`，不再把「被跳过」当成「重拉完成」然后下次直接去换节点；③`uninstall.sh` 与 `clean.sh` 补删 `ghsni-svc.lock`，卸载不留残锁
+当前版本 **v1.5.1**（versionCode 26）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+
 - v1.5.1：修 v1.5.0 留下的两个细节。①`service.sh` 抢锁从「先看文件再写文件」改成「`mkdir` 建目录」——`mkdir` 是原子的，两个实例同时启动不会都看到「没锁」（实测 20 个并发 3 轮：抢到 1 个、被挡 19 个；旧写法同样场景没复现出双实例，属毫秒级理论缝隙，现在彻底堵掉）；②`write_hosts` 以前每次都是「先 umount 再 bind」，中间几毫秒 `/system/etc/hosts` 会退回系统原始文件、钉定短暂失效——现在只要挂载点仍绑着自己的文件就只就地改写内容（同一个 inode，改完立刻生效），；③`hosts_mounted` 原来是「/proc/mounts 里有没有 /system/etc/hosts」，本机这个路径本身就是个 f2fs 挂载点（`/dev/block/dm-NN`），判定永远为真——改成比 inode（挂载点上的文件与 `$WORK` 同一个 inode 才算我们自己挂的），`uninstall.sh` 同理，不再误卸系统自带的挂载点；④顺手把历史版本「卸一层挂一层」叠出来的多层 bind 压回一层（每层都指向同一个 inode，卸掉不改变内容）
+
 ## 许可证
 
 GPL-3.0（见 `LICENSE`）。改造后如果要分发，同样得开源。
