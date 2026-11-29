@@ -4,15 +4,46 @@ MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 REPO_URL="https://github.com/dioedh/github-sni-bypass"
 PROMO_FLAG=/data/adb/ghsni-promo
+[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 # v1.5.15：默认开——点「操作」即跳仓库；`sh action.sh promo off|on` 切开关；`repo` 单独跳一次
 promo_state() {
   v=$(cat "$PROMO_FLAG" 2>/dev/null)
   case "$v" in 0|off|no) printf 0 ;; *) printf 1 ;; esac
 }
+# v1.6.2 音量键窗口：0=按了音量+ 1=按了音量- 2=超时/不可用
+# 音量键在本机分在两个节点：event0=VOLUMEDOWN（gpio-keys）、event2=VOLUMEUP（pmic_resin）
+key_wait() {
+  _secs=${ST_KEY_WAIT:-5}
+  case "$_secs" in ''|*[!0-9]*) _secs=5 ;; esac
+  [ "$_secs" -le 0 ] && return 2
+  command -v getevent >/dev/null 2>&1 || return 2
+  _ev=$(timeout "$_secs" getevent -l 2>/dev/null | grep -m1 -E '/dev/input/event(0|2):.*KEY_VOLUME(UP|DOWN).*DOWN')
+  case "$_ev" in
+    *KEY_VOLUMEUP*)   return 0 ;;
+    *KEY_VOLUMEDOWN*) return 1 ;;
+  esac
+  return 2
+}
 case "$1" in
   repo|github|home)
     am start -a android.intent.action.VIEW -d "$REPO_URL" >/dev/null 2>&1 \
       || echo "打开失败：可以手动访问 $REPO_URL"
+    exit 0 ;;
+  rel|release|releases|keys)
+    # 音量+ 打开 Releases 页（跳转发布）；音量- 只打印链接；超时不跳
+    _s=${ST_KEY_WAIT:-5}
+    echo "== 音量键快捷 =="
+    echo "  音量+ ：打开 Releases 页"
+    echo "  音量- ：只打印链接，不跳转"
+    echo "  ${_s} 秒内未按键则自动结束"
+    key_wait; _r=$?
+    case "$_r" in
+      0) am start -a android.intent.action.VIEW -d "$REPO_URL/releases" >/dev/null 2>&1 \
+           && echo "已打开 Releases：$REPO_URL/releases" \
+           || echo "打开失败：可以手动访问 $REPO_URL/releases" ;;
+      1) echo "已取消跳转。Releases：$REPO_URL/releases" ;;
+      *) echo "未检测到音量键（超时或 getevent 不可用）。Releases：$REPO_URL/releases" ;;
+    esac
     exit 0 ;;
   promo)
     case "$2" in
@@ -43,7 +74,6 @@ case "$1" in
     echo "已清空：探测缓存、520 坏名单、候选池坏名单（代理与 iptables 规则不受影响）"
     exit 0 ;;
 esac
-[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 CIPORT=${CIPORT:-1081}
 
 echo "=== 模块版本 ==="
@@ -116,8 +146,18 @@ echo
 echo "=== 项目主页 ==="
 echo "  $REPO_URL"
 if [ "$(promo_state)" = 1 ]; then
-  echo "  跳转开关：开（点「操作」即打开主页；sh action.sh promo off 关闭）"
+  _s=${ST_KEY_WAIT:-5}
+  echo "  跳转开关：开（音量+ 打开 Releases / 音量- 不跳；${_s} 秒内不按则打开主页）"
+  key_wait; _r=$?
+  case "$_r" in
+    0) am start -a android.intent.action.VIEW -d "$REPO_URL/releases" >/dev/null 2>&1 \
+         && echo "  已打开 Releases（音量+）"
+       exit 0 ;;
+    1) echo "  已取消跳转（音量-）。Releases：$REPO_URL/releases"
+       exit 0 ;;
+  esac
   am start -a android.intent.action.VIEW -d "$REPO_URL" >/dev/null 2>&1
+  echo "  未按键，已打开主页（sh action.sh keys 只走按键；promo off 关闭跳转）"
 else
   echo "  跳转开关：关（sh action.sh promo on 开启，或 sh action.sh repo 直接打开）"
 fi

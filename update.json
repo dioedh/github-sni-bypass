@@ -1,6 +1,6 @@
 {
-  "changelog": "v1.6.1：①新增 sh action.sh update 检查更新、sh action.sh clean 清缓存与坏名单；②520 表每次同步随机抽 6 条实测，24 小时内失败两次才剔除；③日志超 200KB 轮转为 ghsni.log.1（保留一份）；④候选池坏名单攒到 5 条自动清空；⑤探测候选时临时 /32 用完即撤，启动时按端口清历史残留（实测清掉 6 条，含会劫持非 GitHub 流量的 151.101.*）；⑥卸载/清理只删本端口规则，clean.sh 比 inode 才 umount（不会卸系统 hosts）；⑦github.com 复检区分限速与节点死（000+3 秒级只冷却、不换 IP），并加主站网段白名单；⑧候选探测加速率门槛，200 但低于 10KB/s 判不可用。",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.6.1/github-sni-bypass-v1.6.1.zip",
-  "versionCode": 43,
-  "version": "v1.6.1"
+  "changelog": "v1.6.2：①操作面板加音量键窗口（ST_KEY_WAIT，默认 5 秒）：点「操作」后按音量+ 打开 Releases 页、按音量- 只打印链接不跳转、超时按原逻辑打开主页；sh action.sh keys 只走按键不进状态打印。本机音量键分在 event0（VOLUMEDOWN）与 event2（VOLUMEUP）两个节点，实现用无参 getevent -l 按节点过滤。②ST_KEY_WAIT=0 可关掉窗口，回到点「操作」立即打开主页。",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.6.2/github-sni-bypass-v1.6.2.zip",
+  "versionCode": 44,
+  "version": "v1.6.2"
 }
