@@ -1,6 +1,6 @@
 {
-  "changelog": "v1.6.3：①操作面板只留开关 ST_KEYS（1=开 / 0=关），删掉 5 秒窗口，按键等待不再超时；ST_KEYS=0 时点「操作」立即开主页。②按键识别不再写死 event 节点，只按事件名匹配 KEY_VOLUME(UP|DOWN)，修掉音量+ 在 event2/event3 之间漂移时按了完全没反应的问题。③音量+ 跳转地址改为作者仓库列表 https://github.com/dioedh?tab=repositories。④作用优先级设为最高：15 个静态网段与动态 /32 规则全部插到 nat OUTPUT 第 2 位（紧跟 uid 0 RETURN），哨兵每分钟 prio_guard 巡检，被别的模块插队就删掉重插回链首并写日志；ST_PRIO=0 可关掉抢位。",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.6.3/github-sni-bypass-v1.6.3.zip",
-  "versionCode": 45,
-  "version": "v1.6.3"
+  "changelog": "v1.6.4：①修 520 表解析：gh520.sh 跳过注释行的正则由 ^\\s*# 改为 ^[[:space:]]*#——模块运行时走 Magisk 自带 busybox awk，不认 \\s，之前整表解析必然失败、每轮都退回旧表（实测卡了一整天没更新）；②按键返回码拆开：2=开关关、3=自动化跳过（GHSNI_NO_KEY）、4=getevent 不可用/没识别，自动化调用不再误报「getevent 不可用」，也不会静默弹出浏览器。",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.6.4/github-sni-bypass-v1.6.4.zip",
+  "versionCode": 46,
+  "version": "v1.6.4"
 }

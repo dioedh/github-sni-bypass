@@ -1,4 +1,4 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.6.3
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.6.4
 
 作者：Delete&
 
@@ -211,9 +211,9 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 ## 版本
 
-当前版本 **v1.6.3**（versionCode 45）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+当前版本 **v1.6.4**（versionCode 46）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
 
-- v1.6.3：①音量键入口只留开关 `ST_KEYS`（1=开 / 0=关），音量+ 打开 `https://github.com/dioedh?tab=repositories`，删掉原来的 5 秒等待规则——按下之前一直等，不再有「超时后自动打开主页」这条行为；`ST_KEYS=0` 时点「操作」立即打开主页。②操作面板提示改为「等待按键中」，`sh action.sh keys` 与点「操作」共用同一套判定。③不按节点过滤：实测同一台机的音量+ 会在 event2 与 event3 之间飘，写死节点会时灵时不灵，改为只按 `KEY_VOLUMEUP/DOWN` 事件名匹配。
+- v1.6.4：①修 520 表解析：`gh520.sh` 里跳过注释行的正则由 `^\s*#` 改为 `^[[:space:]]*#`——模块运行时走的是 Magisk 自带 busybox awk，不认 `\s`，会让整表解析失败、每轮都退回旧表（实测卡了一整天没更新）；②按键返回码拆开：`2`=开关关、`3`=自动化跳过（`GHSNI_NO_KEY`）、`4`=getevent 不可用/没识别，自动化调用不再误报「getevent 不可用」，也不会再静默弹出浏览器。
   备注：h3/QUIC 与 IPv6 经实测在本机不可用（系统 curl 不支持 http2/http3，也解析不出 AAAA），没有做进模块；出口代理、自建反代这类需要额外汇出的方案同样不在模块职责内。
 
 ## 许可证

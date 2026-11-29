@@ -17,19 +17,20 @@ promo_state() {
 keys_on() {
   case "${ST_KEYS:-1}" in 0|off|no) return 1 ;; *) return 0 ;; esac
 }
-# 返回：0=按了音量+ 1=按了音量- 2=开关关闭 / 环境不允许 / getevent 不可用
+# 返回：0=按了音量+ 1=按了音量- 2=开关关闭 3=自动化跳过（GHSNI_NO_KEY）4=getevent 不可用/没识别
+# v1.6.4：2 与 3/4 分开，别再让自动化调用看到「getevent 不可用」这种误导文案
 key_wait() {
   keys_on || return 2
   # 自动化调用（热加载体检、ghsni-check、adb 测试）必须带 GHSNI_NO_KEY=1，否则会一直等按键
-  [ -n "$GHSNI_NO_KEY" ] && return 2
-  command -v getevent >/dev/null 2>&1 || return 2
+  [ -n "$GHSNI_NO_KEY" ] && return 3
+  command -v getevent >/dev/null 2>&1 || return 4
   # 不按节点过滤：同一台机的音量+ 会在 event2 / event3 之间飘，写死节点必然时灵时不灵
   _ev=$(getevent -l 2>/dev/null | grep -m1 -E 'KEY_VOLUME(UP|DOWN).*DOWN')
   case "$_ev" in
     *KEY_VOLUMEUP*)   return 0 ;;
     *KEY_VOLUMEDOWN*) return 1 ;;
   esac
-  return 2
+  return 4
 }
 case "$1" in
   repo|github|home)
@@ -49,6 +50,7 @@ case "$1" in
            && echo "已打开：$JUMP_URL" \
            || echo "打开失败：可以手动访问 $JUMP_URL" ;;
       1) echo "已取消跳转。链接：$JUMP_URL" ;;
+      3) echo "已跳过按键等待（自动化模式 GHSNI_NO_KEY）。链接：$JUMP_URL" ;;
       *) echo "getevent 不可用，按键识别不了。链接：$JUMP_URL" ;;
     esac
     exit 0 ;;
@@ -161,6 +163,8 @@ if [ "$(promo_state)" = 1 ]; then
            && echo "  已打开（音量+）：$JUMP_URL"
          exit 0 ;;
       1) echo "  已取消跳转（音量-）。链接：$JUMP_URL"
+         exit 0 ;;
+      3) echo "  自动化模式（GHSNI_NO_KEY）：不打开浏览器。链接：$JUMP_URL"
          exit 0 ;;
     esac
   fi

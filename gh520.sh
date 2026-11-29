@@ -45,7 +45,7 @@ fetch() {
 # 「IP 域名」→「域名 IP」，只保留 GitHub 相关域名，跳过 0.0.0.0 / 127.0.0.1
 parse() {
   awk '
-    /^\s*#/ { next }
+    /^[[:space:]]*#/ { next }
     NF >= 2 {
       ip = $1
       if (ip ~ /^0\.0\.0\.0$/ || ip ~ /^127\./) next
