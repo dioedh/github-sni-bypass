@@ -1,4 +1,4 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.5.6
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.5.10
 
 作者：Delete&
 
@@ -105,6 +105,7 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.5.
 编辑 `/data/adb/modules/github-sni-bypass/config.conf`：
 
 - `ARGS`：ciadpi 参数，默认 `-r 1+s:4`（稳）。更激进可试 `-s 1+s -f 1+s -t 8`（略快，但高频使用更容易触发临时限速）。
+- `ST_ARG_AUTO` / `ST_ARG_AUTO_SPEC` / `ST_ARG_AUTO_MODE` / `ST_ARG_AUTO_T` / `ST_ARG_AUTO_CACHE`：握手参数自适应（v1.5.10）。打开后 `service.sh` 会给 `ARGS` 追加 ciadpi 自带的 `-A t,r,s,n -L 2 -T 5 -u 3600`：检测到 torst / redirect / ssl_err 时就地换 desync 参数（`-s` / `-f` / `-o` 轮着试），试出来的参数按 IP 缓存 1 小时。默认打开；自动试参会多发几个探测请求，不确定时改 `0`。
 - `GH_CIDRS`：需要重定向的网段，默认 15 段。自动表里若出现不属于这 15 段的 IP，那条域名就用不上模块的分片。
 - `PIN_LIST`：初始钉定表。首次启动生成 `/data/adb/ghsni-pins` 后以状态文件为准；改了想生效先删状态文件。
 - `HOSTS_PIN`：1 = 接管 hosts；0 = 不写 hosts，只靠分片。
@@ -193,7 +194,7 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 另有三个脚本专门补「故障路径」，热加载不会自动跑它们：
 
-- `sentinel-unit.sh`：从生产 `sentinel.sh` / `rotate.sh` / `dns-sync.sh` 里抽出函数和代码块做单元测试（43 项），覆盖自适应钉定校验（收紧 / 放宽 / 幂等 / `PIN_FAIL=0` 关闭）、轮换失败退避档位 600/1800/3600、长退避不被 180s 冷却截断、失败分类（握手秒断 / 限速 / 超时 / 慢速各自归类）、Fastly 段只钉 raw（含池里发现来的 `151.101.*`，开机分散也认）、候选池接线与发现判定（真实文件、只认 200、网段覆盖）。只读、不联网、不改模块文件：`su 2000 -c "sh /data/local/tmp/sentinel-unit.sh /data/local/tmp/modsrc/sentinel.sh /data/local/tmp/modsrc/rotate.sh /data/local/tmp/modsrc/dns-sync.sh"`。
+- `sentinel-unit.sh`：从生产 `sentinel.sh` / `rotate.sh` / `dns-sync.sh` / `service.sh` / `hosts-conf.sh` 里抽出函数和代码块做单元测试（64 项），覆盖自适应钉定校验（收紧 / 放宽 / 幂等 / `PIN_FAIL=0` 关闭）、轮换失败退避档位 600/1800/3600、长退避不被 180s 冷却截断、失败分类（握手秒断 / 限速 / 超时 / 慢速各自归类）、Fastly 段只钉 raw（含池里发现来的 `151.101.*`，开机分散也认）、握手参数自适应接线、限速冷却逐级加长与封顶、分散尽量不撞（2 个 IP 时 raw 独占、3 个 IP 时三域各不相同、固定域占掉的 IP 也让开、Fastly 分支不预占 raw）、候选池接线与发现判定（真实文件、只认 200、网段覆盖）。只读、不联网、不改模块文件：`su 2000 -c "sh /data/local/tmp/sentinel-unit.sh /data/local/tmp/modsrc/sentinel.sh /data/local/tmp/modsrc/rotate.sh /data/local/tmp/modsrc/dns-sync.sh /data/local/tmp/modsrc/service.sh /data/local/tmp/modsrc/hosts-conf.sh"`。
 - `probe-domains.sh`：候选 × 三个域（raw / avatars / objects）各两轮，验「同一个 IP 对三域都可用」。它自己的探测密度就不低，跑完可能把 `185.199` 段打进限速态，别和 sweep 连着跑。
 - `heal-test.sh`：`kill -9` 掉 ciadpi，量哨兵多久拉回来（期望 ≤ 70 秒；200 秒没恢复就说明自愈有问题），再复检规则 / hosts / 连通：`su -c "sh /data/local/tmp/heal-test.sh"`。
 
@@ -206,9 +207,10 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 ## 版本
 
-当前版本 **v1.5.6**（versionCode 31）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+当前版本 **v1.5.10**（versionCode 35）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
 
-- v1.5.6：把「探测失败」拆开处理、让候选池能自己长出新 IP，并把发现判定收紧。①失败分类：`000` + ≤1.2 秒 = 握手秒断（精确阻断特征，首次 60 秒补测、连续两次进 300 秒冷却，不换节点）；2.5~4.2 秒 = 链路限速（120 秒冷却）；≥7.5 秒 = 超时/黑洞（300 秒冷却）；其余才按普通失败累计。②候选池动态发现：连续两轮轮换失败或距上次发现超 6 小时，按种子低密度探测（间隔 3 秒），可用 IP 落进 `/data/adb/ghsni-pool` 并自动并进候选。③发现判定收紧：改测真实文件、只认 200（根路径 301 曾被误判为可用），种子不在重定向网段时先补 `/32` 再测、测完撤掉，避免把「裸连通」当成「过代理能通」；坏名单只收 ≤1.5 秒的干净秒断，限速 / 超时不再永久拉黑；手动 `discover` 也会落发现时间戳，不再让哨兵紧接着重跑一轮。
+- v1.5.10：①握手参数自适应：`service.sh` 给 `ARGS` 追加 ciadpi 自带的 `-A t,r,s,n -L 2 -T 5 -u 3600`，检测到 torst / redirect / ssl_err 时就地换 desync 参数，试出来的参数按 IP 缓存 1 小时，不再一套切法走到黑；②限速期自我减压：被判为链路限速后冷却逐级加长（120→240→480，上限 1800 秒），探测通了立刻复位，不再每 3 分钟给自己加一轮负载；③钉定分散改成「尽量不撞」：先挑没人占的 IP，可用 IP 不够时把重复压在 `avatars` / `objects` 上，`raw` 固定独占一个（它排在状态文件最后也优先分，被固定域占掉的 IP 也算已占）。实测只有 2 个可用 IP 时结果为 `raw=185.199.111` / `avatars=185.199.110` / `objects=185.199.110`，不再是 `raw` 跟上头像撞一起；`rotate.sh` 的 Fastly 分支改成先分散、跳过 raw 预占，再用 `hosts_set_one` 把 raw 改到 Fastly 段，两个 185.199 节点仍能各占一个；④承接 v1.5.6：候选池发现只认真实文件 200、种子不在重定向网段先补 `/32` 再测、坏名单只收 ≤1.5 秒秒断，`151.101.*` 整段只钉 raw（开机分散也遵守）；⑤开机分散（`dns-sync.sh`）在 raw 要被改到 Fastly 段时同样跳过 raw 预占，不再空出一个 185.199 节点；⑥体检脚本区分「代理未运行」与链路问题：ciadpi 不在时直接跳过四域探测，`000` 且耗时 <0.2s 的请求标注为「连接被拒（1081 未听）」。
+  备注：h3/QUIC 与 IPv6 经实测在本机不可用（系统 curl 不支持 http2/http3，也解析不出 AAAA），没有做进模块；出口代理、自建反代这类需要额外汇出的方案同样不在模块职责内。
 
 ## 许可证
 
@@ -227,3 +229,7 @@ GPL-3.0（见 `LICENSE`）。改造后如果要分发，同样得开源。
 ## 卸载
 
 Magisk 里删除模块即可，`uninstall.sh` 会：停哨兵、杀 ciadpi、删 iptables 规则、解除 hosts bind、清所有状态文件（含自动表与坏 IP 记录）与日志。
+
+
+
+

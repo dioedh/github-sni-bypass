@@ -164,9 +164,10 @@ doauto() {
   done
 
   if [ "$ALLFAIL" = "1" ] && [ "$ALLSTALL" = "1" ]; then
-    pr_set cooldown_until $(( $(date +%s) + 180 ))
+    # v1.5.7：冷却逐级加长（180 → 360 → 720，上限 1800），别在限速里每 3 分钟再打一轮
+    cd=$(cd_set 180)
     echo "候选 IP 全部 000、且耗时都在 3 秒左右 → 判为链路限速，不是节点死。"
-    echo "已进入 180s 冷却，保留现有钉定不动，冷却结束后再试。"
+    echo "已进入 ${cd}s 冷却，保留现有钉定不动，冷却结束后再试。"
     return 1
   fi
 
@@ -178,7 +179,11 @@ doauto() {
   for ip in $ALIVE; do is_fastly "$ip" && continue; alive185="$alive185 $ip"; done
   if is_fastly "$BEST"; then
     if [ -n "$alive185" ]; then
+      # v1.5.8：这里 raw 随后会被 hosts_set_one 改到 Fastly，所以分散时别让 raw 预占 185.199 的 IP，
+      # 否则那个 IP 空着、avatars/objects 又挤到一起（实测只剩一个 IP 在用）。
+      SPREAD_SKIP_RAW=1
       hosts_set_spread $alive185
+      SPREAD_SKIP_RAW=0
       hosts_set_one raw.githubusercontent.com "$BEST"
       echo "Fastly 段 ${BEST} 只钉 raw，avatars/objects 走${alive185}"
     else
@@ -195,6 +200,7 @@ doauto() {
     hosts_set_spread $BEST $others
   fi
   pr_set cache_ok "$(date +%s)"
+  pr_set cd_step 0
   echo "$(wc -l <"$STATE") 条钉定已分散写入 hosts（首选 $BEST${others:+，其余$others}）"
 }
 
@@ -317,8 +323,8 @@ doverify() {
     echo "不可用的钉定：$(sort -u "$DEADF" | tr '\n' ' ')"
     rm -f "$DEADF"
     if [ "$ALLFAIL" = "1" ] && [ "$ALLSTALL" = "1" ]; then
-      pr_set cooldown_until $(( $(date +%s) + 180 ))
-      echo "全部失败且耗时就卡在 3 秒 → 判为链路限速，不换节点，已进 180s 冷却。"
+      cd=$(cd_set 180)
+      echo "全部失败且耗时就卡在 3 秒 → 判为链路限速，不换节点，已进 ${cd}s 冷却。"
       return 0
     fi
     echo "执行换节点"
@@ -327,6 +333,7 @@ doverify() {
   fi
   rm -f "$DEADF"
   pr_set cache_ok "$(date +%s)"
+  pr_set cd_step 0
   echo "钉定节点全部可用，无需处理"
 }
 

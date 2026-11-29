@@ -10,6 +10,12 @@ log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 CIPORT=${CIPORT:-1081}
 ARGS=${ARGS:-"-E -i 127.0.0.1 -p $CIPORT -r 1+s:4"}
 
+# v1.5.7：握手参数自适应。ciadpi 自带 -A：检测到 torst / redirect / ssl_err 时就地换 desync
+# 参数（-s / -f / -o 之类轮着试），-u 把试出来的参数按 IP 缓存住，避免每次都重试。
+if [ "${ST_ARG_AUTO:-0}" = "1" ]; then
+  ARGS="$ARGS -A ${ST_ARG_AUTO_SPEC:-t,r,s,n} -L ${ST_ARG_AUTO_MODE:-2} -T ${ST_ARG_AUTO_T:-5} -u ${ST_ARG_AUTO_CACHE:-3600}"
+fi
+
 # v1.4.9：service.sh 加互斥。它开头会「杀掉所有 ciadpi 再启动」，
 # 两个实例撞在一起时，先起的那个刚起来就被后来的杀掉，后来的又抢不到端口，
 # 结果是两头空（日志里表现为「ERROR ciadpi 启动失败」+ 几秒没代理）。

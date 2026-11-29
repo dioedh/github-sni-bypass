@@ -249,6 +249,29 @@ pr_cooldown_left() {
   if [ "$now" -lt "$u" ] 2>/dev/null; then echo $((u - now)); else echo 0; fi
 }
 
+# v1.5.7：限速冷却逐级加长。同一段限速里每 2 分钟再打一轮，本身就在给自己加负载，
+# 所以第 1 次 = base，第 2 次 = 2×base，第 3 次及以后 = 4×base（上限 1800s）。
+# 成功一次就清零（cd_reset），下次被限速又从 base 开始。
+cd_set() { # base → 输出实际冷却秒数
+  step=$(pr_get cd_step); [ -z "$step" ] && step=0
+  step=$((step + 1))
+  case "$step" in
+    1) f=1 ;;
+    2) f=2 ;;
+    *) f=4 ;;
+  esac
+  dur=$(($1 * f))
+  [ "$dur" -gt 1800 ] && dur=1800
+  pr_set cd_step "$step"
+  pr_set cooldown_until $(( $(date +%s) + dur ))
+  echo "$dur"
+}
+
+cd_reset() {
+  pr_set cd_step 0
+  pr_set cooldown_until 0
+}
+
 # 距上次「全部可用」结论的秒数；没有记录时输出空
 pr_cache_age() {
   e=$(pr_get cache_ok); now=$(date +%s)
@@ -279,26 +302,74 @@ hosts_set_all() { # ip
 
 # v1.4.7：把几个域分散到不同 IP（第一个参数是首选，其余按顺序补）。
 # 原来三个域全指向同一个 IP，那个 IP 一抽风，raw/头像/对象三条一起断。
+# v1.5.7：从「按顺序轮」改成「尽量不撞」——先挑没人占的 IP；IP 不够用时（本机实测常年只有
+# 2 个可用 185.199），把重复压在 avatars / objects 上，raw 保持独占。raw 是哨兵探测和模块
+# 下载的落点，跟别的域压在一起等于让它替别人先被打死。固定域（PIN_FIXED_DOMAINS）占掉的
+# IP 也算「已占」，不再重复分给别的域。
 hosts_set_spread() { # ip1 [ip2 ...]
   [ -z "$1" ] && return 1
   state_init
   n=$#
   : > "$STATE.new"
-  i=0
+  raw_ip=""; rawdone=0
+  # 调用方自己写 raw 时（rotate 的 Fastly 分支：先分散、再 hosts_set_one raw），
+  # 这里不给 raw 预占 IP，否则那个 IP 会空置、avatars/objects 又挤到同一个 IP 上。
+  # raw 那一行保留原值，由调用方随后改写。
+  if [ "${SPREAD_SKIP_RAW:-0}" = "1" ]; then
+    if awk '$1 == "raw.githubusercontent.com" {found=1} END {exit(found ? 0 : 1)}' "$STATE"; then
+      echo "raw.githubusercontent.com $(pr_get_fixed raw.githubusercontent.com)" >> "$STATE.new"
+    fi
+    rawdone=1
+  fi
+  # raw 若不在固定名单里，先给它占首选 IP（不管它在 STATE 里排第几；
+  # 实测状态文件里 raw 排在最后，按顺序分会让 avatars/objects 先把好 IP 占掉）
+  raw_fixed=0
+  for f in $PIN_FIXED_DOMAINS; do
+    [ "$f" = "raw.githubusercontent.com" ] && raw_fixed=1
+  done
+  # 固定域场景：raw 的原钉要提前记下来，否则它排在最后，前面的域会把同一个 IP 又占一次
+  [ "$raw_fixed" = "1" ] && raw_ip=$(pr_get_fixed raw.githubusercontent.com)
+  if [ "$rawdone" = "0" ] && [ "$raw_fixed" = "0" ]; then
+    if awk '$1 == "raw.githubusercontent.com" {found=1} END {exit(found ? 0 : 1)}' "$STATE"; then
+      echo "raw.githubusercontent.com $1" >> "$STATE.new"
+      raw_ip="$1"; rawdone=1
+    fi
+  fi
   while read -r d _; do
     [ -z "$d" ] && continue
+    [ "$d" = "raw.githubusercontent.com" ] && [ "$rawdone" = "1" ] && continue
     fixed=0
     for f in $PIN_FIXED_DOMAINS; do
       [ "$d" = "$f" ] && fixed=1
     done
     if [ "$fixed" = "1" ]; then
-      echo "$d $(pr_get_fixed "$d")" >> "$STATE.new"
+      ip=$(pr_get_fixed "$d")
+      echo "$d $ip" >> "$STATE.new"
+      [ "$d" = "raw.githubusercontent.com" ] && raw_ip="$ip"
       continue
     fi
-    i=$((i + 1))
-    k=$(( (i - 1) % n + 1 ))
-    eval "ip=\${$k}"
-    echo "$d $ip" >> "$STATE.new"
+    # 在候选里挑「当前占用最少」的一个；并列时优先挑不是 raw 那个 IP
+    minc=999; pick=""; picknr=""
+    j=0
+    while [ "$j" -lt "$n" ]; do
+      j=$((j + 1))
+      eval "cand=\${$j}"
+      c=$(awk -v ip="$cand" '$2 == ip {n++} END {print n+0}' "$STATE.new" 2>/dev/null)
+      [ -z "$c" ] && c=0
+      # raw 的 IP 当「已被预留」，就算它还没写进新表也不给别的域用
+      if [ -n "$raw_ip" ] && [ "$cand" = "$raw_ip" ] && [ "$d" != "raw.githubusercontent.com" ]; then
+        c=$((c + 1))
+      fi
+      if [ "$c" -lt "$minc" ]; then
+        minc=$c; pick="$cand"
+        if [ "$cand" = "$raw_ip" ]; then picknr=""; else picknr="$cand"; fi
+      elif [ "$c" -eq "$minc" ] && [ -n "$raw_ip" ] && [ "$cand" != "$raw_ip" ] && [ -z "$picknr" ]; then
+        picknr="$cand"
+      fi
+    done
+    [ -n "$picknr" ] && pick="$picknr"
+    echo "$d $pick" >> "$STATE.new"
+    [ "$d" = "raw.githubusercontent.com" ] && raw_ip="$pick"
   done < "$STATE"
   mv "$STATE.new" "$STATE"
   write_hosts

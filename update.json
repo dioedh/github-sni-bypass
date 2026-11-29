@@ -1,6 +1,8 @@
 {
-  "versionCode": 31,
-  "changelog": "v1.5.6：①探测失败分类：握手秒断（≤1.2s，按名字精确阻断的特征，换节点无用，首次 60s 补测、连续两次进 300s 冷却）/ 链路限速（2.5~4.2s，等冷却）/ 超时（≥7.5s，链路黑洞，300s 冷却），不再一律当节点死了去换节点；②候选池动态发现：连续两轮轮换失败或距上次发现超过 6 小时，跑一次 rotate.sh discover，可用 IP 落进 /data/adb/ghsni-pool 下次启动自动并进候选；③发现探测改测真实文件、只认 200（根路径 301 不再算可用），种子 IP 不在重定向网段时先补 /32 再测，测完撤掉；④坏名单只收 ≤1.5s 的干净秒断，限速 / 超时不再永久拉黑；⑤手动 discover 也写发现时间戳，避免哨兵紧接着重跑一轮；⑥测试脚本期望规则数改为按静态网段 + 动态 /32 现算。",
-  "version": "v1.5.6",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.5.6/github-sni-bypass-v1.5.6.zip"
+  "versionCode": 35,
+  "changelog": "v1.5.10：①握手参数自适应（用 ciadpi 自带的 -A）：检测到 torst / redirect / ssl_err 时就地换 desync 参数（-s / -f / -o 轮着试），试出的参数按 IP 缓存 1 小时，不通时不会一直卡在同一套切法；②限速期自我减压：被判为限速后冷却逐级加长（120→240→480，上限 1800 秒），通了立刻复位，不再每 3 分钟给自己加一轮负载；③钉定分散改成尽量不撞：先挑没人占的 IP，可用 IP 不够时把重复压在 avatars / objects 上，raw 固定独占一个（它排在状态文件最后也优先分，被固定域占掉的 IP 也算已占）；④承接 v1.5.6：候选池发现只认真实文件 200、种子先补 /32 再测、坏名单只收秒断，151.101.* 整段只钉 raw（开机分散也遵守）；⑤开机分散（dns-sync）在 raw 要被改到 Fastly 段时同样跳过 raw 预占，不再空出一个 185.199 节点；⑥体检脚本区分代理未运行与链路问题（ciadpi 不在时跳过四域探测，000 且 <0.2s 标注连接被拒）。注：h3/QUIC 与本机 IPv6 经实测不可用（系统 curl 不支持 http2/http3，也解析不出 AAAA），未做进模块。",
+  "version": "v1.5.10",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.5.10/github-sni-bypass-v1.5.10.zip"
 }
+
+

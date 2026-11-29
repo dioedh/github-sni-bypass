@@ -298,8 +298,8 @@ while true; do
 
   # v1.3.7：000 + 耗时约 3 秒 → 链路限速，不是节点死。只冷却、不换节点
   if [ "$code" = "000" ] && throttle_like "$time"; then
-    pr_set cooldown_until $(( $(date +%s) + 120 ))
-    log "探测返回 000 且耗时 ${time}s（3 秒级 RST 特征）→ 判为链路限速，进 120s 冷却，不换节点"
+    cd=$(cd_set 120)
+    log "探测返回 000 且耗时 ${time}s（3 秒级 RST 特征）→ 判为链路限速，进 ${cd}s 冷却，不换节点"
     # v1.5.3：限速也是一种故障信号，把钉定校验收紧，尽早发现被连带打死的钉定
     pin_tighten
     fails=0
@@ -338,7 +338,8 @@ while true; do
       # v1.4.8：探测只测了 raw 一个域，不能拿它当「钉定全部可用」的结论，
       # 所以单独记 probe_ok；verify 只认自己写的 cache_ok，免得钉定校验被跳过
       pr_set probe_ok "$(date +%s)"
-      pr_set cooldown_until 0
+      # v1.5.7：通了就把逐级冷却复位（下次再被限速又从 120s 起）
+      cd_reset
       # 每轮顺带检查 GitHub520 表是否需要刷新（距上次超过 GH520_MAX_AGE 才拉）
       [ -f "$MODDIR/gh520.sh" ] && sh "$MODDIR/gh520.sh" maybe >> "$LOG" 2>&1
       # v1.4.3：github.com 复检和钉定校验挪到 tick（默认 15 分钟一次），这里只在关闭 tick 时兜底
@@ -379,6 +380,7 @@ while true; do
     restarted=0
     # rotate 自身受冷却拦截时会直接返回；这里先清冷却，保证阈值到了真的会换节点
     pr_set cooldown_until 0
+    pr_set cd_step 0
     sh "$MODDIR/rotate.sh" auto >> "$LOG" 2>&1
     rot_rc=$?
     sleep 10

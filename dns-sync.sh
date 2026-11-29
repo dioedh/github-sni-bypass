@@ -37,8 +37,12 @@ fi
 # 之后再判断就晚了（实测：raw 原本在 Fastly，分散后被打回 185.199，raw 的 Fastly 分支根本没走）。
 rawwas=$(pr_get_fixed raw.githubusercontent.com)
 if [ "$(echo $ips | wc -w)" -ge 2 ]; then
+  # v1.5.9：下面会把 raw 单独改到 Fastly 段时，这里先别让 raw 预占 185.199 的 IP，
+  # 否则那个 IP 空着、avatars/objects 又挤到同一个（和 rotate.sh 的 Fastly 分支同一种情况）。
+  if [ -n "$fips" ] && is_fastly "$rawwas"; then SPREAD_SKIP_RAW=1; fi
   hosts_set_spread $ips
   rc=$?
+  SPREAD_SKIP_RAW=0
   echo "$(date '+%F %T') [dns] 钉定已分散：$ips"
 else
   write_hosts
