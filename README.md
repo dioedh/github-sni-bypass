@@ -1,4 +1,4 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.5.4
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.5.6
 
 作者：Delete&
 
@@ -40,6 +40,8 @@
 
 - 整轮结束前再核对一次代理与规则（和上面的巡检同一套检查，防漏）；
 - 以 `uid 2000` 请求 35KB 的 `LICENSE`，算 KB/s；响应码异常**或**速率低于 `ST_MIN_KBPS`（默认 10）都记一次失败；主目标不通时用 `ST_URL2`（默认 `https://api.github.com/`）兜一层，该轮跳过速率判定；
+- **失败按类型分开处置（v1.5.5）**：`000` + ≤1.2 秒判「握手秒断」（按名字精确阻断的特征，换节点治不好，首次只排 60 秒补偿测、连续两次才进 300 秒冷却）；2.5~4.2 秒判「链路限速」（120 秒冷却）；≥7.5 秒判「超时/黑洞」（300 秒冷却）；其余 `000` 才按普通失败累计。以前这三类混在一起，攒够 3 次就去换节点，白换还多打一轮请求；
+- 连续两轮 `rotate.sh auto` 都失败、或距上次候选发现超过 `ST_DISCOVER_AGE`（默认 6 小时），会跑一次 `rotate.sh discover`：按 `ST_POOL_SEEDS` 逐个低密度探测（间隔 `ST_DISCOVER_GAP` 默认 3 秒），可用 IP 落进 `/data/adb/ghsni-pool`，下次启动自动并进候选；种子不在 `GH_CIDRS` 里时先补一条 `/32` 再测、测完撤掉，保证测到的是「过代理」的结果而不是裸连（v1.5.6）；探测目标是真实文件 `ST_URL`、**只认 200**（根路径 301 不算可用）；坏名单只收「≤1.5 秒的干净秒断」，限速 / 超时只是这一轮不行，不会永久拉黑；跑完自己写 `/data/adb/ghsni-disc-at`，避免哨兵紧接着再跑一遍；
 - 兜底连续 `ST_VIAFB_MAX` 轮（默认 3）都是 api 撑着 → 单独给 `raw` 重选钉定（`rotate.sh reprobe`），不让 api 的假象把死掉的 raw 盖住；
 - 连续 `ST_FAILS` 次（默认 3）失败 → **先重拉一次代理**（`GHSNI_FAST=1 sh service.sh`），专治进程在、规则在、转发卡死；重拉后还失败才 `rotate.sh auto` 换节点，10 秒后复测；未到阈值才做 30/120 秒退避；
 - 成功时顺带跑一次 `gh520.sh maybe`，判断自动表要不要刷新。
@@ -111,7 +113,9 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.5.
 - `ST_INTERVAL` / `ST_FAILS` / `ST_URL` / `ST_URL2`：探测间隔、失败阈值、探测目标、兜底目标。
 - `ST_MIN_KBPS` / `ST_PINCHECK` / `ST_PINCHECK_EVERY_OK` / `ST_PINCHECK_EVERY` / `VERIFY_CACHE_TTL`：速率下限（0 = 关闭）、钉定自检开关、正常时的校验间隔（默认 3600 秒）、失败后的校验间隔（默认 300 秒，两项都设 0 = 跟着探测走）、verify 结论复用时长（默认 600 秒，只对手动连续调用有意义）。
 - `ST_REVIVE_COOLDOWN`：进程/规则巡检发现缺失后，两次重拉之间的最短间隔（默认 120 秒，0 = 不冷却）。
-- `ST_FASTLY_IPS`：只允许钉到 `raw` 域的 IP 段（默认 `151.101.16.133`）。这批 IP 不参与三域分散，避免 `raw` 通了就把 `avatars` / `objects` 也算通。
+- `ST_FASTLY_IPS`：只允许钉到 `raw` 域的 IP（默认 `151.101.16.133`）。这批 IP 不参与三域分散，避免 `raw` 通了就把 `avatars` / `objects` 也算通。v1.5.6 起 `151.101.*` 整段默认按 Fastly 处理（候选池里发现的 `151.101.48` / `151.101.112` 同样只钉 `raw`），这个名单只用来补充「不在该段、但同样只适合 raw」的 IP。
+- `ST_DISCOVER` / `ST_DISCOVER_AGE`：候选池动态发现开关（默认 1）、最短发现间隔（默认 21600 秒 = 6 小时）。
+- `ST_POOL_SEEDS` / `ST_POOL_MAX` / `ST_DISCOVER_GAP`：发现用的种子 IP（每个只打一次真实文件端到端、只认 200）、池里最多保留几个发现来的候选（默认 3）、种子之间的间隔秒数（默认 3，调小会更容易触发限速）。探测目标复用 `ST_URL`。
 - `ST_VIAFB_MAX`：兜底连续多少轮就单独给 `raw` 重选钉定，默认 3，设 0 关闭。
 - `LOG_MAX`：日志上限，默认 204800 字节。超了截到最近 400 行。
 
@@ -189,7 +193,7 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 另有三个脚本专门补「故障路径」，热加载不会自动跑它们：
 
-- `sentinel-unit.sh`：从生产 `sentinel.sh` 里抽出函数和代码块做单元测试（17 项），覆盖自适应钉定校验（收紧 / 放宽 / 幂等 / `PIN_FAIL=0` 关闭）、轮换失败退避档位 600/1800/3600、长退避不被 180s 冷却截断。只读、不联网、不改模块文件：`su 2000 -c "sh /data/local/tmp/sentinel-unit.sh /data/local/tmp/modsrc/sentinel.sh"`。
+- `sentinel-unit.sh`：从生产 `sentinel.sh` / `rotate.sh` / `dns-sync.sh` 里抽出函数和代码块做单元测试（43 项），覆盖自适应钉定校验（收紧 / 放宽 / 幂等 / `PIN_FAIL=0` 关闭）、轮换失败退避档位 600/1800/3600、长退避不被 180s 冷却截断、失败分类（握手秒断 / 限速 / 超时 / 慢速各自归类）、Fastly 段只钉 raw（含池里发现来的 `151.101.*`，开机分散也认）、候选池接线与发现判定（真实文件、只认 200、网段覆盖）。只读、不联网、不改模块文件：`su 2000 -c "sh /data/local/tmp/sentinel-unit.sh /data/local/tmp/modsrc/sentinel.sh /data/local/tmp/modsrc/rotate.sh /data/local/tmp/modsrc/dns-sync.sh"`。
 - `probe-domains.sh`：候选 × 三个域（raw / avatars / objects）各两轮，验「同一个 IP 对三域都可用」。它自己的探测密度就不低，跑完可能把 `185.199` 段打进限速态，别和 sweep 连着跑。
 - `heal-test.sh`：`kill -9` 掉 ciadpi，量哨兵多久拉回来（期望 ≤ 70 秒；200 秒没恢复就说明自愈有问题），再复检规则 / hosts / 连通：`su -c "sh /data/local/tmp/heal-test.sh"`。
 
@@ -202,9 +206,9 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 ## 版本
 
-当前版本 **v1.5.4**（versionCode 29）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+当前版本 **v1.5.6**（versionCode 31）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
 
-- v1.5.4：修自愈死角与两处降载。①进程 / 规则存活检查原来只在整轮探测之后跑一次，默认 `ST_INTERVAL=3600` 时 ciadpi 挂了最长一小时才被发现（实测杀进程 200 秒无恢复）；现在挂进每分钟巡检，发现就重拉 `service.sh`，重拉间隔由 `ST_REVIVE_COOLDOWN`（默认 120 秒）限制；②Fastly 段（`151.101.16.133`）降级为只钉 `raw`，`avatars` / `objects` 不再被它带走；③限速期降载：某候选首个请求就是 `000` 且耗时 3 秒级时，直接跳过它的补测，不再 5 个候选各打 3 次。
+- v1.5.6：把「探测失败」拆开处理、让候选池能自己长出新 IP，并把发现判定收紧。①失败分类：`000` + ≤1.2 秒 = 握手秒断（精确阻断特征，首次 60 秒补测、连续两次进 300 秒冷却，不换节点）；2.5~4.2 秒 = 链路限速（120 秒冷却）；≥7.5 秒 = 超时/黑洞（300 秒冷却）；其余才按普通失败累计。②候选池动态发现：连续两轮轮换失败或距上次发现超 6 小时，按种子低密度探测（间隔 3 秒），可用 IP 落进 `/data/adb/ghsni-pool` 并自动并进候选。③发现判定收紧：改测真实文件、只认 200（根路径 301 曾被误判为可用），种子不在重定向网段时先补 `/32` 再测、测完撤掉，避免把「裸连通」当成「过代理能通」；坏名单只收 ≤1.5 秒的干净秒断，限速 / 超时不再永久拉黑；手动 `discover` 也会落发现时间戳，不再让哨兵紧接着重跑一轮。
 
 ## 许可证
 

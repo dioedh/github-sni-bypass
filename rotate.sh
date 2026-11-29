@@ -27,7 +27,26 @@ CANDS="185.199.109.133 185.199.110.133 185.199.111.133 185.199.108.133 151.101.1
 # objects 404/000；而 185.199.108.133 的 raw 两轮 200。也就是说「raw 通了」不能推出
 # 「三域都能钉」，所以这批 IP 单独列出来，只用于 raw 域。
 FASTLY_IPS=${ST_FASTLY_IPS:-151.101.16.133}
-is_fastly() { case " $FASTLY_IPS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+# v1.5.6：候选池发现会长出别的 151.101 段 IP（实测 151.101.48 / .112 可过 raw），
+# 只按名单判定的话它们会被当成普通候选铺到 avatars / objects——正是 v1.5.4 要避开的组合。
+# 所以整个 151.101.0.0/16 段默认按 Fastly 处理，只钉 raw；名单只用于补充其它段。
+is_fastly() { # ip
+  case "$1" in 151.101.*) return 0 ;; esac
+  case " $FASTLY_IPS " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
+
+# v1.5.5：候选池动态发现的结果接在这里。写死的 4+1 个 IP 一旦被撤或被限死，
+# 轮换就无处可去；discover 探测到的可用 IP 会落到这个文件，下次启动就并进候选。
+POOLF=/data/adb/ghsni-pool
+POOLBAD=/data/adb/ghsni-pool-bad
+if [ -f "$POOLF" ]; then
+  while read -r ip; do
+    [ -z "$ip" ] && continue
+    case " $CANDS " in *" $ip "*) continue ;; esac
+    CANDS="$CANDS $ip"
+  done < "$POOLF"
+fi
+DISCOVER_GAP=${ST_DISCOVER_GAP:-3}
 
 # 注意：tcptest 必须以 root 跑。root 命中 uid0 RETURN 不经过重定向，测到的才是
 # 到目标 IP 的真实 TCP 建连；换成 uid 2000 连的是本机 1081，会得到 0.0004s 这种
@@ -46,6 +65,53 @@ e2e() { # domain ip
 # 耗时在 2.5~4.2 秒之间 → 符合「3 秒 RST」的限速特征（v1.3.7 实测值）
 throttle_like() { # 秒
   awk -v t="$1" 'BEGIN{exit !(t+0 >= 2.5 && t+0 <= 4.2)}'
+}
+
+# v1.5.6：候选池发现的两处修正（实测出来的毛病）
+# 一、原来用根路径 https://域名/ 探测，Fastly 段回 301 也被 is_ok_code 认成「可达」，
+#     结果把两个 301 的边缘节点写进了候选池。根路径 301 只说明「连上了」，不代表内容取得回来。
+#     改成拿 ST_URL（本仓库 LICENSE，35KB）当目标，只认 200。
+# 二、种子 IP 若不在 GH_CIDRS 里就没有重定向规则，测到的是「裸连」而不是「过代理」——
+#     151.101 段就踩过：裸连拿到 200、过代理全 000。所以先补 /32 再测。
+DISC_URL=${ST_URL:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE}
+
+# 端到端取真实文件：走代理（uid 2000），输出 "响应码 耗时"
+e2e_file() { # url ip
+  d=${1#https://}; d=${d%%/*}
+  out=$(su 2000 -c "curl -s -o /dev/null -m 8 --resolve $d:443:$2 -w '%{http_code} %{time_total}' $1" 2>/dev/null)
+  [ -z "$out" ] && out="000 0"
+  echo "$out"
+}
+
+# IP 是否已被 GH_CIDRS 覆盖（覆盖了才有重定向规则，测出来才代表过代理的结果）
+ip_in_cidrs() { # ip
+  awk -v ip="$1" -v cidrs="$GH_CIDRS" 'BEGIN{
+    if (ip !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) exit 1
+    n = split(cidrs, L, /[ \n\t]+/); v = ip2int(ip)
+    for (i = 1; i <= n; i++) {
+      c = L[i]; if (c == "") continue
+      if (index(c, "/") > 0) { split(c, p, "/"); cn = p[1]; cb = p[2] + 0 }
+      else { cn = c; cb = 32 }
+      dv = 2 ^ (32 - cb)
+      if (int(v / dv) == int(ip2int(cn) / dv)) exit 0
+    }
+    exit 1
+  }
+    function ip2int(s, a) { split(s, a, "."); return (a[1]*256 + a[2])*65536 + a[3]*256 + a[4] }
+  '
+}
+
+# 保证候选 IP 有重定向规则：返回 0=这次补的（测完失败要撤），1=本来就有，2=补失败
+ensure_route() { # ip
+  port=${CIPORT:-1081}
+  iptables -t nat -C OUTPUT -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null && return 1
+  iptables -t nat -A OUTPUT -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null || return 2
+  return 0
+}
+
+drop_route() { # ip
+  port=${CIPORT:-1081}
+  while iptables -t nat -D OUTPUT -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do :; done
 }
 
 is_ok_code() {
@@ -130,6 +196,59 @@ doauto() {
   fi
   pr_set cache_ok "$(date +%s)"
   echo "$(wc -l <"$STATE") 条钉定已分散写入 hosts（首选 $BEST${others:+，其余$others}）"
+}
+
+# v1.5.5：候选池动态发现。种子列表来自 ST_POOL_SEEDS，每个种子只打一次真实文件端到端，
+# 种子之间隔 ST_DISCOVER_GAP 秒（默认 3），命中的写进 $POOLF，最多保留 ST_POOL_MAX 个。
+# v1.5.6：只认 200（根路径 301 不算）；不在 GH_CIDRS 的种子先补 /32 再测，测完撤掉；
+#         坏名单只收「干净秒断」——限速 / 超时只是这一轮不行，下次还得再试，不能永久拉黑。
+dodiscover() {
+  seeds=${ST_POOL_SEEDS:-"185.199.104.133 185.199.105.133 185.199.106.133 185.199.107.133 185.199.112.133 151.101.48.133 151.101.80.133 151.101.112.133"}
+  pmax=${ST_POOL_MAX:-3}
+  echo "候选池发现（每个种子一次真实文件端到端，间隔 ${DISCOVER_GAP}s）："
+  echo "  目标 $DISC_URL（只认 200）"
+  found=""; hit=0
+  for ip in $seeds; do
+    case " $CANDS " in *" $ip "*) echo "  $ip 已在候选里，跳过"; continue ;; esac
+    if [ -f "$POOLBAD" ] && grep -qx "$ip" "$POOLBAD" 2>/dev/null; then
+      echo "  $ip 在坏名单里，跳过"
+      continue
+    fi
+    ensure_route "$ip"; added=$?
+    if [ "$added" = "2" ]; then
+      echo "  $ip 补 /32 规则失败，跳过"
+      continue
+    fi
+    set -- $(e2e_file "$DISC_URL" "$ip"); c=$1; rt=$2
+    [ -z "$c" ] && c=000
+    printf "  %-18s http=%s %ss%s\n" "$ip" "$c" "$rt" "$([ "$c" = "200" ] || echo "  ← 不可用")"
+    if [ "$c" = "200" ]; then
+      found="$found $ip"; hit=$((hit + 1))
+    else
+      # 0.0~1.5 秒的 000 是按名字精确阻断（秒断），短期不会自己好；其余不算死
+      if [ "$c" = "000" ] && awk -v t="$rt" 'BEGIN{exit !(t+0 <= 1.5)}'; then
+        echo "$ip" >> "$POOLBAD"
+        echo "  $ip 秒断（≤1.5s），已记进坏名单"
+      elif [ "$c" = "000" ] && throttle_like "$rt"; then
+        echo "  $ip 像限速（${rt}s），本轮跳过但不下坏名单"
+      fi
+    fi
+    # 临时 /32 测完就撤（命中后真正钉进 hosts 时，dyn_apply 会按需补回来）
+    [ "$added" = "0" ] && drop_route "$ip"
+    sleep "$DISCOVER_GAP"
+  done
+  cnt=0
+  : > "$POOLF"
+  for ip in $found; do
+    [ "$cnt" -ge "$pmax" ] && break
+    echo "$ip" >> "$POOLF"
+    cnt=$((cnt + 1))
+  done
+  # v1.5.6：手动跑 discover 也要落时间戳，否则哨兵读到 0 会立刻再跑一遍（多打一轮种子）
+  date +%s > /data/adb/ghsni-disc-at 2>/dev/null
+  echo "本次命中 ${hit} 个，池里保留 ${cnt} 个：$(tr '\n' ' ' < "$POOLF")"
+  [ "$hit" -gt 0 ] && return 0
+  return 1
 }
 
 # v1.4.7：只给一个域名重选钉定。主探测目标连续走兜底时用它，
@@ -242,7 +361,10 @@ case "$1" in
   reprobe)
     doreprobe "$2"
     ;;
+  discover)
+    dodiscover
+    ;;
   *)
-    echo "用法：sh rotate.sh auto | test | verify | set <域名> <IP> | reprobe <域名>"
+    echo "用法：sh rotate.sh auto | discover | test | verify | set <域名> <IP> | reprobe <域名>"
     ;;
 esac

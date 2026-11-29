@@ -97,6 +97,26 @@ throttle_like() { # 耗时（秒）
   awk -v t="$1" 'BEGIN{exit !(t+0 >= 2.5 && t+0 <= 4.2)}'
 }
 
+# v1.5.5：失败类型细分。原来只认「000 + 3 秒耗时」一种，握手阶段被秒断和超时都被
+# 当成普通失败，攒够 3 次就去换节点——可这两类换节点根本治不好，还多打一轮请求。
+#   RST      000 + ≤1.2s：握手阶段即被重置（按名字/链路精确阻断的特征）
+#   THROTTLE 000 + 2.5~4.2s：链路限速，等冷却自己好
+#   TIMEOUT  000 + ≥7.5s：黑洞/丢包
+#   SLOW     正常码但速率低于 ST_MIN_KBPS
+classify() { # code time rate
+  case "$1" in
+    000)
+      if throttle_like "$2"; then echo THROTTLE
+      elif awk -v t="$2" 'BEGIN{exit !(t+0 >= 7.5)}'; then echo TIMEOUT
+      elif awk -v t="$2" 'BEGIN{exit !(t+0 <= 1.2)}'; then echo RST
+      else echo BLACK; fi
+      ;;
+    *)
+      if awk -v r="$3" -v m="$MIN_KBPS" 'BEGIN{exit !(m+0 > 0 && r+0 < m+0)}'; then echo SLOW; else echo OK; fi
+      ;;
+  esac
+}
+
 healthy() {
   case "$1" in 200|204|301|302) return 0 ;; *) return 1 ;; esac
 }
@@ -119,6 +139,10 @@ long_wait=0
 restarted=0
 # v1.4.7：主目标连续靠兜底通过的轮数
 viafb_streak=0
+# v1.5.5：握手阶段即被重置的连续次数（区分瞬时抖动与精确阻断）
+rst_streak=0
+# v1.5.5：候选池动态发现的最短间隔（秒）
+DISCOVER_AGE=${ST_DISCOVER_AGE:-21600}
 
 # v1.4.3：钉定校验与 github.com 复检独立于探测节奏。
 # v1.5.3：改成自适应——正常时用 ST_PINCHECK_EVERY_OK（默认 1 小时），
@@ -161,6 +185,21 @@ revive_guard() {
   rc=$?
   [ "$rc" = "3" ] && log "重拉被互斥锁挡住（另一个 service.sh 正在跑）"
   revive_at=$((now + REVIVE_COOL))
+  return 0
+}
+
+# v1.5.5：候选池动态发现。写死的 5 个 IP 一旦被撤掉或被限死，轮换就无处可去，
+# 只能干等。触发条件：连续两轮轮换失败（强制），或距上次发现超过 ST_DISCOVER_AGE。
+# 每次只打一遍种子、种子之间间隔 ST_DISCOVER_GAP 秒，不在限速期自己加压。
+maybe_discover() { # [强制级别]
+  [ "${ST_DISCOVER:-1}" = "1" ] || return 0
+  n=$(date +%s)
+  last=$(cat /data/adb/ghsni-disc-at 2>/dev/null)
+  [ -z "$last" ] && last=0
+  if [ "${1:-0}" -lt 2 ] && [ "$n" -lt $((last + DISCOVER_AGE)) ]; then return 0; fi
+  log "候选池发现：开始探测种子（距上次 ${last} 共 $((n - last))s）"
+  sh "$MODDIR/rotate.sh" discover >> "$LOG" 2>&1
+  date +%s > /data/adb/ghsni-disc-at 2>/dev/null
   return 0
 }
 
@@ -230,6 +269,33 @@ while true; do
   [ -z "$code" ] && code=000
   rate=$(kbps "$size" "$time")
 
+  # v1.5.5：按失败类型分开处置（握手秒断 / 超时不再当成「节点死」去换节点）
+  cls=$(classify "$code" "$time" "$rate")
+
+  case "$cls" in
+    RST)
+      rst_streak=$((rst_streak + 1))
+      if [ "$rst_streak" -ge 2 ]; then
+        pr_set cooldown_until $(( $(date +%s) + 300 ))
+        log "探测 000 且 ${time}s 内即被重置（连续第 $rst_streak 次）→ 按名字精确阻断的特征，换节点无用，进 300s 冷却"
+        pin_tighten
+        fails=0
+        continue
+      fi
+      pr_set cooldown_until $(( $(date +%s) + 60 ))
+      log "探测 000 且 ${time}s 内即被重置（第 1 次）→ 可能是瞬时抖动，60s 后补测，暂不换节点"
+      fails=0
+      continue
+      ;;
+    TIMEOUT)
+      pr_set cooldown_until $(( $(date +%s) + 300 ))
+      log "探测超时（${time}s）→ 链路黑洞/丢包，进 300s 冷却，不换节点"
+      pin_tighten
+      fails=0
+      continue
+      ;;
+  esac
+
   # v1.3.7：000 + 耗时约 3 秒 → 链路限速，不是节点死。只冷却、不换节点
   if [ "$code" = "000" ] && throttle_like "$time"; then
     pr_set cooldown_until $(( $(date +%s) + 120 ))
@@ -245,6 +311,8 @@ while true; do
     # 只要这一轮通了（哪怕靠 api 兜底通的，也说明代理在转发），就把标记复位，
     # 否则下次真卡死时会跳过「先重拉」直接去换节点，治不好还白换一个。
     restarted=0
+    # v1.5.5：通了就把「握手秒断」计数清零
+    rst_streak=0
     if [ "$viafb" = "1" ]; then
       viafb_streak=$((viafb_streak + 1))
       log "主探测目标不通，api.github.com 兜底通过 http=$code，本轮跳过速率判定（连续第 $viafb_streak 次）"
@@ -327,6 +395,8 @@ while true; do
       long_wait=$rb
       log "本轮轮换失败（rc=$rot_rc，连续第 $rot_fails 次），${rb}s 后再试"
       pin_tighten
+      # v1.5.5：连续两轮换不动了，说明写死的候选已经不适用，跑一次低密度发现
+      maybe_discover "$rot_fails"
     else
       rot_fails=0
       case "$1" in

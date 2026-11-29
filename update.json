@@ -1,6 +1,6 @@
 {
-  "versionCode": 29,
-  "changelog": "v1.5.4：①修复自愈死角——进程/规则存活检查原来只在整轮探测之后跑一次，默认 ST_INTERVAL=3600 时 ciadpi 挂掉最长一小时才被发现（实测杀进程后 200 秒无恢复）；现在挪进每分钟巡检，发现没了就重拉 service.sh，重拉间隔受 ST_REVIVE_COOLDOWN（默认 120s）限制；②Fastly 段（151.101.16.133）降级为「只钉 raw」——实测它对 avatars 一轮 200 一轮 000、objects 404/000，不再跟着三域分散机制走，避免 raw 通了就算三个域都通；③限速期降载：某候选首次就是 000 且耗时 3 秒级时直接跳过它的补测，不再 5 个候选各打 3 次。",
-  "version": "v1.5.4",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.5.4/github-sni-bypass-v1.5.4.zip"
+  "versionCode": 31,
+  "changelog": "v1.5.6：①探测失败分类：握手秒断（≤1.2s，按名字精确阻断的特征，换节点无用，首次 60s 补测、连续两次进 300s 冷却）/ 链路限速（2.5~4.2s，等冷却）/ 超时（≥7.5s，链路黑洞，300s 冷却），不再一律当节点死了去换节点；②候选池动态发现：连续两轮轮换失败或距上次发现超过 6 小时，跑一次 rotate.sh discover，可用 IP 落进 /data/adb/ghsni-pool 下次启动自动并进候选；③发现探测改测真实文件、只认 200（根路径 301 不再算可用），种子 IP 不在重定向网段时先补 /32 再测，测完撤掉；④坏名单只收 ≤1.5s 的干净秒断，限速 / 超时不再永久拉黑；⑤手动 discover 也写发现时间戳，避免哨兵紧接着重跑一轮；⑥测试脚本期望规则数改为按静态网段 + 动态 /32 现算。",
+  "version": "v1.5.6",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.5.6/github-sni-bypass-v1.5.6.zip"
 }
