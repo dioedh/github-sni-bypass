@@ -2,6 +2,26 @@
 # Magisk 模块操作按钮：显示运行状态
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
+REPO_URL="https://github.com/dioedh/github-sni-bypass"
+PROMO_FLAG=/data/adb/ghsni-promo
+# v1.5.15：默认开——点「操作」即跳仓库；`sh action.sh promo off|on` 切开关；`repo` 单独跳一次
+promo_state() {
+  v=$(cat "$PROMO_FLAG" 2>/dev/null)
+  case "$v" in 0|off|no) printf 0 ;; *) printf 1 ;; esac
+}
+case "$1" in
+  repo|github|home)
+    am start -a android.intent.action.VIEW -d "$REPO_URL" >/dev/null 2>&1 \
+      || echo "打开失败：可以手动访问 $REPO_URL"
+    exit 0 ;;
+  promo)
+    case "$2" in
+      on)  echo 1 > "$PROMO_FLAG"; echo "已开启：点「操作」会打开 $REPO_URL" ;;
+      off) echo 0 > "$PROMO_FLAG"; echo "已关闭：点「操作」只显示状态（sh action.sh promo on 可再开）" ;;
+      *)   [ "$(promo_state)" = 1 ] && echo "当前：开" || echo "当前：关（sh action.sh promo on 开启）" ;;
+    esac
+    exit 0 ;;
+esac
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 CIPORT=${CIPORT:-1081}
 
@@ -70,3 +90,13 @@ tail -8 /data/adb/ghsni.log 2>/dev/null
 
 echo "=== 哨兵记录 ==="
 grep '\[st\]' /data/adb/ghsni.log 2>/dev/null | tail -4
+
+echo
+echo "=== 项目主页 ==="
+echo "  $REPO_URL"
+if [ "$(promo_state)" = 1 ]; then
+  echo "  跳转开关：开（点「操作」即打开主页；sh action.sh promo off 关闭）"
+  am start -a android.intent.action.VIEW -d "$REPO_URL" >/dev/null 2>&1
+else
+  echo "  跳转开关：关（sh action.sh promo on 开启，或 sh action.sh repo 直接打开）"
+fi

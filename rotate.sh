@@ -27,6 +27,10 @@ CANDS="185.199.109.133 185.199.110.133 185.199.111.133 185.199.108.133 151.101.1
 # objects 404/000；而 185.199.108.133 的 raw 两轮 200。也就是说「raw 通了」不能推出
 # 「三域都能钉」，所以这批 IP 单独列出来，只用于 raw 域。
 FASTLY_IPS=${ST_FASTLY_IPS:-151.101.16.133}
+# v1.5.11：185.199 段只有四个可用地址（.108~111.133），四个同时进限速就没得切。
+# 补一批 Fastly 的 .133 当 raw 专用后备：实测 12 个返真实文件 200，.0 / .64 / .128 是 000 已排除。
+FASTLY_RAW=${ST_FASTLY_RAWCANDS:-"151.101.16.133 151.101.32.133 151.101.48.133 151.101.80.133 151.101.96.133 151.101.112.133 151.101.144.133 151.101.160.133 151.101.176.133 151.101.208.133 151.101.224.133 151.101.240.133"}
+FTRY_MAX=${ST_FASTLY_TRY_MAX:-4}
 # v1.5.6：候选池发现会长出别的 151.101 段 IP（实测 151.101.48 / .112 可过 raw），
 # 只按名单判定的话它们会被当成普通候选铺到 avatars / objects——正是 v1.5.4 要避开的组合。
 # 所以整个 151.101.0.0/16 段默认按 Fastly 处理，只钉 raw；名单只用于补充其它段。
@@ -55,9 +59,35 @@ tcptest() { # ip 输出建连耗时，0.000000 表示 IP 不可达
   curl -s -o /dev/null -k -m 4 --connect-timeout 3 --resolve "raw.githubusercontent.com:443:$1" -w '%{time_connect}' "https://raw.githubusercontent.com/" 2>/dev/null
 }
 
-# 端到端：走代理（uid 2000）访问指定钉定，输出 "响应码 耗时"
+# v1.5.12：存活判定改成「真实内容」。实测根路径 301 只代表 CDN 边缘应答，
+# 不代表内容取得回来：限速只打内容路径的那几分钟里，根路径 0.44s 回 301，
+# 同一 IP 的真实文件却是 000 @ 3.06s——按根路径判活就会把限速节点当好节点，
+# 后备分支永远等不到触发。
+probe_url() { # 域名
+  case "$1" in
+    raw.githubusercontent.com) echo "${DISC_URL:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE}" ;;
+    avatars.githubusercontent.com) echo "https://avatars.githubusercontent.com/u/1?v=4" ;;
+    release-assets.githubusercontent.com) echo "${REL_URL:-https://github.com/dioedh/github-sni-bypass/releases/download/v1.5.10/github-sni-bypass-v1.5.10.zip}" ;;
+    objects.githubusercontent.com) echo "https://objects.githubusercontent.com/" ;;
+    *) echo "https://$1/" ;;
+  esac
+}
+
+# 该域名「算活」的响应码：raw / avatars / release-assets 必须 200（真拿到字节）；
+# objects 没有公开文件可打，仍按 301/302/404 认
+alive_code() { # 域名 响应码
+  case "$1" in
+    raw.githubusercontent.com|avatars.githubusercontent.com|release-assets.githubusercontent.com) [ "$2" = "200" ] ;;
+    *) is_ok_code "$2" ;;
+  esac
+}
+
+# 端到端：走代理（uid 2000）访问指定钉定的真实内容，输出 "响应码 耗时"
 e2e() { # domain ip
-  out=$(su 2000 -c "curl -s -o /dev/null -m 8 --resolve $1:443:$2 -w '%{http_code} %{time_total}' https://$1/" 2>/dev/null)
+  u=$(probe_url "$1")
+  # release-assets 的真实附件要先从 github.com 302 过去，所以要跟跳转
+  L=""; [ "$1" = "release-assets.githubusercontent.com" ] && L="-L"
+  out=$(su 2000 -c "curl -s $L -o /dev/null -m 20 --resolve $1:443:$2 -w '%{http_code} %{time_total}' '$u'" 2>/dev/null)
   [ -z "$out" ] && out="000 0"
   echo "$out"
 }
@@ -114,6 +144,54 @@ drop_route() { # ip
   while iptables -t nat -D OUTPUT -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do :; done
 }
 
+# v1.5.11：raw 专用后备。185.199 四个都不活时，从 FASTLY_RAW 里按顺序试，
+# 一次最多打 FTRY_MAX 个（每个一次真实文件，失败的下次还会再试）；跳过坏名单。
+# 命中只改 raw 一条，avatars / objects 保持原钉不动——Fastly 对那两域实测不稳。
+# v1.5.13：release-assets 也一起钉到同一个 Fastly 地址（它的附件路径在 185.199 上会被限速）。
+# 返回 0 = 已钉好 raw；1 = 都不行。
+pin_fastly() { # ip  把 raw 与 release-assets 一起钉到这个 Fastly 地址
+  hosts_set_one raw.githubusercontent.com "$1"
+  if awk -v d="release-assets.githubusercontent.com" '$1 == d {found = 1} END {exit(found ? 0 : 1)}' "$STATE" 2>/dev/null; then
+    hosts_set_one release-assets.githubusercontent.com "$1"
+    echo "release-assets.githubusercontent.com → $1"
+  fi
+}
+
+try_fastly_raw() {
+  tries=0
+  echo "185.199 段没有可用节点，试 raw 专用 Fastly 后备（最多 ${FTRY_MAX} 个）："
+  for ip in $FASTLY_RAW; do
+    [ "$tries" -ge "$FTRY_MAX" ] && break
+    if [ -f "$POOLBAD" ] && grep -qx "$ip" "$POOLBAD" 2>/dev/null; then
+      echo "  $ip 在坏名单里，跳过"
+      continue
+    fi
+    ensure_route "$ip"; added=$?
+    if [ "$added" = "2" ]; then
+      echo "  $ip 补 /32 规则失败，跳过"
+      continue
+    fi
+    tries=$((tries + 1))
+    set -- $(e2e_file "$DISC_URL" "$ip"); c=$1; rt=$2
+    [ -z "$c" ] && c=000
+    printf "  %-18s raw http=%s %ss%s\n" "$ip" "$c" "$rt" "$([ "$c" = "200" ] || echo "  ← 不可用")"
+    if [ "$c" = "200" ]; then
+      pin_fastly "$ip"
+      echo "raw.githubusercontent.com → $ip（Fastly 只钉 raw / release-assets，avatars/objects 未动）"
+      return 0
+    fi
+    # 与 discover 同口径：只有 ≤1.5s 的干净秒断才进坏名单，限速 / 超时只是这一轮不行
+    if [ "$c" = "000" ] && awk -v t="$rt" 'BEGIN{exit !(t+0 <= 1.5)}'; then
+      echo "$ip" >> "$POOLBAD"
+      echo "  $ip 秒断（≤1.5s），已记进坏名单"
+    fi
+    [ "$added" = "0" ] && drop_route "$ip"
+    sleep "$DISCOVER_GAP"
+  done
+  echo "Fastly 后备也没试出可用的，保留现有钉定"
+  return 1
+}
+
 is_ok_code() {
   case "$1" in 200|301|302|404) return 0 ;; *) return 1 ;; esac
 }
@@ -121,20 +199,27 @@ is_ok_code() {
 # v1.4.6：单次失败不足以下结论。这台机器上见过「一两条 3.05s 的 RST、过几分钟自己好」
 # 的抽风，单次判死会来回换节点。改成 3 次里过 2 次才算活：第一次过就直接算活（只花 1 次
 # 请求），第一次不过才补测两次，两次都过也算活，否则判死。
+# v1.5.12：①判定用真实内容（见 probe_url / alive_code），不再拿根路径 301 当活；
+#          ②修掉重试分支的隐患：原来 `set -- $(e2e ...)` 会把 $1/$2 覆盖成响应码/耗时，
+#            后面的 e2e "$1" "$2" 实际拿响应码当域名去探测，补测必然全 000，等于没有重试。
+#            现在先把域名/IP 存进 d / ip 再用。③候选若不在重定向网段（Fastly），先补 /32 再测，
+#            否则测到的是裸连而不是过代理的结果。
 # 结果放 E2E_CODE / E2E_T
 e2e_alive() { # domain ip
-  set -- $(e2e "$1" "$2"); E2E_CODE=$1; E2E_T=$2
+  d=$1; ip=$2
+  ensure_route "$ip" >/dev/null 2>&1
+  set -- $(e2e "$d" "$ip"); E2E_CODE=$1; E2E_T=$2
   [ -z "$E2E_CODE" ] && E2E_CODE=000
-  is_ok_code "$E2E_CODE" && return 0
+  alive_code "$d" "$E2E_CODE" && return 0
   # v1.5.4：首个请求就是 000 + 3 秒级耗时 → 这段已在限速态，不再补测另外两次。
   # 限速期的每一次额外请求都在给自己加负载，5 个候选 × 3 次会把限速窗口拉得更长。
   if [ "$E2E_CODE" = "000" ] && throttle_like "$E2E_T"; then return 1; fi
   ok=0
   for k in 1 2; do
     sleep 1
-    set -- $(e2e "$1" "$2"); c=$1; rt=$2
+    set -- $(e2e "$d" "$ip"); c=$1; rt=$2
     [ -z "$c" ] && c=000
-    if is_ok_code "$c"; then
+    if alive_code "$d" "$c"; then
       ok=$((ok+1)); E2E_CODE=$c; E2E_T=$rt
     else
       E2E_CODE=$c; E2E_T=$rt
@@ -171,7 +256,11 @@ doauto() {
     return 1
   fi
 
-  if [ -z "$BEST" ]; then echo "没有可用节点，稍后再试或手动 sh rotate.sh set"; return 1; fi
+  if [ -z "$BEST" ]; then
+    # v1.5.11：185.199 四个全不活、又不是限速态（限速上面已 return），才去试 Fastly 后备
+    try_fastly_raw && return 0
+    echo "没有可用节点，稍后再试或手动 sh rotate.sh set"; return 1
+  fi
   echo "选用 $BEST，写进 hosts："
   # v1.5.4：Fastly 段只钉 raw，剩下两个域铺 185.199 段里还活着的节点；
   # 只有连 185.199 段一个都不活时才退回「三域全压 Fastly」的最后一手。
@@ -184,11 +273,13 @@ doauto() {
       SPREAD_SKIP_RAW=1
       hosts_set_spread $alive185
       SPREAD_SKIP_RAW=0
-      hosts_set_one raw.githubusercontent.com "$BEST"
-      echo "Fastly 段 ${BEST} 只钉 raw，avatars/objects 走${alive185}"
+      pin_fastly "$BEST"
+      echo "Fastly 段 ${BEST} 只钉 raw / release-assets，avatars/objects 走${alive185}"
     else
-      hosts_set_spread "$BEST"
-      echo "只有 Fastly 段可用，三域暂压 ${BEST}"
+      # v1.5.11：以前这里把三域全压到 Fastly，实测反而更糟（Fastly 对 avatars/objects 不稳）。
+      # 现在只钉 raw + release-assets，其余两域保持原钉不动——把已知能用的组合换成未知的，只会多断两条。
+      pin_fastly "$BEST"
+      echo "只有 Fastly 段可用：raw / release-assets 钉 ${BEST}，avatars/objects 保持原钉不动"
     fi
   else
     # v1.4.7：三个域不再全压同一个 IP——首选放第一个，其余可用节点按顺序补在后面
@@ -274,7 +365,13 @@ doreprobe() { # 域名
     printf "  %-18s http=%s %ss%s\n" "$ip" "$E2E_CODE" "$E2E_T" "$([ "$a" = "0" ] || echo "  ← 3 次里不足 2 次")"
     if [ "$a" = "0" ] && [ -z "$BEST" ]; then BEST=$ip; fi
   done
-  if [ -z "$BEST" ]; then echo "没有别的可用候选，保留现有钉定"; return 1; fi
+  if [ -z "$BEST" ]; then
+    # v1.5.11：raw 单独重选时也给 Fastly 后备留一条路，否则 185.199 全灭就等于 raw 判死
+    if [ "$d" = "raw.githubusercontent.com" ]; then
+      try_fastly_raw && return 0
+    fi
+    echo "没有别的可用候选，保留现有钉定"; return 1
+  fi
   hosts_set_one "$d" "$BEST"
   echo "$d → $BEST，已写入 hosts"
 }

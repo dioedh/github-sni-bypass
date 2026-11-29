@@ -50,6 +50,15 @@ state_init() {
     log_h "钉定状态文件已按最新 PIN_LIST 修剪"
   fi
   rm -f "$STATE.prune"
+  # v1.5.13：PIN_LIST 里新增的域名（老状态文件里还没有）补进状态文件。
+  # 以前只修剪不补，加一条新钉定等于永远不生效（状态文件里没这行，hosts 也就不会写）。
+  hosts_pin_list | while read -r d ip; do
+    [ -z "$d" ] && continue
+    if ! awk -v d="$d" '$1 == d {found=1; exit} END {exit(found ? 0 : 1)}' "$STATE"; then
+      echo "$d $ip" >> "$STATE"
+      log_h "补进新钉定：$d $ip"
+    fi
+  done
 }
 
 # 原始 hosts 只备份一次；带我们标记的版本不能当原始版
@@ -338,6 +347,13 @@ hosts_set_spread() { # ip1 [ip2 ...]
   while read -r d _; do
     [ -z "$d" ] && continue
     [ "$d" = "raw.githubusercontent.com" ] && [ "$rawdone" = "1" ] && continue
+    # v1.5.13：release-assets 只该钉 Fastly（185.199 对它的附件路径会被限速，实测下载直接 reset），
+    # 所以它不参与 185.199 的三域分散，保留原钉；原钉不存在时用 Fastly 首选地址兜底。
+    if [ "$d" = "release-assets.githubusercontent.com" ]; then
+      cur=$(awk -v d="$d" '$1 == d {print $2; exit}' "$STATE" 2>/dev/null)
+      echo "$d ${cur:-151.101.48.133}" >> "$STATE.new"
+      continue
+    fi
     fixed=0
     for f in $PIN_FIXED_DOMAINS; do
       [ "$d" = "$f" ] && fixed=1

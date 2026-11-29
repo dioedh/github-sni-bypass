@@ -1,6 +1,0 @@
-{
-  "changelog": "v1.6.0：①版本号重新对齐——原线上 v1.5.10 更正为 v1.5.7，本版直接进入 v1.6.0，从此按连续小版本号发布；②点一次「操作」默认用 VIEW intent 打开项目主页（sh action.sh promo off 关闭、promo on 开启、promo 只查状态），sh action.sh repo 可单独跳一次；③支持 WebUI 的管理端（KernelSU / APatch / MMRL）会渲染 webroot/index.html 的可点按钮；④体检脚本 hosts 行数改用 wc -l /system/etc/hosts | awk，修掉「行数: 0」。",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.6.0/github-sni-bypass-v1.6.0.zip",
-  "versionCode": 42,
-  "version": "v1.6.0"
-}
