@@ -1,4 +1,4 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.6.2
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.6.3
 
 作者：Delete&
 
@@ -129,7 +129,7 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.5.
 # 状态（对应 Magisk App 里模块的“操作”按钮）
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/action.sh"
 
-# 音量键快捷：音量+ 打开 Releases 页、音量- 只打印链接（ST_KEY_WAIT，默认等 5 秒）
+# 音量键快捷：音量+ 打开 https://github.com/dioedh?tab=repositories、音量- 只打印链接（只受 ST_KEYS 开关控制，等按键不限时）
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/action.sh keys"
 
 # 节点被封时自动挑一个能用的并重写钉定
@@ -211,9 +211,9 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 ## 版本
 
-当前版本 **v1.6.2**（versionCode 44）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+当前版本 **v1.6.3**（versionCode 45）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
 
-- v1.6.2：①操作面板加音量键窗口（`ST_KEY_WAIT`，默认 5 秒）：点「操作」后按音量+ 打开 Releases 页、按音量- 只打印链接不跳转、超时按原逻辑打开主页；`sh action.sh keys` 只走按键、不进状态打印。本机音量键分在 event0（VOLUMEDOWN）与 event2（VOLUMEUP）两个节点，实现用无参 `getevent -l` 按节点过滤。②`ST_KEY_WAIT=0` 可关掉窗口，回到点「操作」立即打开主页。
+- v1.6.3：①音量键入口只留开关 `ST_KEYS`（1=开 / 0=关），音量+ 打开 `https://github.com/dioedh?tab=repositories`，删掉原来的 5 秒等待规则——按下之前一直等，不再有「超时后自动打开主页」这条行为；`ST_KEYS=0` 时点「操作」立即打开主页。②操作面板提示改为「等待按键中」，`sh action.sh keys` 与点「操作」共用同一套判定。③不按节点过滤：实测同一台机的音量+ 会在 event2 与 event3 之间飘，写死节点会时灵时不灵，改为只按 `KEY_VOLUMEUP/DOWN` 事件名匹配。
   备注：h3/QUIC 与 IPv6 经实测在本机不可用（系统 curl 不支持 http2/http3，也解析不出 AAAA），没有做进模块；出口代理、自建反代这类需要额外汇出的方案同样不在模块职责内。
 
 ## 许可证

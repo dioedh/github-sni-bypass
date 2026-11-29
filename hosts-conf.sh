@@ -225,7 +225,7 @@ dyn_apply() {
   for ip in $want; do
     echo "$ip" >> "$DYNSTATE.new"
     if ! iptables -t nat -C OUTPUT -p tcp -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; then
-      iptables -t nat -A OUTPUT -p tcp -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null && added=$((added + 1))
+      iptables -t nat -I OUTPUT 2 -p tcp -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null && added=$((added + 1))
     fi
   done
   mv -f "$DYNSTATE.new" "$DYNSTATE" 2>/dev/null

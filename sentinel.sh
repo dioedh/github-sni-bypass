@@ -203,9 +203,34 @@ maybe_discover() { # [强制级别]
   return 0
 }
 
+# v1.6.3：优先级维护（ST_PRIO=1 默认开）
+# 目标：nat OUTPUT 第 1 行是本模块的 uid 0 例外，紧随其后是本模块的 443 重定向。
+# 别的模块若用 -I OUTPUT 1 插队，会把我们挤到后面 → 同一 IP 会被对方先劫走，这里拉回来。
+prio_guard() {
+  case "${ST_PRIO:-1}" in 0|off|no) return 0 ;; esac
+  _first=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -m1 -- '-A OUTPUT')
+  if ! printf '%s' "$_first" | grep -q -- '--uid-owner 0'; then
+    while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
+    iptables -t nat -I OUTPUT 1 -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null \
+      && log "优先级：uid 0 例外被别的规则挤下链首，已拉回第 1 行"
+  fi
+  _r443=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -m1 -- '--dport 443')
+  [ -z "$_r443" ] && return 0
+  case "$_r443" in
+    *"--to-ports $CIPORT") return 0 ;;
+  esac
+  log "优先级：本模块 443 规则被别的模块插队（当前链首 443 指向别处），重新插回链首"
+  for c in $GH_CIDRS; do
+    while iptables -t nat -D OUTPUT -p tcp -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null; do :; done
+    iptables -t nat -I OUTPUT 2 -p tcp -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null
+  done
+}
+
 tick() {
   # 每分钟必做：进程与规则活着没有（v1.5.4，不再依赖整轮间隔）
   revive_guard
+  # v1.6.3：优先级维护——本模块要让位给别的模块时自动抢回链首
+  prio_guard
   # v1.6.1：候选池坏名单自动维护——攒到上限就整体清空，下次发现会重新试这些地址，
   # 避免坏名单长期压死候选池（以前只能手动删文件）
   if [ -f /data/adb/ghsni-pool-bad ]; then

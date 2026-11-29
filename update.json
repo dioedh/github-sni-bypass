@@ -1,6 +1,6 @@
 {
-  "changelog": "v1.6.2：①操作面板加音量键窗口（ST_KEY_WAIT，默认 5 秒）：点「操作」后按音量+ 打开 Releases 页、按音量- 只打印链接不跳转、超时按原逻辑打开主页；sh action.sh keys 只走按键不进状态打印。本机音量键分在 event0（VOLUMEDOWN）与 event2（VOLUMEUP）两个节点，实现用无参 getevent -l 按节点过滤。②ST_KEY_WAIT=0 可关掉窗口，回到点「操作」立即打开主页。",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.6.2/github-sni-bypass-v1.6.2.zip",
-  "versionCode": 44,
-  "version": "v1.6.2"
+  "changelog": "v1.6.3：①操作面板只留开关 ST_KEYS（1=开 / 0=关），删掉 5 秒窗口，按键等待不再超时；ST_KEYS=0 时点「操作」立即开主页。②按键识别不再写死 event 节点，只按事件名匹配 KEY_VOLUME(UP|DOWN)，修掉音量+ 在 event2/event3 之间漂移时按了完全没反应的问题。③音量+ 跳转地址改为作者仓库列表 https://github.com/dioedh?tab=repositories。④作用优先级设为最高：15 个静态网段与动态 /32 规则全部插到 nat OUTPUT 第 2 位（紧跟 uid 0 RETURN），哨兵每分钟 prio_guard 巡检，被别的模块插队就删掉重插回链首并写日志；ST_PRIO=0 可关掉抢位。",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.6.3/github-sni-bypass-v1.6.3.zip",
+  "versionCode": 45,
+  "version": "v1.6.3"
 }

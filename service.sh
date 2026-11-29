@@ -101,16 +101,16 @@ while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/n
 # uid 0 是代理自己的上游连接，必须绕过重定向，否则死循环
 iptables -t nat -I OUTPUT 1 -p tcp -m owner --uid-owner 0 -j RETURN
 
-# v1.3.5：只重定向 GitHub 网段，其它网站的 443 完全不动（否则浏览器会被分片搞坏）
+# v1.6.3：本模块规则插到链首（位置 2，位置 1 留给 uid 0 例外），确保优先于其它模块的 443 规则
 n=0
 for c in $GH_CIDRS; do
-  if iptables -t nat -A OUTPUT -p tcp -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null; then
+  if iptables -t nat -I OUTPUT 2 -p tcp -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null; then
     n=$((n+1))
   else
     log "WARN iptables 规则添加失败：$c"
   fi
 done
-log "iptables: GitHub $n 个网段 443 -> $CIPORT ready"
+log "iptables: GitHub $n 个网段 443 -> $CIPORT ready（已插链首，优先于其它模块）"
 
 # v1.4.3：补上 hosts 里不在 GH_CIDRS 的 GitHub IP（/32 动态规则）
 if [ -f "$MODDIR/hosts-conf.sh" ]; then

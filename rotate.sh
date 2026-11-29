@@ -146,7 +146,7 @@ ip_in_cidrs() { # ip
 ensure_route() { # ip
   port=${CIPORT:-1081}
   iptables -t nat -C OUTPUT -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null && return 1
-  iptables -t nat -A OUTPUT -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null || return 2
+  iptables -t nat -I OUTPUT 2 -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null || return 2
   return 0
 }
 
