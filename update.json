@@ -1,8 +1,6 @@
 {
-  "versionCode": 35,
-  "changelog": "v1.5.10：①握手参数自适应（用 ciadpi 自带的 -A）：检测到 torst / redirect / ssl_err 时就地换 desync 参数（-s / -f / -o 轮着试），试出的参数按 IP 缓存 1 小时，不通时不会一直卡在同一套切法；②限速期自我减压：被判为限速后冷却逐级加长（120→240→480，上限 1800 秒），通了立刻复位，不再每 3 分钟给自己加一轮负载；③钉定分散改成尽量不撞：先挑没人占的 IP，可用 IP 不够时把重复压在 avatars / objects 上，raw 固定独占一个（它排在状态文件最后也优先分，被固定域占掉的 IP 也算已占）；④承接 v1.5.6：候选池发现只认真实文件 200、种子先补 /32 再测、坏名单只收秒断，151.101.* 整段只钉 raw（开机分散也遵守）；⑤开机分散（dns-sync）在 raw 要被改到 Fastly 段时同样跳过 raw 预占，不再空出一个 185.199 节点；⑥体检脚本区分代理未运行与链路问题（ciadpi 不在时跳过四域探测，000 且 <0.2s 标注连接被拒）。注：h3/QUIC 与本机 IPv6 经实测不可用（系统 curl 不支持 http2/http3，也解析不出 AAAA），未做进模块。",
-  "version": "v1.5.10",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.5.10/github-sni-bypass-v1.5.10.zip"
+  "changelog": "v1.6.0：①版本号重新对齐——原线上 v1.5.10 更正为 v1.5.7，本版直接进入 v1.6.0，从此按连续小版本号发布；②点一次「操作」默认用 VIEW intent 打开项目主页（sh action.sh promo off 关闭、promo on 开启、promo 只查状态），sh action.sh repo 可单独跳一次；③支持 WebUI 的管理端（KernelSU / APatch / MMRL）会渲染 webroot/index.html 的可点按钮；④体检脚本 hosts 行数改用 wc -l /system/etc/hosts | awk，修掉「行数: 0」。",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.6.0/github-sni-bypass-v1.6.0.zip",
+  "versionCode": 42,
+  "version": "v1.6.0"
 }
-
-
