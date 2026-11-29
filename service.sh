@@ -82,12 +82,21 @@ fi
 log "ciadpi started pid=$(cat "$PIDFILE" 2>/dev/null) args=$ARGS"
 
 # 重建 iptables 规则（幂等）
-# 先清掉「全量 443」老规则（v1.3.4 及以前），再清本版本的按网段规则
-while iptables -t nat -D OUTPUT -p tcp --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null; do :; done
-while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
-for c in $GH_CIDRS; do
-  while iptables -t nat -D OUTPUT -p tcp -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null; do :; done
+# v1.6.1：统一先清「所有指到本端口的 443 规则」再重建。
+# 以前只删 GH_CIDRS 精确规则 + 动态表里的，rotate.sh 探测候选时临时补的 /32
+# （185.199.108~111.133、151.101.16/112.133 之类）会永久留在表里；
+# 151.101.* 是 Fastly 共享边缘，留着等于把别的网站也劫持进 ciadpi。
+n_del=0
+while :; do
+  line=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport 443" | grep -- "--to-ports $CIPORT" | head -n 1)
+  [ -z "$line" ] && break
+  set -- $line
+  shift
+  iptables -t nat -D "$@" 2>/dev/null || break
+  n_del=$((n_del + 1))
 done
+[ "$n_del" -gt 0 ] && log "规则重建：已清掉 $n_del 条旧 443 规则（含历史残留 /32）"
+while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
 
 # uid 0 是代理自己的上游连接，必须绕过重定向，否则死循环
 iptables -t nat -I OUTPUT 1 -p tcp -m owner --uid-owner 0 -j RETURN

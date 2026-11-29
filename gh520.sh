@@ -59,8 +59,25 @@ parse() {
 }
 
 # github.com 定向校验：表里给的 IP 能不能建立 TLS，不能就换兜底候选
-probe_gh() { # ip  -> 0 可用（只认 2xx/3xx，超时或 000 都算不可用）
-  su 2000 -c "curl -s -o /dev/null -m 10 -w '%{http_code}' --resolve github.com:443:$1 https://github.com/" 2>/dev/null | grep -qE '^(200|301|302)$'
+# v1.6.1：改成返回「响应码 耗时」，给调用方区分「节点死」和「链路限速」
+probe_gh_info() { # ip -> 输出 "code time"
+  o=$(su 2000 -c "curl -s -o /dev/null -m 10 -w '%{http_code} %{time_total}' --resolve github.com:443:$1 https://github.com/" 2>/dev/null)
+  [ -z "$o" ] && o="000 0"
+  echo "$o"
+}
+
+probe_gh() { # ip -> 0 可用（只认 2xx/3xx，超时或 000 都算不可用）
+  o=$(probe_gh_info "$1")
+  case "${o%% *}" in 200|301|302) return 0 ;; *) return 1 ;; esac
+}
+
+# v1.6.1：github.com 只该落在 GitHub 主站段。实测出现过表里给出 13.107.42.16
+# （那是 api 的 IP），探针当时还放行了，结果 github.com 直接 000。
+gh_main_ip() { # ip -> 0 = 主站段
+  case "$1" in
+    20.*|140.82.*|4.237.*|192.30.*|143.55.*) return 0 ;;
+  esac
+  return 1
 }
 
 # 两次探测、间隔 3 秒都通过才算稳定。自动表里确实出现过「能建连但几秒后就超时」的 IP
@@ -78,8 +95,10 @@ set_gh_ip() { # file ip
 # 记录/查询「这条 IP 最近失败过」：24 小时内的记录直接跳过，避免每次刷新又把死 IP 写回来
 bad_put() { # ip
   now=$(date +%s)
+  # 同一 IP 只留最近一条：24 小时内反复失败会堆出一串重复行，坏名单会越滚越长
   { [ -f "$BAD" ] && awk -v t="$((now - 86400))" '$2 > t' "$BAD"; echo "$1 $now"; } > "$BAD.t" 2>/dev/null
-  mv "$BAD.t" "$BAD" 2>/dev/null
+  awk '{last[$1] = $0} END {for (k in last) print last[k]}' "$BAD.t" > "$BAD.t2" 2>/dev/null && mv "$BAD.t2" "$BAD" 2>/dev/null
+  rm -f "$BAD.t"
 }
 bad_has() { # ip -> 0 命中
   [ -f "$BAD" ] || return 1
@@ -90,7 +109,10 @@ bad_has() { # ip -> 0 命中
 fix_gh() {
   cur=$(awk '$1 == "github.com" {print $2; exit}' "$RAW.pins")
   [ -z "$cur" ] && return 0
-  if ! bad_has "$cur"; then
+  # v1.6.1：不在主站段的一律不信（表里混进别的服务 IP 时，探针可能碰巧放行）
+  if ! gh_main_ip "$cur"; then
+    log "github.com $cur 不在 GitHub 主站段，按不可信处理，改试兜底候选"
+  elif ! bad_has "$cur"; then
     if probe_gh_stable "$cur"; then
       log "github.com $cur 两次校验通过"
       return 0
@@ -101,6 +123,7 @@ fix_gh() {
   fi
   log "改试兜底候选"
   for ip in $FB; do
+    gh_main_ip "$ip" || continue
     if probe_gh_stable "$ip"; then
       set_gh_ip "$RAW.pins" "$ip"
       log "github.com 已改为兜底 $ip"
@@ -112,15 +135,25 @@ fix_gh() {
 }
 
 # 运行时校验（哨兵每轮调用）：hosts 里 github.com 的 IP 还通不通，不通就换
+# v1.6.1：区分失败类型。000 + 2.5~4.2 秒是这段链路被限速的特征（实测：被判「不通」的
+# 20.27.177.113 同时手动直测是 200 / 1.1MB/s），这时换 IP 只会把好节点换掉、还平白记一条坏名单；
+# 现在只进冷却，等它自己好。只有「快速失败 / 非 2xx」才真的换候选。
 do_check() {
   [ "${GH520:-1}" = "1" ] || return 0
   [ -f "$STATE520" ] || return 0
   cur=$(awk '$1 == "github.com" {print $2; exit}' "$STATE520")
   [ -z "$cur" ] && return 0
-  probe_gh "$cur" && return 0
-  log "运行时校验：github.com $cur 不通，开始换候选"
+  o=$(probe_gh_info "$cur"); code=${o%% *}; rt=${o##* }
+  case "$code" in 200|301|302) return 0 ;; esac
+  if [ "$code" = "000" ] && awk -v t="$rt" 'BEGIN{exit !(t+0 >= 2.5 && t+0 <= 4.2)}'; then
+    pr_set cooldown_until $(( $(date +%s) + 300 ))
+    log "运行时校验：github.com $cur 000 且 ${rt}s（3 秒级限速特征），判为链路限速，暂不换 IP、不记坏名单"
+    return 1
+  fi
+  log "运行时校验：github.com $cur 不通（http=$code ${rt}s），开始换候选"
   bad_put "$cur"
   for ip in $FB; do
+    gh_main_ip "$ip" || continue
     if probe_gh_stable "$ip"; then
       set_gh_ip "$STATE520" "$ip"
       write_hosts
@@ -130,6 +163,54 @@ do_check() {
   done
   log "运行时校验：候选全不通（可能是链路整体限速），暂不改动"
   return 1
+}
+
+# v1.6.1：抽样实测。520 表是第三方给的，除 github.com 外其它条目从来没验证过。
+# 每次 sync 后随机抽 N 条（默认 6）打一次真实请求：失败的条目从表里剔除并记 24h 坏名单，
+# 避免「表里写了个死 IP」长期占着一条 hosts 记录。抽样而不是全测，是为了不把 39 条请求一次打出去。
+probe_dom() { # domain ip -> 0 可用
+  su 2000 -c "curl -s -o /dev/null -m ${GH520_SAMPLE_T:-6} -w '%{http_code}' --resolve $1:443:$2 https://$1/" 2>/dev/null | grep -qE '^(200|301|302|404)$'
+}
+
+sample_check() { # 就地在 $RAW.pins 上剔除实测失败的条目
+  n=${GH520_SAMPLE:-6}
+  [ "$n" -gt 0 ] 2>/dev/null || return 0
+  total=$(wc -l < "$RAW.pins" 2>/dev/null)
+  [ "${total:-0}" -le 1 ] 2>/dev/null && return 0
+  # 随机抽样：按随机数排序取前 N 条，跳过 github.com（它由 fix_gh 单独双次校验）
+  awk 'BEGIN{srand()} $1 != "github.com" {printf "%09d %s %s\n", int(rand() * 1000000000), $1, $2}' "$RAW.pins" \
+    | sort | head -n "$n" | awk '{print $2, $3}' > "$RAW.sample" 2>/dev/null
+  [ -s "$RAW.sample" ] || { rm -f "$RAW.sample"; return 0; }
+  okn=0; badn=0; kept=0
+  while read -r d ip; do
+    [ -z "$d" ] || [ -z "$ip" ] && continue
+    if probe_dom "$d" "$ip"; then
+      okn=$((okn + 1))
+      continue
+    fi
+    badn=$((badn + 1))
+    # 只有「24 小时内已经失败过一次」才从表里删：一次失败可能只是限速/抖动，
+    # 不能因为一次抽样就把一条本来能用的记录永久丢掉
+    if bad_has "$ip"; then
+      if [ "${total:-0}" -le 12 ] 2>/dev/null; then
+        kept=$((kept + 1))
+      else
+        awk -v d="$d" '$1 != d' "$RAW.pins" > "$RAW.pins.t" 2>/dev/null && mv "$RAW.pins.t" "$RAW.pins"
+        total=$((total - 1))
+        log "抽样失败且 24h 内已失败过，已剔除：$d $ip"
+      fi
+    else
+      log "抽样失败（首次，先记坏观望，不删）：$d $ip"
+    fi
+    bad_put "$ip"
+  done < "$RAW.sample"
+  rm -f "$RAW.sample"
+  if [ "${kept:-0}" -gt 0 ] 2>/dev/null; then
+    log "抽样实测：$okn 通 / $badn 失败（表共 ${total} 条，样本 $((okn + badn))，因表已偏少保留 $kept 条）"
+  else
+    log "抽样实测：$okn 通 / $badn 失败（表共 ${total} 条，样本 $((okn + badn))）"
+  fi
+  return 0
 }
 
 do_sync() {
@@ -146,6 +227,8 @@ do_sync() {
     return 1
   fi
   fix_gh
+  sample_check
+  n=$(wc -l < "$RAW.pins")
   mv "$RAW.pins" "$STATE520"
   date +%s > "$STAMP"
   rm -f "$RAW"

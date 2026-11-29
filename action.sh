@@ -21,6 +21,27 @@ case "$1" in
       *)   [ "$(promo_state)" = 1 ] && echo "当前：开" || echo "当前：关（sh action.sh promo on 开启）" ;;
     esac
     exit 0 ;;
+  update|check-update)
+    UJ=$(sed -n 's/^updateJson=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
+    [ -z "$UJ" ] && { echo "module.prop 里没有 updateJson，无法检查更新"; exit 1; }
+    J=$(su 2000 -c "curl -sS -m 20 -L '$UJ'" 2>/dev/null)
+    if [ -z "$J" ]; then echo "拉取 update.json 失败（网络或源不可用），稍后再试"; exit 1; fi
+    newv=$(printf '%s' "$J" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+    newc=$(printf '%s' "$J" | sed -n 's/.*"versionCode"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n1)
+    cur=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
+    curc=$(sed -n 's/^versionCode=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
+    echo "当前版本：$cur（versionCode $curc）"
+    echo "线上版本：${newv:-未知}（versionCode ${newc:-未知}）"
+    if [ -n "$newc" ] && [ "$newc" -gt "${curc:-0}" ] 2>/dev/null; then
+      echo "有新版本 $newv：可在 Magisk 模块页更新，或到 $REPO_URL/releases 下载"
+    else
+      echo "已是最新，无需更新"
+    fi
+    exit 0 ;;
+  clean|cache)
+    rm -f /data/adb/ghsni-probe /data/adb/ghsni-520-bad /data/adb/ghsni-pool-bad
+    echo "已清空：探测缓存、520 坏名单、候选池坏名单（代理与 iptables 规则不受影响）"
+    exit 0 ;;
 esac
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 CIPORT=${CIPORT:-1081}

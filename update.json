@@ -1,6 +1,6 @@
 {
-  "changelog": "v1.6.0：①版本号重新对齐——原线上 v1.5.10 更正为 v1.5.7，本版直接进入 v1.6.0，从此按连续小版本号发布；②点一次「操作」默认用 VIEW intent 打开项目主页（sh action.sh promo off 关闭、promo on 开启、promo 只查状态），sh action.sh repo 可单独跳一次；③支持 WebUI 的管理端（KernelSU / APatch / MMRL）会渲染 webroot/index.html 的可点按钮；④体检脚本 hosts 行数改用 wc -l /system/etc/hosts | awk，修掉「行数: 0」。",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.6.0/github-sni-bypass-v1.6.0.zip",
-  "versionCode": 42,
-  "version": "v1.6.0"
+  "changelog": "v1.6.1：①新增 sh action.sh update 检查更新、sh action.sh clean 清缓存与坏名单；②520 表每次同步随机抽 6 条实测，24 小时内失败两次才剔除；③日志超 200KB 轮转为 ghsni.log.1（保留一份）；④候选池坏名单攒到 5 条自动清空；⑤探测候选时临时 /32 用完即撤，启动时按端口清历史残留（实测清掉 6 条，含会劫持非 GitHub 流量的 151.101.*）；⑥卸载/清理只删本端口规则，clean.sh 比 inode 才 umount（不会卸系统 hosts）；⑦github.com 复检区分限速与节点死（000+3 秒级只冷却、不换 IP），并加主站网段白名单；⑧候选探测加速率门槛，200 但低于 10KB/s 判不可用。",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.6.1/github-sni-bypass-v1.6.1.zip",
+  "versionCode": 43,
+  "version": "v1.6.1"
 }

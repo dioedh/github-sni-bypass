@@ -51,6 +51,17 @@ if [ -f "$POOLF" ]; then
   done < "$POOLF"
 fi
 DISCOVER_GAP=${ST_DISCOVER_GAP:-3}
+# v1.6.1：候选「返 200 但慢得离谱」也算不可用。实测 151.101.112.133 返 200 却耗 20.0s，
+# 只认响应码会把它当好节点钉上去，然后整条 raw 通路就卡在 20 秒。
+# 阈值沿用哨兵那套 ST_MIN_KBPS（默认 10KB/s），只对「真的拿到字节的 200」生效。
+MIN_KBPS=${ST_MIN_KBPS:-10}
+slow_resp() { # size time -> 0 = 太慢（低于 MIN_KBPS）
+  awk -v s="$1" -v t="$2" -v m="$MIN_KBPS" 'BEGIN{
+    if (m + 0 <= 0 || s + 0 <= 0) exit 1
+    tt = (t + 0 <= 0) ? 1 : t + 0
+    exit !(((s + 0) / 1024 / tt) < m + 0)
+  }'
+}
 
 # 注意：tcptest 必须以 root 跑。root 命中 uid0 RETURN 不经过重定向，测到的才是
 # 到目标 IP 的真实 TCP 建连；换成 uid 2000 连的是本机 1081，会得到 0.0004s 这种
@@ -83,12 +94,12 @@ alive_code() { # 域名 响应码
 }
 
 # 端到端：走代理（uid 2000）访问指定钉定的真实内容，输出 "响应码 耗时"
-e2e() { # domain ip
+e2e() { # domain ip -> 输出 "响应码 耗时 字节数"
   u=$(probe_url "$1")
   # release-assets 的真实附件要先从 github.com 302 过去，所以要跟跳转
   L=""; [ "$1" = "release-assets.githubusercontent.com" ] && L="-L"
-  out=$(su 2000 -c "curl -s $L -o /dev/null -m 20 --resolve $1:443:$2 -w '%{http_code} %{time_total}' '$u'" 2>/dev/null)
-  [ -z "$out" ] && out="000 0"
+  out=$(su 2000 -c "curl -s $L -o /dev/null -m 20 --resolve $1:443:$2 -w '%{http_code} %{time_total} %{size_download}' '$u'" 2>/dev/null)
+  [ -z "$out" ] && out="000 0 0"
   echo "$out"
 }
 
@@ -106,10 +117,10 @@ throttle_like() { # 秒
 DISC_URL=${ST_URL:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE}
 
 # 端到端取真实文件：走代理（uid 2000），输出 "响应码 耗时"
-e2e_file() { # url ip
+e2e_file() { # url ip -> 输出 "响应码 耗时 字节数"
   d=${1#https://}; d=${d%%/*}
-  out=$(su 2000 -c "curl -s -o /dev/null -m 8 --resolve $d:443:$2 -w '%{http_code} %{time_total}' $1" 2>/dev/null)
-  [ -z "$out" ] && out="000 0"
+  out=$(su 2000 -c "curl -s -o /dev/null -m 8 --resolve $d:443:$2 -w '%{http_code} %{time_total} %{size_download}' $1" 2>/dev/null)
+  [ -z "$out" ] && out="000 0 0"
   echo "$out"
 }
 
@@ -172,13 +183,16 @@ try_fastly_raw() {
       continue
     fi
     tries=$((tries + 1))
-    set -- $(e2e_file "$DISC_URL" "$ip"); c=$1; rt=$2
+    set -- $(e2e_file "$DISC_URL" "$ip"); c=$1; rt=$2; sz=$3
     [ -z "$c" ] && c=000
     printf "  %-18s raw http=%s %ss%s\n" "$ip" "$c" "$rt" "$([ "$c" = "200" ] || echo "  ← 不可用")"
-    if [ "$c" = "200" ]; then
+    if [ "$c" = "200" ] && ! slow_resp "$sz" "$rt"; then
       pin_fastly "$ip"
       echo "raw.githubusercontent.com → $ip（Fastly 只钉 raw / release-assets，avatars/objects 未动）"
       return 0
+    fi
+    if [ "$c" = "200" ]; then
+      echo "  $ip 200 但只有 $(awk -v s="$sz" -v t="$rt" 'BEGIN{printf "%.1f", (s+0)/1024/((t+0<=0)?1:t+0)}')KB/s（低于 ${MIN_KBPS}KB/s），跳过"
     fi
     # 与 discover 同口径：只有 ≤1.5s 的干净秒断才进坏名单，限速 / 超时只是这一轮不行
     if [ "$c" = "000" ] && awk -v t="$rt" 'BEGIN{exit !(t+0 <= 1.5)}'; then
@@ -205,24 +219,43 @@ is_ok_code() {
 #            现在先把域名/IP 存进 d / ip 再用。③候选若不在重定向网段（Fastly），先补 /32 再测，
 #            否则测到的是裸连而不是过代理的结果。
 # 结果放 E2E_CODE / E2E_T
+# v1.6.1：探测用的临时 /32 必须用完即撤。以前 ensure_route 补了规则就不管，
+# 每测一个候选就在 nat 表里留一条永久规则（实测残留 185.199.108~111.133、151.101.16/112.133）。
+# 151.101.* 是 Fastly 共享边缘，留着等于把别的网站也劫持进 ciadpi。
+# 注意：真被选中的 IP 会在写 hosts 后由 dyn_apply 重新补回来，所以这里撤掉不会丢规则。
 e2e_alive() { # domain ip
   d=$1; ip=$2
   ensure_route "$ip" >/dev/null 2>&1
-  set -- $(e2e "$d" "$ip"); E2E_CODE=$1; E2E_T=$2
+  added=$?
+  e2e_probe "$d" "$ip"
+  rc=$?
+  [ "$added" = "0" ] && drop_route "$ip"
+  return $rc
+}
+
+e2e_probe() { # domain ip（内部：假定 /32 已就绪）
+  d=$1; ip=$2
+  set -- $(e2e "$d" "$ip"); E2E_CODE=$1; E2E_T=$2; E2E_SIZE=$3
   [ -z "$E2E_CODE" ] && E2E_CODE=000
-  alive_code "$d" "$E2E_CODE" && return 0
+  # v1.6.1：200 但不到 MIN_KBPS 直接判死，不补测——速度慢是持续状态，补测只会白等两轮
+  if alive_code "$d" "$E2E_CODE"; then
+    if [ "$E2E_CODE" = "200" ] && slow_resp "$E2E_SIZE" "$E2E_T"; then
+      return 1
+    fi
+    return 0
+  fi
   # v1.5.4：首个请求就是 000 + 3 秒级耗时 → 这段已在限速态，不再补测另外两次。
   # 限速期的每一次额外请求都在给自己加负载，5 个候选 × 3 次会把限速窗口拉得更长。
   if [ "$E2E_CODE" = "000" ] && throttle_like "$E2E_T"; then return 1; fi
   ok=0
   for k in 1 2; do
     sleep 1
-    set -- $(e2e "$d" "$ip"); c=$1; rt=$2
+    set -- $(e2e "$d" "$ip"); c=$1; rt=$2; sz=$3
     [ -z "$c" ] && c=000
-    if alive_code "$d" "$c"; then
-      ok=$((ok+1)); E2E_CODE=$c; E2E_T=$rt
+    if alive_code "$d" "$c" && ! { [ "$c" = "200" ] && slow_resp "$sz" "$rt"; }; then
+      ok=$((ok+1)); E2E_CODE=$c; E2E_T=$rt; E2E_SIZE=$sz
     else
-      E2E_CODE=$c; E2E_T=$rt
+      E2E_CODE=$c; E2E_T=$rt; E2E_SIZE=$sz
     fi
   done
   [ "$ok" -ge 2 ] && return 0
@@ -316,12 +349,13 @@ dodiscover() {
       echo "  $ip 补 /32 规则失败，跳过"
       continue
     fi
-    set -- $(e2e_file "$DISC_URL" "$ip"); c=$1; rt=$2
+    set -- $(e2e_file "$DISC_URL" "$ip"); c=$1; rt=$2; sz=$3
     [ -z "$c" ] && c=000
     printf "  %-18s http=%s %ss%s\n" "$ip" "$c" "$rt" "$([ "$c" = "200" ] || echo "  ← 不可用")"
-    if [ "$c" = "200" ]; then
+    if [ "$c" = "200" ] && ! slow_resp "$sz" "$rt"; then
       found="$found $ip"; hit=$((hit + 1))
     else
+      [ "$c" = "200" ] && echo "  $ip 200 但只有 $(awk -v s="$sz" -v t="$rt" 'BEGIN{printf "%.1f", (s+0)/1024/((t+0<=0)?1:t+0)}')KB/s，低于 ${MIN_KBPS}KB/s，不算命中"
       # 0.0~1.5 秒的 000 是按名字精确阻断（秒断），短期不会自己好；其余不算死
       if [ "$c" = "000" ] && awk -v t="$rt" 'BEGIN{exit !(t+0 <= 1.5)}'; then
         echo "$ip" >> "$POOLBAD"

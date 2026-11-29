@@ -20,13 +20,16 @@ if [ -f /data/local/tmp/ciadpi.pid ]; then
 fi
 for p in $(pidof ciadpi); do kill -9 "$p" 2>/dev/null; done
 
-# 删掉所有 dport 443 的重定向规则（v1.3.5 起是「按网段」的多条规则，老版本是一条全量规则）
+# 删掉本模块的重定向规则（v1.6.1：只删「指到本端口」的那些）
+# 以前是「凡是带 --dport 443 的规则全删」，用户再装别的代理模块时会把对方的规则一起清掉。
+n_del=0
 while :; do
-  line=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport 443" | head -n 1)
+  line=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport 443" | grep -- "--to-ports $CIPORT" | head -n 1)
   [ -z "$line" ] && break
   set -- $line
   shift
   iptables -t nat -D "$@" 2>/dev/null || break
+  n_del=$((n_del + 1))
 done
 while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
 

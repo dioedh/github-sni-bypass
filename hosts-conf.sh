@@ -406,18 +406,22 @@ hosts_set_one() { # 域名 ip
   write_hosts
 }
 
-# ---- 日志轮转（v1.4.5）----
-# 哨兵每小时一轮、每 15 分钟一个 tick，日志只增不减；超过上限就截到最近 400 行。
+# ---- 日志轮转（v1.4.5，v1.6.1 改为轮转保留一份）----
+# 哨兵每小时一轮、每 15 分钟一个 tick，日志只增不减。以前超过上限直接截到最近 400 行，
+# 限速窗口出问题时上一轮证据已经没了；现在改成把整份日志转成 ghsni.log.1（只保留一份），
+# 再开新文件继续写，排查时能回看上一整份。
 LOGF=/data/adb/ghsni.log
 log_rotate() {
   [ -f "$LOGF" ] || return 0
   sz=$(wc -c < "$LOGF" 2>/dev/null) || return 0
   max=${LOG_MAX:-204800}
   [ "$sz" -le "$max" ] 2>/dev/null && return 0
-  tail -n 400 "$LOGF" > "$LOGF.t" 2>/dev/null && mv "$LOGF.t" "$LOGF"
-  # 行很长时 400 行也可能还超，再压一次
-  sz=$(wc -c < "$LOGF" 2>/dev/null)
-  [ "$sz" -gt "$max" ] 2>/dev/null && { tail -n 50 "$LOGF" > "$LOGF.t" 2>/dev/null && mv "$LOGF.t" "$LOGF"; }
-  echo "$(date '+%F %T') [log] 日志超过 $((max / 1024))KB，已截断，只保留最近的记录" >> "$LOGF"
+  if mv -f "$LOGF" "$LOGF.1" 2>/dev/null; then
+    echo "$(date '+%F %T') [log] 上一份日志超过 $max 字节，已轮转为 ghsni.log.1（只留最近两份，旧的不再备份）" >> "$LOGF"
+  else
+    # 轮转失败（比如只读或占用）就退回原来的截断，保证日志不会无限长
+    tail -n 400 "$LOGF" > "$LOGF.t" 2>/dev/null && mv "$LOGF.t" "$LOGF"
+    echo "$(date '+%F %T') [log] 日志超过 $max 字节 且轮转失败，已截断到最近 400 行" >> "$LOGF"
+  fi
   return 0
 }

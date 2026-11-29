@@ -206,6 +206,15 @@ maybe_discover() { # [强制级别]
 tick() {
   # 每分钟必做：进程与规则活着没有（v1.5.4，不再依赖整轮间隔）
   revive_guard
+  # v1.6.1：候选池坏名单自动维护——攒到上限就整体清空，下次发现会重新试这些地址，
+  # 避免坏名单长期压死候选池（以前只能手动删文件）
+  if [ -f /data/adb/ghsni-pool-bad ]; then
+    pbn=$(wc -l < /data/adb/ghsni-pool-bad 2>/dev/null)
+    if [ "${pbn:-0}" -ge "${ST_POOLBAD_MAX:-5}" ] 2>/dev/null; then
+      : > /data/adb/ghsni-pool-bad 2>/dev/null
+      log "候选池坏名单已攒到 $pbn 条（上限 ${ST_POOLBAD_MAX:-5}），已自动清空，下次发现会重新试这些地址"
+    fi
+  fi
   [ "$PIN_EVERY" = "0" ] && return 0
   now=$(date +%s)
   [ "$now" -lt "$next_pin" ] 2>/dev/null && return 0

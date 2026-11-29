@@ -12,6 +12,8 @@
 
 LOG=/data/adb/ghsni.log
 PIDF=/data/local/tmp/ghsni-st.pid
+CIPORT=1081
+[ -f /data/adb/modules/github-sni-bypass/config.conf ] && . /data/adb/modules/github-sni-bypass/config.conf && CIPORT=${CIPORT:-1081}
 
 log() { echo "[clean] $*"; echo "$(date '+%Y-%m-%d %H:%M:%S') [clean] $*" >>"$LOG" 2>/dev/null; }
 
@@ -24,8 +26,8 @@ if [ -f "$PIDF" ]; then
   fi
   rm -f "$PIDF"
 fi
-# 兜底：按命令行特征找残留哨兵
-for p in $(pgrep -f "ghsni-st.pid" 2>/dev/null); do
+# 兜底：按命令行特征找残留哨兵（v1.6.1：原来匹配 ghsni-st.pid，哨兵命令行里没有这个串，永远找不到）
+for p in $(pgrep -f "sentinel.sh" 2>/dev/null); do
   kill "$p" 2>/dev/null
   log "哨兵残留已清理 pid=$p"
 done
@@ -41,10 +43,10 @@ rm -f /data/local/tmp/ciadpi.pid
 rm -f /data/local/tmp/ghsni-svc.lock
 rm -rf /data/local/tmp/ghsni-svc.lock.d
 
-# 3. 删 443 重定向规则（v1.3.5 起是「按网段」多条，老的是一条全量，统一按特征清）
+# 3. 删本模块的 443 重定向规则（v1.6.1：只删指到本端口的，不碰用户别的代理模块）
 del=0
 while :; do
-  r=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport 443" | head -n 1)
+  r=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport 443" | grep -- "--to-ports $CIPORT" | head -n 1)
   [ -z "$r" ] && break
   set -- $r
   shift
@@ -58,10 +60,15 @@ while iptables -t nat -C OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/n
   iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null
 done
 
-# 5. hosts 兜底（v1.3.4）：解除 bind，删掉生成的文件
-if mount 2>/dev/null | grep -q " /system/etc/hosts "; then
-  umount /system/etc/hosts 2>/dev/null
-  log "hosts bind 已解除"
+# 5. hosts 兜底（v1.3.4）：只解「绑的是本模块文件」那一层
+# v1.6.1：以前只要有挂载就 umount。本机 /system/etc/hosts 本身是 dm-NN 的文件挂载点，
+# 无条件 umount 会把系统自己的 hosts 卸掉（重启前解析全乱）。改成比 inode。
+a=$(stat -c '%d:%i' /system/etc/hosts 2>/dev/null)
+b=$(stat -c '%d:%i' /data/adb/ghsni-hosts 2>/dev/null)
+if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
+  umount /system/etc/hosts 2>/dev/null && log "hosts bind 已解除"
+else
+  log "hosts 挂的不是本模块文件（或是系统自带挂载点），不动它"
 fi
 rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new
 

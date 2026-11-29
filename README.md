@@ -1,4 +1,4 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.6.0
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.6.1
 
 作者：Delete&
 
@@ -208,9 +208,9 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 ## 版本
 
-当前版本 **v1.6.0**（versionCode 42）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+当前版本 **v1.6.1**（versionCode 43）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
 
-- v1.6.0：①跳转开关默认开已随包发布：点一次「操作」即用 VIEW intent 打开 https://github.com/dioedh/github-sni-bypass ，`sh action.sh promo off` 关闭（/data/adb/ghsni-promo = 0）、`promo on` 再开、`promo` 只查状态；`sh action.sh repo` 可单独跳一次；支持 WebUI 的管理端（KernelSU / APatch / MMRL）会渲染 `webroot/index.html` 里的可点按钮。②体检脚本 `ghsni-check.sh` 的 hosts 行数改走 `wc -l /system/etc/hosts | awk '{print $1}'`，修掉重定向在 `su -c` 下取空、显示「行数: 0」的显示缺陷。
+- v1.6.1：①`sh action.sh update` 检查更新（拉 update.json 比对 versionCode，报「已是最新/有新版本」）；`sh action.sh clean` 清探测缓存与两份坏名单，不影响代理与规则。②520 表抽样实测：每次同步随机抽 6 条打真实请求，24 小时内失败两次的条目才剔除（表剩 ≤12 条时不删），失败逐条写日志。③日志超 200KB 轮转为 `ghsni.log.1`（保留一份，不再截断丢历史）。④候选池坏名单攒到 5 条自动清空，下次发现重新试这些地址。⑤修规则泄漏：探测候选时临时补的 `/32` 用完即撤，启动时按端口统一清理历史残留（实测清掉 6 条，含会劫持非 GitHub 流量的 `151.101.*`）。⑥卸载/清理只删「指到本模块端口」的 443 规则，不再误伤用户其它代理模块；`clean.sh` 改为比 inode 才 umount，不会卸掉系统自己的 hosts 挂载点。⑦`github.com` 复检区分限速与节点死：`000 + 3 秒级`只进冷却、不换 IP、不记坏名单；新增主站网段白名单（20.x/140.82.x/4.237.x/192.30.x/143.55.x），拒绝表里混进的非主站 IP。⑧候选探测加速度门槛：`200` 但低于 `ST_MIN_KBPS`（10KB/s）判不可用（实测 `151.101.112.133` 返 200 却耗 20 秒）。
   备注：h3/QUIC 与 IPv6 经实测在本机不可用（系统 curl 不支持 http2/http3，也解析不出 AAAA），没有做进模块；出口代理、自建反代这类需要额外汇出的方案同样不在模块职责内。
 
 ## 许可证
