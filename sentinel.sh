@@ -148,6 +148,9 @@ viafb_streak=0
 rst_streak=0
 # v1.6.5：连续出现「3 秒级限速特征」的次数（到阈值就换切法）
 thr_streak=0
+# v1.6.7：换过切法但限速特征还在的次数。实测坏钉定和链路限速在单轮里长得一样（都是 000 @3s），
+# 只换切法治不了「IP 已经死了」，所以换 ST_IP_ROTATE_AFTER 次切法仍不通时，单独重选 raw 的钉定。
+sw_streak=0
 # v1.5.5：候选池动态发现的最短间隔（秒）
 DISCOVER_AGE=${ST_DISCOVER_AGE:-21600}
 
@@ -355,7 +358,16 @@ while true; do
     thr_streak=$((thr_streak + 1))
     if [ "$thr_streak" -ge "${ST_DESYNC_RST:-2}" ]; then
       desync_auto "连续 ${thr_streak} 次 3 秒级限速特征"
-      [ "$?" = "0" ] && thr_streak=0
+      if [ "$?" = "0" ]; then
+        thr_streak=0
+        # v1.6.7：切法换了但下一轮还是 000 @3s，就不再指望切法——坏多数是 IP，单独重选 raw
+        sw_streak=$((sw_streak + 1))
+        if [ "$sw_streak" -ge "${ST_IP_ROTATE_AFTER:-2}" ]; then
+          log "已换 ${sw_streak} 次切法仍 3 秒级不通 → 判为 raw 钉定已死，单独重选 raw"
+          sh "$MODDIR/rotate.sh" reprobe raw.githubusercontent.com >> "$LOG" 2>&1
+          sw_streak=0
+        fi
+      fi
     fi
     # v1.5.3：限速也是一种故障信号，把钉定校验收紧，尽早发现被连带打死的钉定
     pin_tighten
@@ -372,6 +384,8 @@ while true; do
     rst_streak=0
     # v1.6.5：通了说明这套切法能用，限速计数归零
     thr_streak=0
+    # v1.6.7：通了也说明钉定是活的，把「换切法无救」的计数一起清零
+    sw_streak=0
     if [ "$viafb" = "1" ]; then
       viafb_streak=$((viafb_streak + 1))
       log "主探测目标不通，api.github.com 兜底通过 http=$code，本轮跳过速率判定（连续第 $viafb_streak 次）"
