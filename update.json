@@ -1,6 +1,6 @@
 {
-  "changelog": "v2.0.1：① 修复 WebUI 状态面板四域连通永远为空。探测命令最后一步是清理临时文件（无输出），而宿主 exec 只回传输出的最后一行，页面恒拿到空字符串、四域只显示「没拿到探测结果」。现改为先把结果存入变量、再清理、最后 echo，既拿到四域数据也不留残留。② 修复点刷新「看起来毫无反应」。宿主 exec 是同步阻塞调用，状态加探测合计占用主线程约 3 秒，期间界面无法重绘，按钮变灰和「检测中…」都画不出来。现改为阻塞前先渲染一帧，状态块先上屏，再做四域探测，点击后能立刻看到按钮进入检测态。",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v2.0.1/github-sni-bypass-v2.0.1.zip",
-  "versionCode": 56,
-  "version": "v2.0.1"
+  "changelog": "v2.0.2：① 修复 release-assets 域探测目标过期。config.conf 里的 REL_URL 一直停在 v1.6.7，而发版后附件路径会变；旧 release 一旦被删，这一域会被判 404 并误报「节点坏」。现改为跟随当前版本。② 收窄模块介绍。原描述 169 字、超出 root 管理器一屏，现压到 5 行 139 字，只保留功能点。",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v2.0.2/github-sni-bypass-v2.0.2.zip",
+  "versionCode": 57,
+  "version": "v2.0.2"
 }
