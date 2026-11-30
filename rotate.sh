@@ -31,6 +31,12 @@ FASTLY_IPS=${ST_FASTLY_IPS:-151.101.16.133}
 # 补一批 Fastly 的 .133 当 raw 专用后备：实测 12 个返真实文件 200，.0 / .64 / .128 是 000 已排除。
 FASTLY_RAW=${ST_FASTLY_RAWCANDS:-"151.101.16.133 151.101.32.133 151.101.48.133 151.101.80.133 151.101.96.133 151.101.112.133 151.101.144.133 151.101.160.133 151.101.176.133 151.101.208.133 151.101.224.133 151.101.240.133"}
 FTRY_MAX=${ST_FASTLY_TRY_MAX:-4}
+# v1.6.7：Fastly 候选单次 200 就钉定，实测被「刚测时是活的、几十秒后就死」的地址坑过
+# （151.101.16.133：钉上后 raw 0/6 全 000，15 秒超时）。改成隔 FTRY_GAP 秒再打一次真实文件，
+# 两次都 200 才钉。值 0 = 退回旧行为（单次确认）。
+FTRY_GAP=${ST_FASTLY_CONFIRM_GAP:-4}
+# v1.6.7：连续多少轮「全部 000 且耗时都落在 2.5~7.4s」才不再按限速忍、改判节点坏。
+STALL_MAX=${ST_STALL_MAX:-2}
 # v1.5.6：候选池发现会长出别的 151.101 段 IP（实测 151.101.48 / .112 可过 raw），
 # 只按名单判定的话它们会被当成普通候选铺到 avatars / objects——正是 v1.5.4 要避开的组合。
 # 所以整个 151.101.0.0/16 段默认按 Fastly 处理，只钉 raw；名单只用于补充其它段。
@@ -78,7 +84,7 @@ probe_url() { # 域名
   case "$1" in
     raw.githubusercontent.com) echo "${DISC_URL:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE}" ;;
     avatars.githubusercontent.com) echo "https://avatars.githubusercontent.com/u/1?v=4" ;;
-    release-assets.githubusercontent.com) echo "${REL_URL:-https://github.com/dioedh/github-sni-bypass/releases/download/v1.5.10/github-sni-bypass-v1.5.10.zip}" ;;
+    release-assets.githubusercontent.com) echo "${REL_URL:-https://github.com/dioedh/github-sni-bypass/releases/download/v1.6.6/github-sni-bypass-v1.6.6.zip}" ;;
     objects.githubusercontent.com) echo "https://objects.githubusercontent.com/" ;;
     *) echo "https://$1/" ;;
   esac
@@ -126,7 +132,11 @@ e2e_file() { # url ip -> 输出 "响应码 耗时 字节数"
 
 # IP 是否已被 GH_CIDRS 覆盖（覆盖了才有重定向规则，测出来才代表过代理的结果）
 ip_in_cidrs() { # ip
-  awk -v ip="$1" -v cidrs="$GH_CIDRS" 'BEGIN{
+  # v1.6.7：GH_CIDRS 是多行字符串，直接丢进 awk -v 会被 mawk/busybox awk 判成
+  # 「newline in string」直接报错退出（返回码 2），于是所有 IP 都被当成「表外」。
+  # 先把换行压成空格，再交给 awk。
+  cidrs=$(printf '%s' "$GH_CIDRS" | tr '\n' ' ')
+  awk -v ip="$1" -v cidrs="$cidrs" 'BEGIN{
     if (ip !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) exit 1
     n = split(cidrs, L, /[ \n\t]+/); v = ip2int(ip)
     for (i = 1; i <= n; i++) {
@@ -186,6 +196,18 @@ try_fastly_raw() {
     set -- $(e2e_file "$DISC_URL" "$ip"); c=$1; rt=$2; sz=$3
     [ -z "$c" ] && c=000
     printf "  %-18s raw http=%s %ss%s\n" "$ip" "$c" "$rt" "$([ "$c" = "200" ] || echo "  ← 不可用")"
+    if [ "$c" = "200" ] && ! slow_resp "$sz" "$rt" && [ "$FTRY_GAP" -gt 0 ] 2>/dev/null; then
+      # v1.6.7：二次确认。之前的坑是「测的这一刻 200，钉上去几十秒内就死」，一次 200 不够。
+      sleep "$FTRY_GAP"
+      set -- $(e2e_file "$DISC_URL" "$ip"); c2=$1; rt2=$2; sz2=$3
+      [ -z "$c2" ] && c2=000
+      if [ "$c2" != "200" ] || slow_resp "$sz2" "$rt2"; then
+        printf "  %-18s 二次确认 raw http=%s %ss ← 未通过，跳过\n" "$ip" "$c2" "$rt2"
+        c=$c2; rt=$rt2; sz=$sz2
+      else
+        printf "  %-18s 二次确认 raw http=%s %ss ← 通过\n" "$ip" "$c2" "$rt2"
+      fi
+    fi
     if [ "$c" = "200" ] && ! slow_resp "$sz" "$rt"; then
       pin_fastly "$ip"
       echo "raw.githubusercontent.com → $ip（Fastly 只钉 raw / release-assets，avatars/objects 未动）"
@@ -237,6 +259,13 @@ e2e_probe() { # domain ip（内部：假定 /32 已就绪）
   d=$1; ip=$2
   set -- $(e2e "$d" "$ip"); E2E_CODE=$1; E2E_T=$2; E2E_SIZE=$3
   [ -z "$E2E_CODE" ] && E2E_CODE=000
+  # v1.6.7：release-assets 的校验目标是「某个版本的 Release 附件」，版本一删这个 URL 就 404。
+  # 404 说明的是 URL 失效，不是 IP 死了——旧逻辑把它当死节点，于是每删一次旧 Release 就白换一次钉定。
+  # 这里只标记 REL_URL_BAD，钉定保持不动，由 doverify 打一行提示。
+  if [ "$d" = "release-assets.githubusercontent.com" ] && [ "$E2E_CODE" = "404" ]; then
+    REL_URL_BAD=1
+    return 0
+  fi
   # v1.6.1：200 但不到 MIN_KBPS 直接判死，不补测——速度慢是持续状态，补测只会白等两轮
   if alive_code "$d" "$E2E_CODE"; then
     if [ "$E2E_CODE" = "200" ] && slow_resp "$E2E_SIZE" "$E2E_T"; then
@@ -282,11 +311,20 @@ doauto() {
   done
 
   if [ "$ALLFAIL" = "1" ] && [ "$ALLSTALL" = "1" ]; then
-    # v1.5.7：冷却逐级加长（180 → 360 → 720，上限 1800），别在限速里每 3 分钟再打一轮
-    cd=$(cd_set 180)
-    echo "候选 IP 全部 000、且耗时都在 3 秒左右 → 判为链路限速，不是节点死。"
-    echo "已进入 ${cd}s 冷却，保留现有钉定不动，冷却结束后再试。"
-    return 1
+    # v1.6.7：同 doverify——坏节点也会 000 @3s，限速和节点死不能靠单轮区分，靠连续轮数。
+    sv=$(pr_get stall_v); [ -z "$sv" ] && sv=0
+    sv=$((sv + 1)); pr_set stall_v "$sv"
+    if [ "$sv" -lt "$STALL_MAX" ]; then
+      # v1.5.7：冷却逐级加长（180 → 360 → 720，上限 1800），别在限速里每 3 分钟再打一轮
+      cd=$(cd_set 180)
+      echo "候选 IP 全部 000、且耗时都在 3 秒左右 → 判为链路限速，不是节点死。"
+      echo "已进入 ${cd}s 冷却，保留现有钉定不动，冷却结束后再试（连续第 ${sv}/${STALL_MAX} 轮）。"
+      return 1
+    fi
+    pr_set stall_v 0
+    echo "连续 ${sv} 轮全部 000 且 2.5~7.4s → 不再按限速忍，转判节点坏，试后备候选"
+  else
+    pr_set stall_v 0
   fi
 
   if [ -z "$BEST" ]; then
@@ -430,6 +468,7 @@ doverify() {
   DEADF=/data/local/tmp/.ghsni-dead
   : > "$DEADF"
   ALLFAIL=1; ALLSTALL=1
+  REL_URL_BAD=0
   while read -r d ip; do
     [ -z "$d" ] && continue
     case "$d" in \#*) continue ;; esac
@@ -449,15 +488,30 @@ doverify() {
     if [ "$c" != "000" ] || ! throttle_like "$rt"; then ALLSTALL=0; fi
     if [ "$alive" != "0" ] || [ "$t" = "0.000000" ]; then echo "$ip $d" >> "$DEADF"; fi
   done < "$STATE"
+  if [ "$REL_URL_BAD" = "1" ]; then
+    echo "  提示：release-assets 返回 404，多半是 REL_URL 指向的旧版本附件已被删除（不是节点死），钉定保持不动"
+  fi
 
   if [ -s "$DEADF" ]; then
     echo "不可用的钉定：$(sort -u "$DEADF" | tr '\n' ' ')"
     rm -f "$DEADF"
     if [ "$ALLFAIL" = "1" ] && [ "$ALLSTALL" = "1" ]; then
-      cd=$(cd_set 180)
-      echo "全部失败且耗时就卡在 3 秒 → 判为链路限速，不换节点，已进 ${cd}s 冷却。"
-      return 0
+      # v1.6.7：不再一口咬定「限速」。实测坏钉定也会 000 @3.07s，跟限速长得一模一样，
+      # 旧逻辑于是永远冷却、永远不换，raw 能连续 6/6 全 000 不动。改成计连续轮数：
+      # 连续 STALL_MAX 轮还是这个特征，就当节点坏，照常走换节点。
+      sv=$(pr_get stall_v); [ -z "$sv" ] && sv=0
+      sv=$((sv + 1)); pr_set stall_v "$sv"
+      if [ "$sv" -lt "$STALL_MAX" ]; then
+        cd=$(cd_set 180)
+        echo "全部失败且耗时就卡在 3 秒 → 判为链路限速，不换节点，已进 ${cd}s 冷却（连续第 ${sv}/${STALL_MAX} 轮）"
+        return 0
+      fi
+      pr_set stall_v 0
+      echo "连续 ${sv} 轮「全部 000 且耗时 2.5~7.4s」→ 不再按限速忍，转判节点坏，执行换节点"
+      doauto
+      return $?
     fi
+    pr_set stall_v 0
     echo "执行换节点"
     doauto
     return $?
