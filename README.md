@@ -1,8 +1,10 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.6.5
+# GitHub SNI Bypass (ciadpi) — Magisk 模块
 
 作者：Delete&
 
 在手机本地跑 [byedpi/ciadpi](https://github.com/hufrea/byedpi)，用 TLS 记录分片绕过针对 `github.com` 的 SNI 阻断；同时用自己的 hosts 表解 DNS 污染。全程不占 VPN 槽、不做 MITM、不装证书。
+
+一句话概括能力：**只接管 GitHub 自己的 IP，做分片 + 钉定 + 自动轮换 + 自检自愈，只改内存不改系统分区，卸载即还原。**
 
 ## 它现在做什么
 
@@ -12,8 +14,8 @@
 - **hosts 表自动更新**。每 6 小时拉 `https://raw.hellogithub.com/hosts`（GitHub520 项目发布的实时表），补齐 `api` / `codeload` / `*.githubassets.com` 等主域；自己的钉定优先，同域名不重复写入。
 - **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），之后按自适应节奏复检：正常 1 小时一次，出现失败就收紧到 5 分钟；不通过就按 `GH520_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni-520-bad`，24 小时内直接跳过。
 - **表外的 GitHub IP 也管**。自动表里 release 附件（S3）、`github.blog`、pipelines、fastly CDN 这些域名指向的 IP 不在那 15 个网段里，光靠静态规则等于裸连。`sync` 时把 hosts 里出现、但不在 `GH_CIDRS` 里的 GitHub 域名 IP 自动补成 `/32` 重定向规则（上限 `DYN_MAX=24` 条），hosts 一变就同步，下次重写时按新表增删。
-- **切法不是焊死的**（v1.6.5）。固定 `-r 1+s:4` 的段长和顺序是稳定特征，链路侧按「分片形态」做指纹时换 IP 也没用，所以备了 6 套切法可以轮换，切换前先在临时端口试起一次 ciadpi，起不来就拉黑这条参数（见「分片切法轮换」）。
-- **外发握手改了 MSS**（v1.6.5 引入，v1.6.6 默认值 60→1024）。mangle 表给 GitHub 15 个网段的外发 SYN 打 `--set-mss 1024`，让第一段更短（见「MSS clamp」）。
+- **切法不是焊死的**。固定的段长和顺序本身就是稳定特征，链路侧按「分片形态」做指纹时换 IP 也没用，所以内置多套切法可轮换，切换前先在临时端口试起一次 ciadpi，起不来就把这条参数拉黑（见「分片切法轮换」）。
+- **外发握手改写 MSS**。mangle 表给 GitHub 各网段的外发 SYN 改写 MSS，让第一段更短、握手跨段，值和开关都在配置里（见「MSS clamp」）。
 - **哨兵自愈**。进程或规则丢了自动拉起；探测连续失败自动换节点（见下一节）。
 - **两个附带工具**。`gist.sh` 走 API 读写 gist（网页被按 SNI 阻断，打不开）；`clean.sh` 在模块目录被手动删掉后负责收尾。
 
