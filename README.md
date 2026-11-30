@@ -8,7 +8,7 @@
 
 - **只接管 GitHub 的流量**：iptables 只把 15 个 GitHub 网段的出站 443 重定向到本地代理，其它网站不碰；表外的 GitHub IP 自动补 `/32` 规则。
 - **TLS 分片过阻断**：在 ClientHello 的 SNI 位置切出多条 TLS 记录，让中间设备拼不出完整 SNI；内置 6 套切法可轮换，切之前先试起一次，起不来就不切。
-- **hosts 自己写自己挂**：钉定写进 `/data/adb/ghsni-hosts`，bind 到 `/system/etc/hosts`，不向 AdGuardHome 写任何东西、不依赖其它模块。
+- **hosts 自己写自己挂**：钉定写进 `/data/adb/ghsni-hosts`，bind 到 `/system/etc/hosts`，卸载即还原。
 - **IP 不盲信**：每 6 小时拉一次 GitHub520 实时表补齐 `api` / `codeload` / `assets` 等主域；每个 IP 采纳前两次校验，之后按节奏复检，坏的 24 小时内跳过。
 - **外发握手改写 MSS**：给 GitHub 网段的外发 SYN 改 MSS（默认 1024），让第一段更短；**别压到 256 以下**，实测会全线超时。
 - **哨兵自愈**：进程或规则丢了自动拉起，探测连续失败自动换节点，全程无人工。
