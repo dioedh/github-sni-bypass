@@ -13,7 +13,7 @@
 - **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），之后按自适应节奏复检：正常 1 小时一次，出现失败就收紧到 5 分钟；不通过就按 `GH520_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni-520-bad`，24 小时内直接跳过。
 - **表外的 GitHub IP 也管**。自动表里 release 附件（S3）、`github.blog`、pipelines、fastly CDN 这些域名指向的 IP 不在那 15 个网段里，光靠静态规则等于裸连。`sync` 时把 hosts 里出现、但不在 `GH_CIDRS` 里的 GitHub 域名 IP 自动补成 `/32` 重定向规则（上限 `DYN_MAX=24` 条），hosts 一变就同步，下次重写时按新表增删。
 - **切法不是焊死的**（v1.6.5）。固定 `-r 1+s:4` 的段长和顺序是稳定特征，链路侧按「分片形态」做指纹时换 IP 也没用，所以备了 6 套切法可以轮换，切换前先在临时端口试起一次 ciadpi，起不来就拉黑这条参数（见「分片切法轮换」）。
-- **外发握手改了 MSS**（v1.6.5）。mangle 表给 GitHub 15 个网段的外发 SYN 打 `--set-mss 60`，让第一段更短（见「MSS clamp」）。
+- **外发握手改了 MSS**（v1.6.5 引入，v1.6.6 默认值 60→1024）。mangle 表给 GitHub 15 个网段的外发 SYN 打 `--set-mss 1024`，让第一段更短（见「MSS clamp」）。
 - **哨兵自愈**。进程或规则丢了自动拉起；探测连续失败自动换节点（见下一节）。
 - **两个附带工具**。`gist.sh` 走 API 读写 gist（网页被按 SNI 阻断，打不开）；`clean.sh` 在模块目录被手动删掉后负责收尾。
 
@@ -103,12 +103,14 @@ sh desync.sh test        # 逐套起一次 ciadpi，报告哪套可用
 
 ## MSS clamp
 
-`service.sh` 在 `iptables -t mangle` 里给 `GH_CIDRS` 的 15 个网段加规则，把**外发 SYN** 的 MSS 改成 `ST_MSS_VAL`（默认 60）：
+`service.sh` 在 `iptables -t mangle` 里给 `GH_CIDRS` 的 15 个网段加规则，把**外发 SYN** 的 MSS 改成 `ST_MSS_VAL`（默认 1024）：
 
 ```
 iptables -t mangle -A OUTPUT -d <网段> -p tcp --dport 443 \
-  -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 60
+  -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1024
 ```
+
+**别把值压到 256 以下（v1.6.6 教训）**：v1.6.5 默认取 60，真机 A/B 实测 MSS=60 时 `github.com:443` 洪水般 0/8 超时、抓包只见 SYN 重传无回包；去掉改写后 8/8 立即通。阈值扫描结果 —— `60/88/120/160/256` 全 0/4，`536/1024/1300/1460` 全 4/4，临界落在 256 与 536 之间。所以取 1024 留一倍余量：仍能把 ClientHello 切成两段，抗 DPI 效果不丢，又不会触发丢弃。
 
 几个踩过的坑，写在代码里了：
 
@@ -119,10 +121,10 @@ iptables -t mangle -A OUTPUT -d <网段> -p tcp --dport 443 \
 开关与值：
 
 - `ST_MSS=1` 打开（默认开），`0` 关掉并**撤掉全部规则**（清理逻辑在开关判断之外，改 0 再热加载就立刻归零）；
-- `ST_MSS_VAL` 改值（默认 60），生效后记在 `/data/adb/ghsni-mss-val`；
+- `ST_MSS_VAL` 改值（默认 1024，别低于 536），生效后记在 `/data/adb/ghsni-mss-val`；
 - `uninstall.sh` 卸载时按规则注释撤干净，`action.sh` 面板会显示「已挂 N 个网段，mss=X」。
 
-**怎么确认真的生效**：`tcpdump -i any -n 'tcp[tcpflags] & tcp-syn != 0' -v` 抓外发 SYN，看 `options [mss 60,...]`。本机实测 15 条规则全部挂上、抓包确认第一段 SYN 的 MSS 被改写。
+**怎么确认真的生效**：`tcpdump -i any -n 'tcp[tcpflags] & tcp-syn != 0' -v` 抓外发 SYN，看 `options [mss 1024,...]`。本机实测 15 条规则全部挂上、抓包确认第一段 SYN 的 MSS 被改写。
 
 ## 实测可用范围
 
@@ -178,7 +180,7 @@ https://github.com/dioedh/github-sni-bypass/releases
 
 - `ARGS`：ciadpi 参数。v1.6.5 起它由两段拼成——`ARGS_BASE`（默认 `-E -i 127.0.0.1`，基础开关）+ `desync.sh tail`（当前切法那段，如 `-r 1+s:4`），所以要改切法请用 `desync.sh`，别直接写死 `ARGS`。
 - `ST_DESYNC` / `ST_DESYNC_LIST` / `ST_DESYNC_GAP` / `ST_DESYNC_MAX` / `ST_DESYNC_RST` / `ST_DESYNC_BAD_TTL`：切法轮换开关（默认 1）、预设表、自动切换最短间隔（默认 600 秒）、6 小时上限（默认 3 次）、连续几次限速触发轮换（默认 2）、坏名单 TTL（默认 86400 秒）。
-- `ST_MSS` / `ST_MSS_VAL`：MSS clamp 开关（默认 1）、改写成的值（默认 60）。
+- `ST_MSS` / `ST_MSS_VAL`：MSS clamp 开关（默认 1）、改写成的值（默认 1024，别低于 536）。
 - `ST_ARG_AUTO` / `ST_ARG_AUTO_SPEC` / `ST_ARG_AUTO_MODE` / `ST_ARG_AUTO_T` / `ST_ARG_AUTO_CACHE`：握手参数自适应（v1.5.10）。打开后 `service.sh` 会给 `ARGS` 追加 ciadpi 自带的 `-A t,r,s,n -L 2 -T 5 -u 3600`：检测到 torst / redirect / ssl_err 时就地换 desync 参数（`-s` / `-f` / `-o` 轮着试），试出来的参数按 IP 缓存 1 小时。默认打开；自动试参会多发几个探测请求，不确定时改 `0`。
 - `GH_CIDRS`：需要重定向的网段，默认 15 段。自动表里若出现不属于这 15 段的 IP，那条域名就用不上模块的分片。
 - `PIN_LIST`：初始钉定表。首次启动生成 `/data/adb/ghsni-pins` 后以状态文件为准；改了想生效先删状态文件。
@@ -293,8 +295,9 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 ## 版本
 
-当前版本 **v1.6.5**（versionCode 47）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+当前版本 **v1.6.6**（versionCode 48）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
 
+- v1.6.6：**修 MSS clamp 默认值反噬**——v1.6.5 把 `ST_MSS_VAL` 定成 60，真机 A/B 实测（单变量 8 次采样）：删掉该段 mss 规则 `8/8` 通、加回 60 `0/8` 通，抓包为 SYN 重传无回包；阈值扫描 `60/88/120/160/256` 全 `0/4`，`536/1024/1300/1460` 全 `4/4`，临界在 256 与 536 之间。默认改为 `1024`（留一倍余量、仍能切分 ClientHello），`service.sh` / `action.sh` 兜底值与 README 同步；改完热加载后 `github.com` 恢复 200。
 - v1.6.5：①新增**分片切法轮换** `desync.sh`：6 套预设、切换前用临时端口（1181）起一次 ciadpi 校验、不接受就记坏名单 24 小时并保持原切法、自动切换限频 600 秒 / 6 小时 3 次，哨兵在连续限速或换 IP 后复测仍不通时触发；②新增 **MSS clamp**：mangle 表给 15 个网段的外发 SYN 打 `--set-mss 60`（必须带 `--tcp-flags SYN,RST SYN`，否则内核报 Invalid argument）；③限速判定区间由 2.5~4.2 秒放宽到 2.5~7.4 秒（实测有 6 秒慢死，原来落进无处理分支，既不计限速也不触发轮换）；④`desync.sh` 的 `set` / `next` / `auto` 返回码改为透出 `d_switch` 的结果（原来被脚本末尾覆盖成 0，调用方分不清「切成功」和「被校验拒绝」）；⑤`action.sh` 在非交互环境（adb / `su -c`）直接跳过音量键等待返回 3，不再卡住；⑥6 小时切换次数统计改为汇总状态文件里所有 `sw` 行，不再假设只有一行。
 - v1.6.4：①修 520 表解析：`gh520.sh` 里跳过注释行的正则由 `^\s*#` 改为 `^[[:space:]]*#`——模块运行时走的是 Magisk 自带 busybox awk，不认 `\s`，会让整表解析失败、每轮都退回旧表（实测卡了一整天没更新）；②按键返回码拆开：`2`=开关关、`3`=自动化跳过（`GHSNI_NO_KEY`）、`4`=getevent 不可用/没识别，自动化调用不再误报「getevent 不可用」，也不会再静默弹出浏览器。
   备注：h3/QUIC 与 IPv6 经实测在本机不可用（系统 curl 不支持 http2/http3，也解析不出 AAAA），没有做进模块；出口代理、自建反代这类需要额外汇出的方案同样不在模块职责内。
