@@ -108,7 +108,7 @@ su 2000 -c "curl -s -o /dev/null -w '%{http_code}\n' https://api.github.com/"
 
 ## 版本
 
-当前 **v1.6.6**（versionCode 48）。历史版本与逐条改动见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)，完整开发记录见 [`README.full.md`](README.full.md)。
+当前 **v1.6.7**（versionCode 49）。历史版本与逐条改动见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)，完整开发记录见 [`README.full.md`](README.full.md)。
 
 ## 许可证
 
