@@ -90,6 +90,56 @@ hosts_off() {
   rm -f "$WORK"
 }
 
+# v1.6.11：图片/资产类子域统一对齐到 avatars 的当前钉定。
+# 起因：520 表把这 9 个域一起钉在 185.199.111.133，而 avatars 早换到 109.154；
+# 111.133 恰好是大文件吞吐最差的一个（实测 282KB 要 12.5 秒），首页所有头像、camo 代理图
+# 一起被拖慢。统一跟随 avatars 之后，avatars 的窗口失败率机制会顺带把这组一起搬家。
+hosts_align_groups() {
+  case "${ST_GROUP_ALIGN:-1}" in 0|off|no) return 0 ;; esac
+  [ -f "$STATE520" ] || return 1
+  ip=$(awk '$1 == "avatars.githubusercontent.com" {print $2; exit}' "$STATE" 2>/dev/null)
+  [ -z "$ip" ] && ip=$(awk '$1 == "avatars.githubusercontent.com" {print $2; exit}' "$STATE520" 2>/dev/null)
+  [ -z "$ip" ] && return 1
+  # v1.6.11：对齐前先确认 avatars 这个 IP 还站得住。原来是无条件跟随，avatars 一死，
+  # 11 个图片域被一起拖到同一个死 IP 上——比各钉各的还脆弱。这里只读状态、不联网：
+  #   ① 在 520 坏名单 / 池坏名单里 → 已知死，别跟
+  #   ② avatars 在钉定窗口里最近几轮失败已达阈值 → 正在抖，等它换好再跟
+  if align_blocked "$ip"; then
+    log_h "图片组不对齐：avatars 当前 $ip 判为不可靠，11 个图片域保持各自原样"
+    return 0
+  fi
+  awk -v ip="$ip" '
+    $1 ~ /^(avatars[0-5]|camo|cloud|media|user-images|private-user-images)\.githubusercontent\.com$/ && $2 != ip { $2 = ip }
+    NF >= 2 { print }' "$STATE520" > "$STATE520.t" 2>/dev/null || return 1
+  if cmp -s "$STATE520.t" "$STATE520" 2>/dev/null; then
+    rm -f "$STATE520.t"
+    return 0
+  fi
+  mv "$STATE520.t" "$STATE520" || return 1
+  log_h "图片组已统一到 $ip（跟随 avatars）"
+  return 0
+}
+
+# v1.6.11：对齐门禁。返回 0 = 这个 avatars IP 不可靠，不要跟。
+align_blocked() { # ip
+  _ab_ip=$1
+  for _ab_f in "${GH520_BAD:-/data/adb/ghsni-520-bad}" "${POOL_BAD:-/data/adb/ghsni-pool-bad}"; do
+    [ -f "$_ab_f" ] || continue
+    if awk -v ip="$_ab_ip" 'NF >= 1 && $1 == ip { found = 1 } END { exit !found }' "$_ab_f" 2>/dev/null; then
+      return 0
+    fi
+  done
+  _ab_pw=${PINWIN:-/data/adb/ghsni-pinwin}
+  if [ -f "$_ab_pw" ]; then
+    _ab_w=$(awk '$1 == "avatars.githubusercontent.com" { print $2; exit }' "$_ab_pw" 2>/dev/null)
+    if [ -n "$_ab_w" ]; then
+      _ab_n=$(printf '%s' "$_ab_w" | tail -c "${ST_PIN_WIN_FAIL:-3}" | tr -cd '0' | wc -c | tr -d ' ')
+      [ "${_ab_n:-0}" -ge "${ST_PIN_WIN_FAIL:-3}" ] 2>/dev/null && return 0
+    fi
+  fi
+  return 1
+}
+
 write_hosts() {
   # v1.4.5：不接管 hosts 时，动态规则也没有依据了，一并撤掉（原来是直接 return，规则会留在表里）
   if [ "$HOSTS_PIN" = "0" ]; then hosts_off; dyn_apply; return 0; fi
@@ -295,6 +345,11 @@ hosts_set_all() { # ip
   : > "$STATE.new"
   while read -r d _; do
     [ -z "$d" ] && continue
+    # v1.7.2：api 不跟其他域统一换 IP——185.199/Fastly 段对 api 返 404，只有独立候选才对
+    if [ "$d" = "api.github.com" ]; then
+      echo "$d $(pr_get_fixed "$d")" >> "$STATE.new"
+      continue
+    fi
     fixed=0
     for f in $PIN_FIXED_DOMAINS; do
       [ "$d" = "$f" ] && fixed=1
@@ -352,6 +407,13 @@ hosts_set_spread() { # ip1 [ip2 ...]
     if [ "$d" = "release-assets.githubusercontent.com" ]; then
       cur=$(awk -v d="$d" '$1 == d {print $2; exit}' "$STATE" 2>/dev/null)
       echo "$d ${cur:-151.101.48.133}" >> "$STATE.new"
+      continue
+    fi
+    # v1.7.2：api 保留自己的钉定，不参与 185.199 的分散（那段对 api 返 404）
+    if [ "$d" = "api.github.com" ]; then
+      cur=$(awk -v d="$d" '$1 == d {print $2; exit}' "$STATE" 2>/dev/null)
+      [ -z "$cur" ] && cur=${API_CANDS%% *}
+      echo "$d $cur" >> "$STATE.new"
       continue
     fi
     fixed=0

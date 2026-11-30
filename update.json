@@ -1,6 +1,6 @@
 {
-  "changelog": "v1.6.4：①修 520 表解析：gh520.sh 跳过注释行的正则由 ^\\s*# 改为 ^[[:space:]]*#——模块运行时走 Magisk 自带 busybox awk，不认 \\s，之前整表解析必然失败、每轮都退回旧表（实测卡了一整天没更新）；②按键返回码拆开：2=开关关、3=自动化跳过（GHSNI_NO_KEY）、4=getevent 不可用/没识别，自动化调用不再误报「getevent 不可用」，也不会静默弹出浏览器。",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v1.6.4/github-sni-bypass-v1.6.4.zip",
-  "versionCode": 46,
-  "version": "v1.6.4"
+  "changelog": "v2.0.0：① api.github.com 改为独立钉定。实测 185.199 段与 151.101（Fastly）对 api 返 404（HTML 错误页），140.82 段里 .3/.4 会 301 重定向回 github.com 主站，只有少数边缘真服务 api。现在 api 有自己的候选表 API_CANDS，用 /rate_limit 校验且只认 200，失败时单独重选，不触发全局换节点，也不会被 185.199 的分散铺过去。② KSU WebUI 状态面板回归：只读显示版本、代理/哨兵进程、443 规则数、hosts 行数、候选游标与池数量，以及 github/raw/api/avatars 四域实时连通与延迟，带刷新按钮。③ 修复速率判定绕过豁免：api 的 /rate_limit 只有约 680 字节，原逻辑按 10KB/s 判会把它误判成「太慢」，导致三个 200 的候选全被丢弃。④ 修复 hosts 改写日志的变量污染：回显的 IP 会被其他域的值覆盖（写进 hosts 的是对的，日志骗人）。",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v2.0.0/github-sni-bypass-v2.0.0.zip",
+  "versionCode": 55,
+  "version": "v2.0.0"
 }

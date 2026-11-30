@@ -151,6 +151,8 @@ if [ "${ST_MSS:-1}" = "1" ]; then
     log "WARN MSS clamp 一条都没挂上（内核或 iptables 不支持 TCPMSS？已跳过，不影响重定向）"
   fi
 else
+  # v1.6.9：状态文件与实际一致——关闭时写 0，别让旧的 1024 留在这里误导排查
+  echo 0 > /data/adb/ghsni-mss-val 2>/dev/null
   log "mangle: MSS clamp 已关闭（并已清掉旧规则）"
 fi
 

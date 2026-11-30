@@ -2,7 +2,13 @@
 
 作者：Delete&
 
-在手机本地跑 [byedpi/ciadpi](https://github.com/hufrea/byedpi)，用 TLS 记录分片绕过针对 `github.com` 的 SNI 阻断，用自己的 hosts 表解 DNS 污染。不占 VPN 槽、不做 MITM、不装证书、不改系统分区，卸载即还原。
+在手机本地跑 [byedpi/ciadpi](https://github.com/hufrea/byedpi)，只接管 GitHub 的流量。
+
+- **TLS 分片绕开 SNI 阻断**：只把 GitHub 网段的出站 443 重定向到本地代理，其他网站不碰。
+- **自带 hosts 解 DNS 污染**：api、raw、头像各用独立候选（这几个域在同段 IP 上的行为不一样），定时刷新、逐条验证，失效 IP 自动换。
+- **KSU WebUI 状态面板**：在 KernelSU/APatch 的 WebUI 里直接看版本、进程、443 规则数、hosts 行数和四域实时延迟。
+- **切法与 MSS 可调**：6 套分片切法可轮换，握手 MSS 可调，按链路表现自动调整。
+- **哨兵自愈**：每分钟看进程与规则，挂了自动重拉。不占 VPN 槽、不做 MITM、不装证书、不改系统分区，卸载即还原。
 
 ## 能力
 
@@ -10,6 +16,7 @@
 - **TLS 分片过阻断**：在 ClientHello 的 SNI 位置切出多条 TLS 记录，让中间设备拼不出完整 SNI；内置 6 套切法可轮换，切之前先试起一次，起不来就不切。
 - **hosts 自己写自己挂**：钉定写进 `/data/adb/ghsni-hosts`，bind 到 `/system/etc/hosts`，卸载即还原。
 - **IP 不盲信**：每 6 小时拉一次 GitHub520 实时表补齐 `api` / `codeload` / `assets` 等主域；每个 IP 采纳前两次校验，之后按节奏复检，坏的 24 小时内跳过。
+- **api 单独一套候选**：`api.github.com` 不能和图片域共用 IP——实测 185.199 段和 Fastly 段对它返 404，140.82 段里也有一半会 301 回主站。所以它有自己的候选表（`API_CANDS`），用 `/rate_limit` 只认 200，失败了单独重选，不牵动其他域。
 - **外发握手改写 MSS**：给 GitHub 网段的外发 SYN 改 MSS（默认 1024），让第一段更短；**别压到 256 以下**，实测会全线超时。
 - **哨兵自愈**：进程或规则丢了自动拉起，探测连续失败自动换节点，全程无人工。
 
@@ -108,7 +115,7 @@ su 2000 -c "curl -s -o /dev/null -w '%{http_code}\n' https://api.github.com/"
 
 ## 版本
 
-当前 **v1.6.7**（versionCode 49）。历史版本与逐条改动见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)，完整开发记录见 [`README.full.md`](README.full.md)。
+当前 **v1.6.8**（versionCode 50）。历史版本与逐条改动见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)，完整开发记录见 [`README.full.md`](README.full.md)。
 
 ## 许可证
 

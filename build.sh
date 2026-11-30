@@ -18,9 +18,12 @@ OUT="../github-sni-bypass-${VER}.zip"
 rm -f "$OUT"
 
 # 条目顺序固定，方便对比两份包的内容差异
+# v1.6.9：补上 probe.sh / pick.sh / desync.sh（v1.6.8 包漏了这三个，装完 rotate/sentinel 会直接报找不到）
+# v1.7.2：webroot 回归，改为只读状态面板（KSU WebUI 里看进程/规则/四域延迟）
 zip -X -r "$OUT" \
   module.prop config.conf service.sh dns-sync.sh hosts-conf.sh rotate.sh \
-  action.sh uninstall.sh sentinel.sh clean.sh gist.sh gh520.sh README.md bin/ciadpi
+  action.sh uninstall.sh sentinel.sh clean.sh gist.sh gh520.sh \
+  probe.sh pick.sh desync.sh README.md webroot/index.html bin/ciadpi
 
 echo
 echo "产物：$OUT"

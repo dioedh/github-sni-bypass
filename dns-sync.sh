@@ -17,6 +17,9 @@ is_fastly() { # ip
   case " ${ST_FASTLY_IPS:-} " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
+# v1.6.11：写 hosts 前先把图片组对齐到 avatars 的钉定（幂等，纯本地改写，不联网）
+hosts_align_groups
+
 ips=""; fips=""
 if [ "$HOSTS_SPREAD" != "0" ] && [ -f "$STATE" ]; then
   for ent in $PIN_LIST; do

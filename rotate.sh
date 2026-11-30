@@ -14,13 +14,16 @@ MODDIR=${0%/*}
 # 这时落到模块实际目录，避免后面 "$MODDIR/hosts-conf.sh" 报 Not a directory
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 [ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh"
 
 # v1.4.6：本机实测 185.199.112.133 是一触即断（0/3），从候选里去掉；
 # 109 / 110 / 111 / 108 都能过（各 5 连打全通，0.6~1.0s），按稳定性排个先后
 # v1.5.3：151.101.16.133（Fastly 段）实测对 raw 域名可用（两轮 1.13s / 1.51s），
 # 放最后当第五候选——只有前四个都不健康时才会轮到它，避免平时多花一次探测
-CANDS="185.199.109.133 185.199.110.133 185.199.111.133 185.199.108.133 151.101.16.133"
+# v1.6.10：2026-11-30 实测 .154 尾那一批（185.199.108~111.154）四个全通、0.70~0.90s，比 .133 更快；
+# .133 那段在被逐个封（109 死 → 110 死）。所以 .154 排前面当首选，.133 留作后备，别只押一条尾数。
+CANDS="185.199.109.154 185.199.110.154 185.199.111.154 185.199.108.154 185.199.109.133 185.199.110.133 185.199.111.133 185.199.108.133 151.101.16.133"
 
 # v1.5.4：Fastly 段只兜 raw，不许跟着 spread 一起钉到 avatars / objects。
 # 依据是实测：151.101.16.133 的 raw 两轮全 000（卡 8 秒超时）、avatars 一轮 200 一轮 000、
@@ -40,15 +43,44 @@ STALL_MAX=${ST_STALL_MAX:-2}
 # v1.5.6：候选池发现会长出别的 151.101 段 IP（实测 151.101.48 / .112 可过 raw），
 # 只按名单判定的话它们会被当成普通候选铺到 avatars / objects——正是 v1.5.4 要避开的组合。
 # 所以整个 151.101.0.0/16 段默认按 Fastly 处理，只钉 raw；名单只用于补充其它段。
-is_fastly() { # ip
-  case "$1" in 151.101.*) return 0 ;; esac
-  case " $FASTLY_IPS " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+# v1.6.9：Fastly 段判定统一收进 probe.sh 的 pb_is_fastly（以前 rotate / pick / gh520 各写一份）
+is_fastly() { pb_is_fastly "$1"; }
+
+# v1.6.10：钉定域「窗口失败率」，与 gh520.sh 的 gh_win 同一套口径。
+# 旧逻辑单轮失败就 doauto 换节点：间歇死的 IP 每轮都「3 次里 2 过」永不触发，
+# 而一次限速抖动又被当死节点换掉（换来换去还越换越差）。现在按域名跨轮记最近 N 轮结果，
+# 失败累计到阈值才换。文件和 github.com 的窗口分开存，互不干扰。
+PINWIN=${PINWIN:-/data/adb/ghsni-pinwin}
+PIN_WIN_N=${ST_PIN_WIN_N:-6}
+PIN_WIN_FAIL=${ST_PIN_WIN_FAIL:-3}
+pinwin() { # 域名 1|0 -> 输出窗口内失败数
+  _dw=$1; _vw=$2
+  _w=$(awk -v d="$_dw" '$1 == d {print $2}' "$PINWIN" 2>/dev/null)
+  _w="${_w}${_vw}"
+  _w=$(printf '%s' "$_w" | tail -c "$PIN_WIN_N")
+  if [ -f "$PINWIN" ]; then
+    awk -v d="$_dw" -v w="$_w" '$1 != d {print} END {print d, w}' "$PINWIN" > "$PINWIN.t" 2>/dev/null && mv "$PINWIN.t" "$PINWIN"
+  else
+    printf '%s %s\n' "$_dw" "$_w" > "$PINWIN" 2>/dev/null
+  fi
+  printf '%s' "$_w" | tr -cd '0' | wc -c | tr -d ' '
+}
+pinwin_drop() { # 域名：换节点成功后清掉该域窗口
+  [ -f "$PINWIN" ] || return 0
+  awk -v d="$1" '$1 != d {print}' "$PINWIN" > "$PINWIN.t" 2>/dev/null && mv "$PINWIN.t" "$PINWIN"
+}
+pin_avoid() { # ip -> 0 = 命中钉定规避名单（PIN_AVOID）
+  case " ${PIN_AVOID:-} " in *" $1 "*) return 0 ;; esac
+  return 1
 }
 
 # v1.5.5：候选池动态发现的结果接在这里。写死的 4+1 个 IP 一旦被撤或被限死，
 # 轮换就无处可去；discover 探测到的可用 IP 会落到这个文件，下次启动就并进候选。
 POOLF=/data/adb/ghsni-pool
 POOLBAD=/data/adb/ghsni-pool-bad
+# v1.6.11：慢爬的两个状态文件——环形游标 + 评分表（ip 码 耗时 ts）。
+POOLIDX=/data/adb/ghsni-pool-idx
+POOLSCORE=/data/adb/ghsni-pool-score
 if [ -f "$POOLF" ]; then
   while read -r ip; do
     [ -z "$ip" ] && continue
@@ -56,18 +88,26 @@ if [ -f "$POOLF" ]; then
     CANDS="$CANDS $ip"
   done < "$POOLF"
 fi
+# v1.6.11：慢爬评分表优先并入——取 TTL 内判活（200）的，按耗时升序取前 ST_POOL_MAX 个。
+# 这样「种子表随便大、真正参与选路的只有得分最高的 6 个」这条出口闸门才生效；
+# 评分缺失（刚装、刚清）时本段不产出任何东西，退化成只用写死的 CANDS，不影响启动。
+if [ -f "$POOLSCORE" ]; then
+  _ps_now=$(date +%s); _ps_ttl=${ST_POOL_TTL:-3600}; _ps_max=${ST_POOL_MAX:-6}
+  _ps_best=$(awk -v now="$_ps_now" -v ttl="$_ps_ttl" \
+    '$2 == "200" && (now - $4) <= ttl { printf "%s %s\n", $3, $1 }' "$POOLSCORE" 2>/dev/null \
+    | sort -n | awk -v m="$_ps_max" 'NR <= m { print $2 }')
+  for ip in $_ps_best; do
+    case " $CANDS " in *" $ip "*) continue ;; esac
+    CANDS="$CANDS $ip"
+  done
+fi
 DISCOVER_GAP=${ST_DISCOVER_GAP:-3}
 # v1.6.1：候选「返 200 但慢得离谱」也算不可用。实测 151.101.112.133 返 200 却耗 20.0s，
 # 只认响应码会把它当好节点钉上去，然后整条 raw 通路就卡在 20 秒。
 # 阈值沿用哨兵那套 ST_MIN_KBPS（默认 10KB/s），只对「真的拿到字节的 200」生效。
 MIN_KBPS=${ST_MIN_KBPS:-10}
-slow_resp() { # size time -> 0 = 太慢（低于 MIN_KBPS）
-  awk -v s="$1" -v t="$2" -v m="$MIN_KBPS" 'BEGIN{
-    if (m + 0 <= 0 || s + 0 <= 0) exit 1
-    tt = (t + 0 <= 0) ? 1 : t + 0
-    exit !(((s + 0) / 1024 / tt) < m + 0)
-  }'
-}
+# v1.6.9：以下四个判定统一走 probe.sh，删掉本文件里那份重复实现
+slow_resp() { pb_slow "$1" "$2"; }
 
 # 注意：tcptest 必须以 root 跑。root 命中 uid0 RETURN 不经过重定向，测到的才是
 # 到目标 IP 的真实 TCP 建连；换成 uid 2000 连的是本机 1081，会得到 0.0004s 这种
@@ -80,39 +120,23 @@ tcptest() { # ip 输出建连耗时，0.000000 表示 IP 不可达
 # 不代表内容取得回来：限速只打内容路径的那几分钟里，根路径 0.44s 回 301，
 # 同一 IP 的真实文件却是 000 @ 3.06s——按根路径判活就会把限速节点当好节点，
 # 后备分支永远等不到触发。
-probe_url() { # 域名
-  case "$1" in
-    raw.githubusercontent.com) echo "${DISC_URL:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE}" ;;
-    avatars.githubusercontent.com) echo "https://avatars.githubusercontent.com/u/1?v=4" ;;
-    release-assets.githubusercontent.com) echo "${REL_URL:-https://github.com/dioedh/github-sni-bypass/releases/download/v1.6.6/github-sni-bypass-v1.6.6.zip}" ;;
-    objects.githubusercontent.com) echo "https://objects.githubusercontent.com/" ;;
-    *) echo "https://$1/" ;;
-  esac
-}
+probe_url() { pb_url "$1"; }
 
 # 该域名「算活」的响应码：raw / avatars / release-assets 必须 200（真拿到字节）；
 # objects 没有公开文件可打，仍按 301/302/404 认
-alive_code() { # 域名 响应码
-  case "$1" in
-    raw.githubusercontent.com|avatars.githubusercontent.com|release-assets.githubusercontent.com) [ "$2" = "200" ] ;;
-    *) is_ok_code "$2" ;;
-  esac
-}
+alive_code() { pb_code_ok "$1" "$2"; }
 
-# 端到端：走代理（uid 2000）访问指定钉定的真实内容，输出 "响应码 耗时"
-e2e() { # domain ip -> 输出 "响应码 耗时 字节数"
-  u=$(probe_url "$1")
-  # release-assets 的真实附件要先从 github.com 302 过去，所以要跟跳转
-  L=""; [ "$1" = "release-assets.githubusercontent.com" ] && L="-L"
-  out=$(su 2000 -c "curl -s $L -o /dev/null -m 20 --resolve $1:443:$2 -w '%{http_code} %{time_total} %{size_download}' '$u'" 2>/dev/null)
-  [ -z "$out" ] && out="000 0 0"
-  echo "$out"
+# 端到端：走代理（uid 2000）访问指定钉定的真实内容，输出 "响应码 耗时 字节数"
+# v1.6.9：底层换成 pb_one（它返回「码 字节 耗时」），这里换回旧顺序，
+# 免得 doauto / doverify / doreprobe 里几十处解析全要跟着改。
+e2e() { # domain ip -> "响应码 耗时 字节数"
+  set -- $(pb_one "$1" "$2")
+  [ -z "$1" ] && set -- 000 0 0
+  echo "$1 $3 $2"
 }
 
 # 2.5~7.4 秒 → 限速/慢死特征（v1.6.5 把 4.2s 上界放宽，与 sentinel 的 classify 对齐：实测限速期也有 6s 慢死）
-throttle_like() { # 秒
-  awk -v t="$1" 'BEGIN{exit !(t+0 >= 2.5 && t+0 <= 7.4)}'
-}
+throttle_like() { pb_throttle_like "$1"; }
 
 # v1.5.6：候选池发现的两处修正（实测出来的毛病）
 # 一、原来用根路径 https://域名/ 探测，Fastly 段回 301 也被 is_ok_code 认成「可达」，
@@ -153,17 +177,9 @@ ip_in_cidrs() { # ip
 }
 
 # 保证候选 IP 有重定向规则：返回 0=这次补的（测完失败要撤），1=本来就有，2=补失败
-ensure_route() { # ip
-  port=${CIPORT:-1081}
-  iptables -t nat -C OUTPUT -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null && return 1
-  iptables -t nat -I OUTPUT 2 -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null || return 2
-  return 0
-}
+ensure_route() { pb_ensure_route "$1"; }
 
-drop_route() { # ip
-  port=${CIPORT:-1081}
-  while iptables -t nat -D OUTPUT -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do :; done
-}
+drop_route() { pb_drop_route "$1"; }
 
 # v1.5.11：raw 专用后备。185.199 四个都不活时，从 FASTLY_RAW 里按顺序试，
 # 一次最多打 FTRY_MAX 个（每个一次真实文件，失败的下次还会再试）；跳过坏名单。
@@ -228,9 +244,8 @@ try_fastly_raw() {
   return 1
 }
 
-is_ok_code() {
-  case "$1" in 200|301|302|404) return 0 ;; *) return 1 ;; esac
-}
+# v1.6.9：is_ok_code 已删除——判定口径统一在 probe.sh 的 pb_code_ok，
+# 留着这份会有两套「什么码算活」的定义，正是重构要消灭的东西。
 
 # v1.4.6：单次失败不足以下结论。这台机器上见过「一两条 3.05s 的 RST、过几分钟自己好」
 # 的抽风，单次判死会来回换节点。改成 3 次里过 2 次才算活：第一次过就直接算活（只花 1 次
@@ -267,8 +282,10 @@ e2e_probe() { # domain ip（内部：假定 /32 已就绪）
     return 0
   fi
   # v1.6.1：200 但不到 MIN_KBPS 直接判死，不补测——速度慢是持续状态，补测只会白等两轮
+  # v1.7.2：api 例外。/rate_limit 只有约 680 B，按 KB/s 怎么算都是「太慢」，
+  # 但它是真 200 + 真 JSON，速率对此域没有意义（不传大文件）。
   if alive_code "$d" "$E2E_CODE"; then
-    if [ "$E2E_CODE" = "200" ] && slow_resp "$E2E_SIZE" "$E2E_T"; then
+    if [ "$E2E_CODE" = "200" ] && [ "$d" != "api.github.com" ] && slow_resp "$E2E_SIZE" "$E2E_T"; then
       return 1
     fi
     return 0
@@ -281,7 +298,7 @@ e2e_probe() { # domain ip（内部：假定 /32 已就绪）
     sleep 1
     set -- $(e2e "$d" "$ip"); c=$1; rt=$2; sz=$3
     [ -z "$c" ] && c=000
-    if alive_code "$d" "$c" && ! { [ "$c" = "200" ] && slow_resp "$sz" "$rt"; }; then
+    if alive_code "$d" "$c" && ! { [ "$c" = "200" ] && [ "$d" != "api.github.com" ] && slow_resp "$sz" "$rt"; }; then
       ok=$((ok+1)); E2E_CODE=$c; E2E_T=$rt; E2E_SIZE=$sz
     else
       E2E_CODE=$c; E2E_T=$rt; E2E_SIZE=$sz
@@ -292,23 +309,41 @@ e2e_probe() { # domain ip（内部：假定 /32 已就绪）
 }
 
 doauto() {
-  echo "测节点（tcp = 裸链建连，http = 走代理实测响应码）："
+  # v1.6.9：候选不再串行逐个测。原来 5~8 个候选每个打两次真实请求 + 1 秒间隔，
+  # 一轮十几到几十秒，而且 BEST 取的是「候选表里第一个活的」而不是最快的。
+  # 现在交给 pick.sh 并发测速：一轮按最慢的那个算（默认 8s 超时），返回按耗时排好序的表，
+  # 前 ST_AUTO_CONFIRM 名各再打一次做二次确认（对齐老逻辑「单次失败不足以下结论」）。
+  echo "测节点（并发测速，http = 走代理实测真实内容，按耗时排序）："
+  AUTO_CONFIRM=${ST_AUTO_CONFIRM:-2}
+  ROWSF=/data/local/tmp/.ghsni-auto-rows
+  sh "$MODDIR/pick.sh" -t -c "$AUTO_CONFIRM" raw $CANDS > "$ROWSF" 2>/dev/null
+  if [ ! -s "$ROWSF" ]; then
+    echo "并发测速没有返回结果（pick.sh 异常或全部无响应），保持现有钉定不动"
+    return 1
+  fi
+
   BEST=""; ALIVE=""; ALLFAIL=1; ALLSTALL=1
-  for ip in $CANDS; do
-    t=$(tcptest "$ip"); [ -z "$t" ] && t=0.000000
-    e2e_alive raw.githubusercontent.com "$ip"; alive=$?
-    c=$E2E_CODE; rt=$E2E_T
-    printf "  %-18s tcp=%-9s http=%s %ss%s\n" "$ip" "$t" "$c" "$rt" "$([ "$alive" = "0" ] || echo "  ← 3 次里不足 2 次")"
-    if [ "$alive" = "0" ]; then
+  while IFS='|' read -r ip alive code rt spd added; do
+    [ -z "$ip" ] && continue
+    # v1.6.10：规避名单里的 IP 不参与选优（别把已知不可靠的地址又钉回去）
+    if pin_avoid "$ip"; then
+      printf "  %-18s ← 在规避名单（PIN_AVOID），跳过\n" "$ip"
+      continue
+    fi
+    [ -z "$code" ] && code=000
+    mark=""
+    [ "$alive" = "1" ] || mark="  ← 不可用"
+    printf "  %-18s http=%s %ss%s\n" "$ip" "$code" "$rt" "$mark"
+    if [ "$alive" = "1" ]; then
       ALLFAIL=0
       ALIVE="$ALIVE $ip"
-      [ -z "$BEST" ] && [ "$t" != "0.000000" ] && BEST=$ip
+      [ -z "$BEST" ] && BEST=$ip
     fi
     # 只要有一项不像「限速」特征，就排除限速判定
     # v1.4.7：只看 http 与耗时，不再看 tcp。实测见过「tcp 连得上、http 全 000 且卡 3 秒」
     # 的限速期，原来那条 tcp 条件会让限速判定失效，结果白白换节点还清掉缓存
-    if [ "$c" != "000" ] || ! throttle_like "$rt"; then ALLSTALL=0; fi
-  done
+    if [ "$code" != "000" ] || ! throttle_like "$rt"; then ALLSTALL=0; fi
+  done < "$ROWSF"
 
   if [ "$ALLFAIL" = "1" ] && [ "$ALLSTALL" = "1" ]; then
     # v1.6.7：同 doverify——坏节点也会 000 @3s，限速和节点死不能靠单轮区分，靠连续轮数。
@@ -363,7 +398,25 @@ doauto() {
   fi
   pr_set cache_ok "$(date +%s)"
   pr_set cd_step 0
+  # v1.6.10：整轮重选完成，各域失败窗口清零（新钉定要重新开始累计）
+  : > "$PINWIN" 2>/dev/null
   echo "$(wc -l <"$STATE") 条钉定已分散写入 hosts（首选 $BEST${others:+，其余$others}）"
+
+  # v1.6.9：钉上后延迟复验。实测有地址「测的这一刻 200 @0.7s，钉上去 40 秒后就 000 @3.07s」，
+  # 而 pick 的二次确认（-c 2，间隔 3 秒）窗口太短，看不出这种寿命。写 hosts 后延迟
+  # ST_POSTPIN_DELAY（默认 90）秒再跑一次 reprobe，不看 verify 的 600 秒缓存。
+  # 用标记文件防重：verify 失败会连着调几轮 auto，不防重会堆出一串 sleep。
+  delay=${ST_POSTPIN_DELAY:-90}
+  PPF=/data/local/tmp/.ghsni-postpin
+  if [ "$delay" -gt 0 ] 2>/dev/null && [ ! -f "$PPF" ]; then
+    : > "$PPF"
+    echo "已排延迟复验：${delay}s 后重测 raw（防短命 IP）"
+    (
+      sleep "$delay"
+      rm -f "$PPF"
+      sh "$MODDIR/rotate.sh" reprobe raw.githubusercontent.com 2>&1 | sed "s|^|$(date '+%F %T') [postpin] |" >> "${LOGF:-/data/adb/ghsni.log}"
+    ) &
+  fi
 }
 
 # v1.5.5：候选池动态发现。种子列表来自 ST_POOL_SEEDS，每个种子只打一次真实文件端到端，
@@ -448,14 +501,77 @@ doreprobe() { # 域名
   echo "$d → $BEST，已写入 hosts"
 }
 
+# v1.7.2：api.github.com 单独重选。
+# 它不能跟图片域共用候选：185.199 段和 151.101（Fastly）对 api 返 404（HTML 错误页），
+# 140.82 段里 .3/.4 会 301 回 github.com 主站。所以走独立候选表 API_CANDS，
+# 且只认 200（见 probe.sh 的 api 分支），第一个通过的钉上。
+api_repin() {
+  d=api.github.com
+  state_init
+  cur=$(awk -v d="$d" '$1 == d {print $2}' "$STATE" 2>/dev/null)
+  echo "重选 $d 的钉定（当前 ${cur:-无}）："
+  if [ -z "${API_CANDS:-}" ]; then
+    echo "  API_CANDS 为空，保留现有钉定"
+    return 1
+  fi
+  # v1.7.2：循环变量不能叫 ip——e2e_alive / hosts_set_one 内部会改写全局 ip，
+  # 实测导致回显的 IP 被换成别的域的值（写进 hosts 的是对的，日志却骗人）。
+  for _ap_ip in $API_CANDS; do
+    [ "$_ap_ip" = "$cur" ] && continue
+    e2e_alive "$d" "$_ap_ip"; a=$?
+    printf "  %-18s http=%s %ss%s\n" "$_ap_ip" "$E2E_CODE" "$E2E_T" "$([ "$a" = "0" ] || echo "  ← 不可用")"
+    if [ "$a" = "0" ]; then
+      hosts_set_one "$d" "$_ap_ip"
+      echo "$d → $_ap_ip，已写入 hosts"
+      return 0
+    fi
+  done
+  echo "  独立候选都不通，保留现有钉定"
+  return 1
+}
+
+# v1.6.8：github.com 主站不在四个钉定域里（它由 gh520 的自动表管），但 release 附件的 302
+# 是 github.com 发起的，主站一死附件就下不动，而 verify 会报「钉定全部可用」——这次的坑就是这样
+# 被盖住的（20.247.166.64 连续 000@3.06s，四域全绿）。这里只读旁路探一次，只打印结论，
+# 不改钉定、不参与 ALLFAIL、不写 cache_ok。
+gh_main_bypass() {
+  [ "${GH520:-1}" = "1" ] || return 0
+  [ -f /data/adb/ghsni-pins-520 ] || return 0
+  ghip=$(awk '$1 == "github.com" {print $2; exit}' /data/adb/ghsni-pins-520 2>/dev/null)
+  [ -z "$ghip" ] && return 0
+  gho=$(su 2000 -c "curl -s -o /dev/null -m 8 -w '%{http_code} %{time_total}' --resolve github.com:443:$ghip https://github.com/" 2>/dev/null)
+  [ -z "$gho" ] && gho="000 0"
+  gcode=${gho%% *}; grt=${gho##* }
+  case "$gcode" in
+    200|301|302) printf "  %-32s %-18s http=%s %ss（主站旁路，不参与钉定判定）\n" "github.com" "$ghip" "$gcode" "$grt" ;;
+    *) printf "  %-32s %-18s http=%s %ss  ← 主站不通，release 附件会受影响（换 IP 由 gh520 负责）\n" "github.com" "$ghip" "${gcode:-000}" "$grt" ;;
+  esac
+  return 0
+}
+
 doverify() {
   light=$1
   ttl=${VERIFY_CACHE_TTL:-600}
+  # v1.6.8：代理未就绪时不做任何判定。ciadpi 刚被 service.sh 拉起、1081 还没开始转发的那几秒，
+  # 所有请求都是 000 @0.0003s（连接立即被拒），这时判死会把好钉定换掉 —— 实测把
+  # 185.199.109.133 误换成 151.101.48.133（Fastly 段，钉上几十秒就会死）。
+  # 放在缓存判断之前：代理都没了，也不该报「钉定全部可用」。
+  if [ -z "$(pidof ciadpi)" ]; then
+    echo "代理进程未就绪（ciadpi 不存在），跳过本次钉定校验：不判死、不换 IP"
+    return 0
+  fi
+  if command -v netstat >/dev/null 2>&1; then
+    if ! netstat -tln 2>/dev/null | grep -q ":$(( ${CIPORT:-1081} )) "; then
+      echo "代理端口 ${CIPORT:-1081} 未监听，跳过本次钉定校验：不判死、不换 IP"
+      return 0
+    fi
+  fi
   age=$(pr_cache_age)
   # v1.4.8：cache_ok 现在只由 verify 自己写。哨兵那轮探测的结论记在 probe_ok，
   # 那里只测了 raw 一个域，不能拿来判定「钉定全部可用」——否则钉定校验会被长期跳过。
   if [ -n "$age" ] && [ "$age" -lt "$ttl" ]; then
     echo "复用 ${age} 秒前的 verify 结论：钉定节点全部可用（${ttl} 秒内不重复探测）"
+    gh_main_bypass
     return 0
   fi
 
@@ -469,30 +585,77 @@ doverify() {
   : > "$DEADF"
   ALLFAIL=1; ALLSTALL=1
   REL_URL_BAD=0
+  WATCH=0
   while read -r d ip; do
     [ -z "$d" ] && continue
     case "$d" in \#*) continue ;; esac
     [ -z "$ip" ] && continue
-    e2e_alive "$d" "$ip"; alive=$?
-    c=$E2E_CODE; rt=$E2E_T
-    if [ -n "$light" ]; then
-      printf "  %-32s %-18s http=%s %ss%s\n" "$d" "$ip" "$c" "$rt" "$([ "$alive" = "0" ] || echo "  ← 3 次里不足 2 次")"
-      if [ "$alive" = "0" ]; then ALLFAIL=0; else echo "$ip $d" >> "$DEADF"; fi
-      if [ "$c" != "000" ] || ! throttle_like "$rt"; then ALLSTALL=0; fi
+    # v1.6.10：规避名单里的 IP 不看本次通不通，直接算要换（它通的时候也只是一时）
+    if pin_avoid "$ip"; then
+      printf "  %-32s %-18s ← 在规避名单（PIN_AVOID），直接换\n" "$d" "$ip"
+      echo "$ip $d" >> "$DEADF"
       continue
     fi
-    t=$(tcptest "$ip"); [ -z "$t" ] && t=0.000000
-    printf "  %-32s %-18s tcp=%-9s http=%s %ss%s\n" "$d" "$ip" "$t" "$c" "$rt" "$([ "$alive" = "0" ] || echo "  ← 3 次里不足 2 次")"
-    if [ "$alive" = "0" ] && [ "$t" != "0.000000" ]; then ALLFAIL=0; fi
-    # v1.4.7：同 doauto，限速判定不看 tcp
+    e2e_alive "$d" "$ip"; alive=$?
+    c=$E2E_CODE; rt=$E2E_T
+    t=""
+    if [ -z "$light" ]; then
+      # v1.7.2：api.github.com 不测裸链——tcptest 固定用 raw 的 SNI 打这个 IP，
+      # 对 api 的节点没有意义，测出来还会把它误判成「内容通但裸链 0」直接进 DEADF。
+      if [ "$d" = "api.github.com" ]; then
+        t="-"
+      else
+        t=$(tcptest "$ip"); [ -z "$t" ] && t=0.000000
+      fi
+    fi
+    if [ -n "$light" ]; then
+      printf "  %-32s %-18s http=%s %ss%s\n" "$d" "$ip" "$c" "$rt" "$([ "$alive" = "0" ] || echo "  ← 3 次里不足 2 次")"
+    else
+      printf "  %-32s %-18s tcp=%-9s http=%s %ss%s\n" "$d" "$ip" "$t" "$c" "$rt" "$([ "$alive" = "0" ] || echo "  ← 3 次里不足 2 次")"
+    fi
+    # v1.6.10：窗口失败率判定。本轮成功记 1；失败记 0，只有最近 PIN_WIN_N 轮里
+    # 失败达 PIN_WIN_FAIL 才真正换 IP，否则只记「观望」，不打断现有钉定。
+    if [ "$alive" = "0" ] && { [ -n "$light" ] || [ "$d" = "api.github.com" ] || [ "$t" != "0.000000" ]; }; then
+      pinwin "$d" 1 >/dev/null
+      ALLFAIL=0
+    elif [ "$alive" = "0" ]; then
+      # 内容通但裸链建连是 0（原逻辑也判死），这类不进窗口，直接换
+      pinwin "$d" 1 >/dev/null
+      echo "$ip $d" >> "$DEADF"
+    else
+      nf=$(pinwin "$d" 0)
+      if [ "$nf" -ge "$PIN_WIN_FAIL" ]; then
+        echo "      ↑ 最近 ${PIN_WIN_N} 轮里失败 ${nf} 次（≥${PIN_WIN_FAIL}），判为不可靠，换 IP"
+        echo "$ip $d" >> "$DEADF"
+      else
+        echo "      ↑ 最近 ${PIN_WIN_N} 轮里失败 ${nf}/${PIN_WIN_FAIL} 次，未达阈值，先观望不换"
+        WATCH=1
+      fi
+    fi
     if [ "$c" != "000" ] || ! throttle_like "$rt"; then ALLSTALL=0; fi
-    if [ "$alive" != "0" ] || [ "$t" = "0.000000" ]; then echo "$ip $d" >> "$DEADF"; fi
   done < "$STATE"
   if [ "$REL_URL_BAD" = "1" ]; then
     echo "  提示：release-assets 返回 404，多半是 REL_URL 指向的旧版本附件已被删除（不是节点死），钉定保持不动"
   fi
+  gh_main_bypass
 
   if [ -s "$DEADF" ]; then
+    # v1.7.2：api 的死活不参与全局换节点。全局换节点会走 hosts_set_spread，把 185.199 段的 IP
+    # 铺给所有域——而 185.199 对 api 返 404，钉上去等于静默返回错误页，比不通更糟。
+    # 这里把 api 的失败单独拆出来，交给 api_repin 用自己的候选段处理。
+    awk '$2 == "api.github.com"' "$DEADF" > "$DEADF.api" 2>/dev/null
+    awk '$2 != "api.github.com"' "$DEADF" > "$DEADF.rest" 2>/dev/null
+    if [ -s "$DEADF.api" ]; then
+      echo "api.github.com 当前钉定 $(awk '{print $1}' "$DEADF.api" | tr '\n' ' ')不可用，单独重选（不触发全局换节点）"
+      api_repin
+    fi
+    if [ ! -s "$DEADF.rest" ]; then
+      rm -f "$DEADF" "$DEADF.api" "$DEADF.rest"
+      echo "除 api 外其余钉定均正常，本轮不换节点"
+      return 0
+    fi
+    mv "$DEADF.rest" "$DEADF"
+    rm -f "$DEADF.api"
     echo "不可用的钉定：$(sort -u "$DEADF" | tr '\n' ' ')"
     rm -f "$DEADF"
     if [ "$ALLFAIL" = "1" ] && [ "$ALLSTALL" = "1" ]; then
@@ -517,9 +680,62 @@ doverify() {
     return $?
   fi
   rm -f "$DEADF"
+  # v1.6.10：本轮有失败但都在窗口观望期 → 不换 IP、不写「全部可用」缓存，
+  # 让下一次校验（pin 收紧到 300s）尽快再测，把失败次数攒够再决定。
+  if [ "${WATCH:-0}" = "1" ]; then
+    echo "本轮有钉定失败但未达窗口阈值（${PIN_WIN_FAIL}/${PIN_WIN_N}），保留现有钉定，下轮继续累计"
+    return 0
+  fi
   pr_set cache_ok "$(date +%s)"
   pr_set cd_step 0
   echo "钉定节点全部可用，无需处理"
+}
+
+# v1.6.11：候选池慢爬。哨兵 tick 每 ST_POOL_TICK 秒调一次，每次只碰一个种子、环形轮转，
+# 用不到的时候把 30 个候选慢慢过一遍。判据只有「通 / 不通」——不按速率排序存，
+# 因为 IP 是分钟级变化的，慢慢爬出来的快慢必然过期；挑最快仍由 30 秒的实时竞速负责。
+# 结果写 score 表（ip 码 耗时 ts），选路时由文件开头那段 awk 取 TTL 内最快的 top-N；
+# 干净秒断（≤1.5s 的 000）直接进坏名单，之后整轮跳过，池子会自己收缩。
+pooltick() { # [本次测几个，默认 1]
+  _pt_batch=${1:-1}
+  case "$_pt_batch" in ''|*[!0-9]*) _pt_batch=1 ;; esac
+  [ "$_pt_batch" -ge 1 ] 2>/dev/null || _pt_batch=1
+  _pt_seeds=${ST_POOL_SEEDS:-}
+  [ -n "$_pt_seeds" ] || { echo "pooltick：无种子"; return 0; }
+  _pt_n=0; for _pt_s in $_pt_seeds; do _pt_n=$((_pt_n + 1)); done
+  [ "$_pt_n" -gt 0 ] || return 0
+  _pt_done=0
+  while [ "$_pt_done" -lt "$_pt_batch" ]; do
+    _pt_done=$((_pt_done + 1))
+    _pt_idx=$(cat "$POOLIDX" 2>/dev/null); _pt_idx=${_pt_idx:-0}
+    case "$_pt_idx" in ''|*[!0-9]*) _pt_idx=0 ;; esac
+    _pt_idx=$(( _pt_idx % _pt_n ))
+    _pt_ip=""; _pt_i=0
+    for _pt_s in $_pt_seeds; do
+      [ "$_pt_i" = "$_pt_idx" ] && { _pt_ip=$_pt_s; break; }
+      _pt_i=$((_pt_i + 1))
+    done
+    # 游标先前进——坏名单里的地址不会卡住它
+    printf '%s\n' $(( (_pt_idx + 1) % _pt_n )) > "$POOLIDX" 2>/dev/null
+    [ -n "$_pt_ip" ] || continue
+    if [ -f "$POOLBAD" ] && grep -qx "$_pt_ip" "$POOLBAD" 2>/dev/null; then
+      continue
+    fi
+    _pt_now=$(date +%s)
+    set -- $(pb_head raw.githubusercontent.com "$_pt_ip" 6)
+    _pt_code=$1; _pt_t=$2; [ -z "$_pt_code" ] && _pt_code=000
+    if [ "$_pt_code" = "000" ] && awk -v x="$_pt_t" 'BEGIN{exit !(x+0 <= 1.5)}'; then
+      echo "$_pt_ip" >> "$POOLBAD" 2>/dev/null
+      echo "$(date '+%F %T') [pool] $_pt_ip 秒断 ${_pt_t}s → 记入坏名单（共 ${_pt_n} 个种子）"
+      continue
+    fi
+    if [ -f "$POOLSCORE" ]; then
+      awk -v ip="$_pt_ip" '$1 != ip { print }' "$POOLSCORE" > "$POOLSCORE.t" 2>/dev/null && mv "$POOLSCORE.t" "$POOLSCORE"
+    fi
+    printf '%s %s %s %s\n' "$_pt_ip" "$_pt_code" "$_pt_t" "$_pt_now" >> "$POOLSCORE" 2>/dev/null
+    echo "$(date '+%F %T') [pool] $_pt_ip http=$_pt_code ${_pt_t}s（游标 $(( (_pt_idx + 1) % _pt_n ))/$_pt_n）"
+  done
+  return 0
 }
 
 # 冷却期内一律不探测（避免重跑 service.sh / 手动操作再次撞上限速）
@@ -553,10 +769,16 @@ case "$1" in
   reprobe)
     doreprobe "$2"
     ;;
+  api)
+    api_repin
+    ;;
   discover)
     dodiscover
     ;;
+  pooltick)
+    pooltick "$2"
+    ;;
   *)
-    echo "用法：sh rotate.sh auto | discover | test | verify | set <域名> <IP> | reprobe <域名>"
+    echo "用法：sh rotate.sh auto | api | discover | pooltick | test | verify | set <域名> <IP> | reprobe <域名>"
     ;;
 esac

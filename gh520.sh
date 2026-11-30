@@ -21,17 +21,41 @@
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 [ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh"
 
 URL=${GH520_URL:-https://raw.hellogithub.com/hosts}
 STAMP=/data/adb/ghsni-520-stamp
 BAD=/data/adb/ghsni-520-bad
-MAXAGE=${GH520_MAX_AGE:-21600}
-FB=${GH520_GH_FALLBACK:-"20.205.243.166 20.27.177.113 4.237.22.38"}
+MAXAGE=${GH520_MAX_AGE:-7200}
+FB=${GH520_GH_FALLBACK:-"20.205.243.166 20.27.177.113 20.233.83.145 4.237.22.38 20.26.156.215 140.82.112.3 140.82.114.3"}
 RAW=/data/local/tmp/.gh520.raw
 LOG=/data/adb/ghsni.log
 
 log() { m="$(date '+%F %T') [520] $*"; echo "$m" >> "$LOG"; echo "$m"; }
+
+# v1.6.10：gh520 也要互斥。热加载 / 开机时 service.sh 会拉起 dns-sync → gh520 maybe，
+# 这时若手动跑 sync，两个实例共用 $RAW / $RAW.pins / $CF 这些固定临时路径，
+# 会互相删、读到对方半截结果。实测：两个实例同时跑时同一域名被删两次，最后 .pins 被
+# 另一个 mv 走，报 `mv: bad ... .t: No such file or directory` 和「已更新  条」。
+PG_LOCK=/data/local/tmp/gh520.lock
+PG_LOCKD="$PG_LOCK.d"
+gh_lock() {
+  if ! mkdir "$PG_LOCKD" 2>/dev/null; then
+    lp=$(cat "$PG_LOCK" 2>/dev/null)
+    if [ -n "$lp" ] && [ -r "/proc/$lp/cmdline" ] && \
+       tr '\0' ' ' < "/proc/$lp/cmdline" 2>/dev/null | grep -q 'gh520'; then
+      echo "另一个 gh520.sh 正在跑（pid=$lp），本次跳过"
+      log "另一个实例正在跑（pid=$lp），本次跳过"
+      return 1
+    fi
+    rm -rf "$PG_LOCKD"; rm -f "$PG_LOCK"
+    mkdir "$PG_LOCKD" 2>/dev/null || return 1
+  fi
+  echo $$ > "$PG_LOCK"
+  return 0
+}
+gh_unlock() { rm -f "$PG_LOCK"; rmdir "$PG_LOCKD" 2>/dev/null; }
 
 # 拉取：必须用 uid 2000（root 命中 uid0 RETURN 绕开重定向，直连会被 SNI 阻断）
 fetch() {
@@ -59,16 +83,16 @@ parse() {
 }
 
 # github.com 定向校验：表里给的 IP 能不能建立 TLS，不能就换兜底候选
-# v1.6.1：改成返回「响应码 耗时」，给调用方区分「节点死」和「链路限速」
-probe_gh_info() { # ip -> 输出 "code time"
-  o=$(su 2000 -c "curl -s -o /dev/null -m 10 -w '%{http_code} %{time_total}' --resolve github.com:443:$1 https://github.com/" 2>/dev/null)
-  [ -z "$o" ] && o="000 0"
-  echo "$o"
+# v1.6.9：底层统一走 probe.sh（pb_one），本文件不再自带 curl 与响应码判定。
+probe_gh_info() { # ip -> 输出 "code time"（旧调用方要的两列，这里从 pb_one 换回来）
+  set -- $(pb_one github.com "$1" 10)
+  [ -z "$1" ] && set -- 000 0 0
+  echo "$1 $3"
 }
 
-probe_gh() { # ip -> 0 可用（只认 2xx/3xx，超时或 000 都算不可用）
-  o=$(probe_gh_info "$1")
-  case "${o%% *}" in 200|301|302) return 0 ;; *) return 1 ;; esac
+probe_gh() { # ip -> 0 可用
+  set -- $(pb_one github.com "$1" 10)
+  pb_code_ok github.com "$1"
 }
 
 # v1.6.1：github.com 只该落在 GitHub 主站段。实测出现过表里给出 13.107.42.16
@@ -82,13 +106,18 @@ gh_main_ip() { # ip -> 0 = 主站段
 
 # 两次探测、间隔 3 秒都通过才算稳定。自动表里确实出现过「能建连但几秒后就超时」的 IP
 probe_gh_stable() {
-  probe_gh "$1" || return 1
-  sleep 3
-  probe_gh "$1"
+  pb_stable github.com "$1" 2 3
 }
 
 # 把某个表文件里的 github.com 换成指定 IP
-set_gh_ip() { # file ip
+set_gh_ip() { # file ip -> 1 = 被拒（不在主站段）
+  # v1.6.11：写前硬校验。日志曾出现「已切到 192.0.66.2」——那是 github.blog 的 IP，
+  # gh_main_ip 本应判否，但它仍然进了表：说明过滤只加在调用处、没有守到写入点。
+  # 现在把门禁钉在唯一写入口上，任何调用路径都绕不过去。
+  if ! gh_main_ip "$2"; then
+    log "拒绝把 github.com 钉到 $2（不在 GitHub 主站段）"
+    return 1
+  fi
   awk -v ip="$2" '$1 == "github.com" {print $1, ip; next} {print}' "$1" > "$1.t" && mv "$1.t" "$1"
 }
 
@@ -106,12 +135,41 @@ bad_has() { # ip -> 0 命中
   awk -v ip="$1" -v t="$((now - 86400))" '$1 == ip && $2 > t {found=1} END {exit !found}' "$BAD"
 }
 
+# v1.6.9：已知不可靠的 github.com IP 固定规避。20.27.177.113 实测间歇 RST
+# （同一 IP 连测 10 次挂 2~4 次，失败形态 000@3.05s），但它在通的时候最快，
+# 所以 520 表和兜底候选都会一再把它写回，页面就一直「时好时坏」。
+# 不想要这个规避时把 config.conf 里 GH520_GH_AVOID 清空即可。
+gh_avoid() { # ip -> 0 = 命中规避名单
+  case " $GH520_GH_AVOID " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+# v1.6.9：github.com 钉定 IP 的「窗口失败率」。旧逻辑按连续失败计数、成功就清零，
+# 于是「通 3 次挂 2 次」这种间歇 RST 的 IP 永远凑不满连续失败，从不被换掉——页面时好时坏。
+# 这里保留最近 WIN_N 次探测结果（1 通 / 0 失败），返回当前累计失败数。
+WIN=${WIN:-/data/adb/ghsni-gh-win}
+WIN_N=${ST_GH_WIN_N:-6}
+gh_win() { # 1|0|reset -> 输出窗口内失败数
+  if [ "$1" = "reset" ]; then
+    : > "$WIN" 2>/dev/null
+    echo 0
+    return 0
+  fi
+  w=$(tr -d '\n' < "$WIN" 2>/dev/null)
+  w="$w$1"
+  w=$(printf '%s' "$w" | tail -c "$WIN_N")
+  printf '%s' "$w" > "$WIN" 2>/dev/null
+  printf '%s' "$w" | tr -cd '0' | wc -c | tr -d ' '
+}
+
 fix_gh() {
   cur=$(awk '$1 == "github.com" {print $2; exit}' "$RAW.pins")
   [ -z "$cur" ] && return 0
   # v1.6.1：不在主站段的一律不信（表里混进别的服务 IP 时，探针可能碰巧放行）
   if ! gh_main_ip "$cur"; then
     log "github.com $cur 不在 GitHub 主站段，按不可信处理，改试兜底候选"
+  elif gh_avoid "$cur"; then
+    log "github.com $cur 在规避名单（已知间歇 RST），改试兜底候选"
   elif ! bad_has "$cur"; then
     if probe_gh_stable "$cur"; then
       log "github.com $cur 两次校验通过"
@@ -124,6 +182,8 @@ fix_gh() {
   log "改试兜底候选"
   for ip in $FB; do
     gh_main_ip "$ip" || continue
+    gh_avoid "$ip" && continue
+    bad_has "$ip" && continue
     if probe_gh_stable "$ip"; then
       set_gh_ip "$RAW.pins" "$ip"
       log "github.com 已改为兜底 $ip"
@@ -134,35 +194,114 @@ fix_gh() {
   return 0
 }
 
+# v1.6.11：交叉判定——「这一个 IP 死了」和「整条链路在限速」在单点上的形态一模一样
+# （都是 000@3s），但处置完全相反：单点死要立刻换 IP，整链限速换谁都一样、换了还会把好 IP
+# 写进 24h 坏名单。所以失败时拿另一个 GitHub 域做对照：它通 = 单点故障（可以换），
+# 它也不通 = 链路问题（只冷却，不换）。
+gh_cross_ok() { # -> 0 = 对照域可用（判为单点故障）
+  [ "${ST_GH_CROSS:-1}" = "1" ] || return 1
+  # 对照域不能只认配置那一个：520 表里未必有 api.github.com（实测表里就没有），
+  # 拿不到 IP 就等于这条判定永远失效。所以按「配置域 → raw」顺次回退，
+  # raw 的钉定一定在 $STATE 里，且链路被限速时它同样会挂——正好符合对照用途。
+  for _cd in ${ST_GH_CROSS_DOMAIN:-api.github.com} raw.githubusercontent.com; do
+    _ci=$(awk -v d="$_cd" '$1 == d {print $2; exit}' "$STATE520" 2>/dev/null)
+    [ -z "$_ci" ] && _ci=$(awk -v d="$_cd" '$1 == d {print $2; exit}' "$STATE" 2>/dev/null)
+    [ -z "$_ci" ] && continue
+    set -- $(pb_one "$_cd" "$_ci" 8)
+    [ -z "$1" ] && continue
+    pb_code_ok "$_cd" "$1" && return 0
+  done
+  return 1
+}
+
 # 运行时校验（哨兵每轮调用）：hosts 里 github.com 的 IP 还通不通，不通就换
 # v1.6.1：区分失败类型。000 + 2.5~4.2 秒是这段链路被限速的特征（实测：被判「不通」的
 # 20.27.177.113 同时手动直测是 200 / 1.1MB/s），这时换 IP 只会把好节点换掉、还平白记一条坏名单；
 # 现在只进冷却，等它自己好。只有「快速失败 / 非 2xx」才真的换候选。
-do_check() {
+# v1.6.11：加 HEAD 轻探（省流量）+ 交叉判定（区分单点死与整链限速，单点死立即换）。
+do_check_locked() {
   [ "${GH520:-1}" = "1" ] || return 0
   [ -f "$STATE520" ] || return 0
   cur=$(awk '$1 == "github.com" {print $2; exit}' "$STATE520")
   [ -z "$cur" ] && return 0
-  o=$(probe_gh_info "$cur"); code=${o%% *}; rt=${o##* }
-  case "$code" in 200|301|302) return 0 ;; esac
-  if [ "$code" = "000" ] && awk -v t="$rt" 'BEGIN{exit !(t+0 >= 2.5 && t+0 <= 4.2)}'; then
+  # v1.6.9：规避名单里的 IP 不看这次通不通，直接换掉（它通的时候也只是一时）
+  if gh_avoid "$cur"; then
+    log "运行时校验：github.com $cur 在规避名单，直接换候选"
+    code=000; rt=0; nfail=${ST_GH_WIN_FAIL:-3}
+  else
+    # v1.6.11：高频巡检先 HEAD（只回几百字节响应头），过了就不必拉 95KB 首页
+    if [ "${ST_GH_HEAD:-1}" = "1" ]; then
+      h=$(pb_head github.com "$cur"); hcode=${h%% *}
+      case "$hcode" in
+        200|301|302)
+          pr_set gh_stall 0
+          gh_win 1 >/dev/null
+          return 0 ;;
+      esac
+      log "运行时校验：HEAD 未通过（${hcode}），改用 GET 确证"
+    fi
+    o=$(probe_gh_info "$cur"); code=${o%% *}; rt=${o##* }
+    case "$code" in
+      200|301|302)
+        pr_set gh_stall 0
+        gh_win 1 >/dev/null
+        return 0 ;;
+    esac
+    # v1.6.9：先记一次失败，再按窗口失败率判定。000 + 2.5~4.2s 是 RST/限速共有的形态，
+    # 单次无法区分，靠最近 WIN_N 次里失败几次来分辨「偶发限速」与「IP 不可靠」。
+    nfail=$(gh_win 0)
+  fi
+  lim=${ST_GH_WIN_FAIL:-3}
+  # v1.6.11：交叉判定结果决定这次失败是「单点死」还是「整链限速」
+  cross=0
+  gh_cross_ok && cross=1
+  if [ "$code" = "000" ] && awk -v t="$rt" 'BEGIN{exit !(t+0 >= 2.5 && t+0 <= 4.2)}' && [ "$nfail" -lt "$lim" ] && [ "$cross" = "0" ]; then
     pr_set cooldown_until $(( $(date +%s) + 300 ))
-    log "运行时校验：github.com $cur 000 且 ${rt}s（3 秒级限速特征），判为链路限速，暂不换 IP、不记坏名单"
+    log "运行时校验：github.com $cur 000@${rt}s（最近 ${WIN_N} 次里第 ${nfail} 次失败，阈值 ${lim}；对照域也不通，判为整链限速），暂不换 IP"
     return 1
   fi
-  log "运行时校验：github.com $cur 不通（http=$code ${rt}s），开始换候选"
+  if [ "$code" = "000" ] && awk -v t="$rt" 'BEGIN{exit !(t+0 >= 2.5 && t+0 <= 4.2)}' && [ "$cross" = "1" ]; then
+    log "运行时校验：github.com $cur 000@${rt}s，但对照域正常 → 判为单点故障，立即换 IP"
+  elif [ "$code" = "000" ] && awk -v t="$rt" 'BEGIN{exit !(t+0 >= 2.5 && t+0 <= 4.2)}'; then
+    log "运行时校验：github.com $cur 最近 ${WIN_N} 次里失败 ${nfail} 次（≥${lim}），判为不可靠 IP，开始换候选"
+  else
+    pr_set gh_stall 0
+    log "运行时校验：github.com $cur 不通（http=$code ${rt}s），开始换候选"
+  fi
   bad_put "$cur"
-  for ip in $FB; do
+  # v1.6.9：候选并发测速后按最快优先逐个二次确认，不再「取第一个能连上的」
+  best=$(pb_batch github.com $FB 2>/dev/null | awk -F'|' '$2 == 1 {print $4 " " $1}' | sort -n | awk '{print $2}')
+  for ip in $best; do
     gh_main_ip "$ip" || continue
+    # v1.6.9：跳过 24 小时内失败过的 IP，否则「换走又换回」会来回横跳
+    bad_has "$ip" && { log "github.com 候选 $ip 24h 内失败过，跳过"; continue; }
+    gh_avoid "$ip" && { log "github.com 候选 $ip 在规避名单，跳过"; continue; }
     if probe_gh_stable "$ip"; then
-      set_gh_ip "$STATE520" "$ip"
+      set_gh_ip "$STATE520" "$ip" || continue
       write_hosts
-      log "github.com 已切到 $ip（hosts 已重写）"
+      pr_set gh_stall 0
+      gh_win reset >/dev/null
+      # v1.6.11：日志回读表里真实值，不再用循环变量——并发时表可能已被另一实例改写，
+      # 「日志说切到 A、表里是 B」就是这么来的。
+      now_ip=$(awk '$1 == "github.com" {print $2; exit}' "$STATE520" 2>/dev/null)
+      log "github.com 已切到 ${now_ip:-$ip}（并发选优，hosts 已重写）"
       return 0
     fi
   done
   log "运行时校验：候选全不通（可能是链路整体限速），暂不改动"
   return 1
+}
+
+# v1.6.11：check 必须与 sync / 另一个 check 互斥。手动 check 撞上哨兵 check 时，
+# 两个实例各自 pb_batch 选优、各自 set_gh_ip + write_hosts，后写的覆盖先写的；
+# 日志又各打各的变量，于是出现「日志写 192.0.66.2、表里 4.237.22.38」这种自相矛盾。
+# 锁失败说明已有实例在跑（它会把活干完），本次直接跳过，不重试、不叠加探测。
+do_check() {
+  gh_lock || return 0
+  do_check_locked
+  _dc_rc=$?
+  gh_unlock
+  return $_dc_rc
 }
 
 # v1.6.1：抽样实测。520 表是第三方给的，除 github.com 外其它条目从来没验证过。
@@ -171,7 +310,11 @@ do_check() {
 probe_dom() { # domain ip -> 0 可用
   # v1.6.5：401/403 也算「服务器活着」——cloud.githubusercontent.com 回 403 AccessDenied、
   # central.github.com 回 401，都是 TLS 与 HTTP 正常、只是要鉴权，以前被判失败会误删正常条目
-  su 2000 -c "curl -s -o /dev/null -m ${GH520_SAMPLE_T:-6} -w '%{http_code}' --resolve $1:443:$2 https://$1/" 2>/dev/null | grep -qE '^(200|301|302|401|403|404)$'
+  # v1.6.9：判定口径改由 probe.sh 的 pb_code_ok 统一给（它已含 401/403）。
+  # 注意 set -- 会覆盖 $1/$2，域名必须先存进 _d。
+  _d=$1; _ip=$2
+  set -- $(pb_one "$_d" "$_ip" "${GH520_SAMPLE_T:-6}")
+  pb_code_ok "$_d" "$1"
 }
 
 sample_check() { # 就地在 $RAW.pins 上剔除实测失败的条目
@@ -215,6 +358,93 @@ sample_check() { # 就地在 $RAW.pins 上剔除实测失败的条目
   return 0
 }
 
+# v1.6.10：全量可用性过滤（默认）。逐个域名并发实测（pb_batch），新逻辑：
+#   1) 按域名分组，跳过 github.com（它由 fix_gh 单独双次校验）
+#   2) 首测失败 → 用 pb_stable 复测 N 次（默认 2 次、间隔 2s），分开「限速抽风」与「IP 真死」
+#   3) 复测仍失败 → 记 24h 坏名单；只有「24h 内已经失败过一次」（即第二次撞上）才真正从表里删
+#   4) 表已偏少（≤12 条）时一律保留，不删
+# 为什么从抽样升级成全量：抽样只抽 6 条，剩下的死 IP 会长期占着 hosts，而 hosts 是逐域名精确匹配的，
+# 一条死记录就是一个打不开的域名。全量成本约 1 次 sync 多几十秒，2 小时一轮可以接受。
+full_check() { # 就地在 $RAW.pins 上剔除确认失败的条目
+  [ -f "$RAW.pins" ] || return 0
+  total=$(wc -l < "$RAW.pins" 2>/dev/null)
+  [ "${total:-0}" -le 1 ] 2>/dev/null && return 0
+  CF=/data/local/tmp/.gh520.full
+  rm -f "$CF" "$CF.doms"
+  awk '$1 != "github.com" {print $1}' "$RAW.pins" | sort -u > "$CF.doms" 2>/dev/null
+  [ -s "$CF.doms" ] || { rm -f "$CF" "$CF.doms"; return 0; }
+  while read -r d; do
+    [ -z "$d" ] && continue
+    ips=$(awk -v d="$d" '$1 == d {print $2}' "$RAW.pins")
+    [ -z "$ips" ] && continue
+    pb_batch "$d" $ips 2>/dev/null | while IFS='|' read -r ip alive code rt spd added; do
+      [ -z "$ip" ] && continue
+      [ "$added" = "1" ] && pb_drop_route "$ip"
+      printf '%s|%s|%s|%s|%s\n' "$d" "$ip" "$alive" "$code" "$rt" >> "$CF"
+    done
+  done < "$CF.doms"
+  [ -s "$CF" ] || { rm -f "$CF" "$CF.doms"; return 0; }
+  n_retry=${GH520_FCHECK_RETRY:-2}
+  gap=${GH520_FCHECK_GAP:-2}
+  okn=0; failn=0
+  : > "$CF.del"
+  while IFS='|' read -r d ip alive code rt; do
+    if [ "$alive" = "1" ]; then okn=$((okn + 1)); continue; fi
+    if pb_stable "$d" "$ip" "$n_retry" "$gap"; then
+      okn=$((okn + 1)); continue
+    fi
+    failn=$((failn + 1))
+    if bad_has "$ip"; then
+      # 24h 内已经失败过一次 → 这次仍失败，先列为「待删」，是否真删由下面的整体失败率决定
+      printf '%s|%s\n' "$d" "$ip" >> "$CF.del"
+    else
+      log "全量过滤：$d $ip 首测+复测均失败（首次，记坏观望，不删）"
+    fi
+    bad_put "$ip"
+  done < "$CF"
+  ndel=$(wc -l < "$CF.del" 2>/dev/null); ndel=${ndel:-0}
+  # v1.6.10：整体失败率保护。限速期里「测不通」和「IP 真死」长得一样，如果这一轮失败过半，
+  # 一律只记坏名单、不删表——否则一次 2 小时的限速就能把整张表删空，页面反而更差。
+  if [ "$ndel" -gt 0 ]; then
+    if [ "${total:-0}" -gt 0 ] && [ "$failn" -gt $((total / 2)) ]; then
+      log "全量过滤：本轮失败 ${failn}/${total}（超过半数），疑似限速期，${ndel} 条只记坏名单、不删表"
+    elif [ "${total:-0}" -le 12 ]; then
+      log "全量过滤：表已偏少（${total} 条），${ndel} 条失败条目保留观望"
+    else
+      while IFS='|' read -r d ip; do
+        [ -z "$d" ] && continue
+        if awk -v d="$d" -v ip="$ip" '!($1 == d && $2 == ip)' "$RAW.pins" > "$RAW.pins.t" 2>/dev/null && mv -f "$RAW.pins.t" "$RAW.pins" 2>/dev/null; then
+          total=$((total - 1))
+          log "全量过滤：$d $ip 复测仍失败（24h 内已失败过），已从表里删除"
+        else
+          log "全量过滤：$d $ip 复测仍失败，但删表失败（临时文件异常），本次保留"
+        fi
+      done < "$CF.del"
+    fi
+  fi
+  rm -f "$CF" "$CF.doms" "$CF.del"
+  log "全量过滤：${okn} 通 / ${failn} 失败（表余 ${total} 条）"
+  return 0
+}
+
+# v1.6.11：githubassets 选优。首屏 JS/CSS 全在这个域，520 表给的 IP 从不按速度挑，
+# 实测同段内地址能差一倍（根路径 90KB：.110.215 0.95s vs .109.215 1.80s）。
+# sync 落表后用真实首页量一次带宽再定，避免一直钉在一个慢地址上。
+fix_assets() {
+  d=github.githubassets.com
+  [ -f "$STATE520" ] || return 0
+  cur=$(awk -v d="$d" '$1 == d {print $2; exit}' "$STATE520")
+  [ -z "$cur" ] && return 0
+  cands="${ST_ASSET_CANDS:-185.199.108.215 185.199.109.215 185.199.110.215 185.199.111.215}"
+  min=${ST_ASSET_MIN_KBPS:-30}
+  best=$(pb_batch "$d" $cands 2>/dev/null | awk -F'|' -v m="$min" '$2 == 1 && $5 + 0 >= m + 0 {print $5 " " $1}' | sort -nr | awk 'NR==1 {print $2}')
+  [ -z "$best" ] && { log "githubassets 选优：没有达到 ${min}KB/s 的候选，保留 $cur"; return 0; }
+  [ "$best" = "$cur" ] && { log "githubassets 选优：$cur 仍是最优，不动"; return 0; }
+  awk -v d="$d" -v ip="$best" '$1 == d { $2 = ip } { print }' "$STATE520" > "$STATE520.t" && mv "$STATE520.t" "$STATE520"
+  log "githubassets 选优：$cur → $best"
+  return 0
+}
+
 do_sync() {
   if ! fetch; then
     log "拉取失败（网络或源不可用），保留旧表"
@@ -229,9 +459,13 @@ do_sync() {
     return 1
   fi
   fix_gh
-  sample_check
+  # v1.6.10：默认全量过滤；GH520_FULL_CHECK=0 才退回旧的随机抽样
+  if [ "${GH520_FULL_CHECK:-1}" = "1" ]; then full_check; else sample_check; fi
   n=$(wc -l < "$RAW.pins")
   mv "$RAW.pins" "$STATE520"
+  # v1.6.11：落表后按真实带宽给首屏资产域选优，再把图片组统一到 avatars 的钉定上
+  fix_assets
+  hosts_align_groups
   date +%s > "$STAMP"
   rm -f "$RAW"
   write_hosts
@@ -245,6 +479,13 @@ do_maybe() {
   if [ -n "$last" ] && [ "$((now - last))" -lt "$MAXAGE" ]; then return 0; fi
   do_sync
 }
+
+case "$1" in
+  sync|maybe|check)
+    gh_lock || exit 0
+    trap 'gh_unlock' EXIT INT TERM
+    ;;
+esac
 
 case "$1" in
   sync) do_sync ;;

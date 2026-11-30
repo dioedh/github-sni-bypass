@@ -301,7 +301,13 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 ## 版本
 
-当前版本 **v1.6.7**（versionCode 49）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+当前版本 **v1.6.8**（versionCode 50）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+
+- v1.6.8：**修「github.com 主站死了没人管」这条盲区**。① `gh520.sh` 的 `do_check` 把 `000 + 2.5~4.2s` 一律判成链路限速、只进冷却不换 IP，而死 IP 的失败形态与限速完全一样（实测 `20.247.166.64` 连续 `000@3.06s`，同域换 `20.205.243.166` 立刻 `200@1.7s`），结果是 hosts 把 github.com 钉死在坏 IP 上、终身不自愈。现在按 `ST_STALL_MAX`（默认 2）连续计数，达阈值转判 IP 已死并走候选，成功即清零。
+  ② `sentinel.sh` 里 github.com 的检查原来挂在 `PIN_EVERY`（默认 1 小时）的 early return 后面，四域全绿时 pincheck 不失败、间隔永不收紧，最慢要 2 小时才换 IP。现在提到 tick 开头走独立周期 `ST_GH_CHECK_EVERY`（默认 300 秒），失败即 `pin_tighten`。
+  ③ `rotate.sh` 的 `verify` 新增 `gh_main_bypass`：只读探一次 github.com 主站并打印结论，不参与 `ALLFAIL`、不改钉定、不写 `cache_ok`；缓存命中分支也会打印，避免「钉定全部可用」把主站已死一起盖住。
+  ④ `verify` 新增代理就绪门：`pidof ciadpi` 为空或端口未 LISTEN 时直接跳过，不判死、不换 IP。此前 `service.sh` 刚拉起、1081 还没转发的那几秒，四域全是 `000@0.0003s`，`verify` 会把 `185.199.109.133` 误换成 Fastly 段的 `151.101.48.133`（该段钉上几十秒就会死）。
+  ⑤ `REL_URL` 更新到 v1.6.7 附件；`tests/30-fault.sh` 补两块：自愈判定真正校验耗时（原来标题写「上限 70 秒」却只看有没有拉起，73s 照样 PASS），等待窗口按 `ST_REVIVE_COOLDOWN + 30` 计算（原来 90 秒短于模块自己的 120 秒复活冷却，连跑会误判「完全失败」）。
 
 - v1.6.7：**修三处会导致「好 IP 被换成坏 IP、坏 IP 永远不换」的缺陷**。
   ① `ip_in_cidrs` 判段失效：`GH_CIDRS` 是多行字符串，直接塞 `awk -v` 会 `newline in string` 报错退出、恒返回「不在网段」，于是所有候选都被当表外 IP 去补 `/32`，动态规则虚高。改为先把换行压成空格。

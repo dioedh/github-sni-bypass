@@ -7,6 +7,8 @@
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+# v1.6.9：探测底层统一走 probe.sh（以前这里自带一份 curl 与 throttle / classify 判定）
+[ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 # v1.3.7：借用 hosts-conf.sh 里的探测状态读写（cache_ok / cooldown_until）
 [ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh"
 
@@ -45,12 +47,7 @@ echo $$ > "$STPID"
 log "哨兵启动 pid=$$ interval=${INTERVAL}s threshold=$THRESHOLD min=${MIN_KBPS}KB/s pincheck=$PINCHECK"
 log "探测目标 $TEST_URL"
 
-probe_url() { # url [超时秒] -> "code size time"
-  to=${2:-20}
-  o=$(su 2000 -c "curl -s -o /dev/null -m $to --max-filesize 400000 -w '%{http_code} %{size_download} %{time_total}' $1" 2>/dev/null)
-  [ -z "$o" ] && o="000 0 0"
-  echo "$o"
-}
+probe_url() { pb_curl "$1" "${2:-20}"; }
 
 # v1.4.5：主探测目标（仓库里的 LICENSE）出问题不该让哨兵误报全灭，
 # 主目标不通时用 api.github.com 兜一层，且该轮跳过速率判定（api 的响应本来就小）。
@@ -98,7 +95,7 @@ hosts_ok() {
 # 结果这类失败被当成普通失败处理：不计入限速计数、不触发切法轮换、也不按限速退避。
 # 现在 2.5~7.4s 统一按限速处理，≥7.5s 仍是 TIMEOUT（黑洞/丢包）。
 throttle_like() { # 耗时（秒）
-  awk -v t="$1" 'BEGIN{exit !(t+0 >= 2.5 && t+0 <= 7.4)}'
+  pb_throttle_like "$1"
 }
 
 # v1.5.5：失败类型细分。原来只认「000 + 3 秒耗时」一种，握手阶段被秒断和超时都被
@@ -108,18 +105,7 @@ throttle_like() { # 耗时（秒）
 #   TIMEOUT  000 + ≥7.5s：黑洞/丢包
 #   SLOW     正常码但速率低于 ST_MIN_KBPS
 classify() { # code time rate
-  case "$1" in
-    000)
-      if throttle_like "$2"; then echo THROTTLE
-      elif awk -v t="$2" 'BEGIN{exit !(t+0 >= 7.5)}'; then echo TIMEOUT
-      elif awk -v t="$2" 'BEGIN{exit !(t+0 <= 1.2)}'; then echo RST
-      # 4.2~7.5s 现已并入 THROTTLE，这里只剩理论上不可达的兜底
-      else echo BLACK; fi
-      ;;
-    *)
-      if awk -v r="$3" -v m="$MIN_KBPS" 'BEGIN{exit !(m+0 > 0 && r+0 < m+0)}'; then echo SLOW; else echo OK; fi
-      ;;
-  esac
+  pb_classify "$1" "$2" "$3"
 }
 
 healthy() {
@@ -260,6 +246,36 @@ tick() {
       log "候选池坏名单已攒到 $pbn 条（上限 ${ST_POOLBAD_MAX:-5}），已自动清空，下次发现会重新试这些地址"
     fi
   fi
+  # v1.6.8：github.com 主站单独走短周期（默认 ST_GH_CHECK_EVERY=300s）。它死了四个钉定域
+  # 仍然全绿，pincheck 不会失败，PIN_EVERY 就一直是 1 小时；再配上 ST_STALL_MAX=2，最慢要
+  # 2 小时才换 IP。所以这段必须放在 PIN_EVERY 的 early return 之前，不能挂在它后面。
+  if [ "${GH520:-1}" = "1" ] && [ -f "$MODDIR/gh520.sh" ]; then
+    now_g=$(date +%s)
+    if [ "${GH_NEXT:-0}" -le "$now_g" ] 2>/dev/null; then
+      GH_NEXT=$((now_g + ${ST_GH_CHECK_EVERY:-30}))
+      sh "$MODDIR/gh520.sh" check >> "$LOG" 2>&1 || pin_tighten
+    fi
+  fi
+  # v1.6.10：钉定域（raw / avatars / objects / release-assets）也走独立短周期，默认 600s。
+  # 以前它们只能等 PIN_EVERY（正常 3600s）：一个钉定 IP 死了，页面要挂到 1 小时才有机会被换。
+  # 这里只负责「尽快发现」，换不换由 rotate.sh 的窗口失败率决定（单轮抖动不换）。
+  if [ "${ST_PINCHECK:-1}" = "1" ] && [ -f "$MODDIR/rotate.sh" ]; then
+    now_p=$(date +%s)
+    if [ "${PIN_NEXT:-0}" -le "$now_p" ] 2>/dev/null; then
+      PIN_NEXT=$((now_p + ${ST_PIN_CHECK_EVERY:-600}))
+      pincheck
+    fi
+  fi
+  # v1.6.11：候选池慢爬——每 ST_POOL_TICK 秒测 ST_POOL_BATCH 个种子，环形轮转（一圈 = 种子数/BATCH×TICK）。
+  # 挂在 60s 分片 tick 里，与已有探测共用同一个 radio 活跃窗口，边际耗电接近 0；
+  # 不在 tick 外另起进程，避免沉睡期反复唤醒无线。判死活不判快慢，快慢交给实时竞速。
+  if [ "${ST_POOL_TICK:-0}" -gt 0 ] 2>/dev/null && [ -f "$MODDIR/rotate.sh" ]; then
+    now_pt=$(date +%s)
+    if [ "${PT_NEXT:-0}" -le "$now_pt" ] 2>/dev/null; then
+      PT_NEXT=$((now_pt + ${ST_POOL_TICK:-60}))
+      sh "$MODDIR/rotate.sh" pooltick "${ST_POOL_BATCH:-1}" >> "$LOG" 2>&1
+    fi
+  fi
   [ "$PIN_EVERY" = "0" ] && return 0
   now=$(date +%s)
   [ "$now" -lt "$next_pin" ] 2>/dev/null && return 0
@@ -270,9 +286,11 @@ tick() {
     log "hosts bind 不在了（或标记丢失），重写并重挂"
     ( . "$MODDIR/hosts-conf.sh" 2>/dev/null; write_hosts ) >> "$LOG" 2>&1
   fi
-  pincheck
-  if [ "${GH520:-1}" = "1" ] && [ -f "$MODDIR/gh520.sh" ]; then
-    sh "$MODDIR/gh520.sh" check >> "$LOG" 2>&1
+  # v1.6.10：短周期（ST_PIN_CHECK_EVERY）刚跑过就不在这里重复校验
+  if [ "${PIN_NEXT:-0}" -le "$(date +%s)" ] 2>/dev/null; then
+    pincheck
+  else
+    log "钉定校验已由短周期覆盖（PIN_NEXT 未到期），本次不重复"
   fi
   # v1.4.7：动态 /32 同步挪到 GH520 判断外面。以前 GH520=0 时动态规则丢了没人补，
   # 而 rules_ok 只校验那 15 个静态网段，看不见动态的那几条。
