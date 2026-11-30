@@ -102,7 +102,7 @@ echo "=== MSS clamp（v1.6.5） ==="
 if [ "${ST_MSS:-1}" = "1" ]; then
   mc=$(iptables -t mangle -S OUTPUT 2>/dev/null | grep -c -- 'ghsni-mss')
   if [ "${mc:-0}" -gt 0 ]; then
-    echo "  已挂 $mc 个网段，mss=$(cat /data/adb/ghsni-mss-val 2>/dev/null || echo "${ST_MSS_VAL:-60}")"
+    echo "  已挂 $mc 个网段，mss=$(cat /data/adb/ghsni-mss-val 2>/dev/null || echo "${ST_MSS_VAL:-1024}")"
   else
     echo "  开关开但一条都没挂上（内核/iptables 不支持 TCPMSS，或还没跑过 service.sh）"
   fi
