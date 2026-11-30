@@ -1,7 +1,7 @@
 id=github-sni-bypass
 name=GitHub SNI Bypass (ciadpi)
-version=v1.6.6
-versionCode=48
+version=v1.6.7
+versionCode=49
 author=Delete&
 description=主要功能：① TLS 分片绕开 GitHub 的 SNI 阻断，只接管 GitHub 自己的 IP（15 个静态网段 + 自动补的 /32 动态网段），其余网页完全不受影响；② 分片切法轮换（v1.6.5）：内置 6 套切法（-r 1+s:4 / 1+s:2 / -s / -f / -t / -o 组合），切换前先用临时端口校验 ciadpi 真能接受这组参数，不接受就跳过并记坏名单 24 小时，限频 10 分钟一次、6 小时最多 3 次；③ TCP MSS clamp（v1.6.5 引入，v1.6.6 修正默认值 60→1024）：对 GitHub 网段 443 的 SYN 改写 MSS，让握手在传输层就跨段，可开关、可调值；实测 MSS≤256 会被主域段静默丢包，故默认 1024；④ hosts 钉定（含 SELinux 标签修正），GitHub 域名不再被解析到不可达 IP；⑤ 每 6 小时自动更新 hosts 表（raw.hellogithub.com，无内置快照），github.com 的 IP 采纳前双次校验、运行中自适应复检（正常 1 小时、失败后 5 分钟），失效自动切候选并记忆坏 IP；⑥ 哨兵自检（每分钟巡检进程与规则，挂了就重拉，最短间隔 120s）+ 失败分类（握手秒断 / 限速 / 超时分开处置）+ 冷却退避 + 节点轮换（候选含 Fastly 段兜底且只钉 raw，轮换连续失败时自动发现新候选，按 10/30/60 分钟重试），日志在 /data/adb/ghsni.log；⑦ 只改内存里的 hosts 挂载，不动系统分区，卸载即还原（并清掉切法状态与 MSS 值）；⑧ 钉定分散：多个钉定域尽量落在不同 IP，开机也做一次。
 
