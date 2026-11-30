@@ -132,7 +132,7 @@ fi
 # 只作用于本模块接管的网段，不碰其它网站。规则带 comment 便于精确清理与卸载。
 # v1.6.5 修正：清理必须放在开关判断之外——否则把 ST_MSS 改成 0 后旧规则会一直留着，
 # 用户以为「关了」，实际限制还在。现在不论开关都先清一遍，开着再重建。
-mss_val=${ST_MSS_VAL:-60}
+mss_val=${ST_MSS_VAL:-1024}
 iptables -t mangle -S OUTPUT 2>/dev/null | grep -- 'ghsni-mss' | while read -r line; do
   set -- $line
   shift
