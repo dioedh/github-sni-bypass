@@ -10,7 +10,7 @@
 
 - **只管 GitHub 的流量**。iptables 只把 15 个 GitHub 网段（`config.conf` 的 `GH_CIDRS`）的出站 TCP 443 重定向到本地代理，其他网站的 443 完全不碰。
 - **TLS 分片过阻断**。策略 `-r 1+s:4`，在 ClientHello 的 SNI 位置切出 4 个 TLS 记录，让中间设备拼不出完整 SNI。
-- **hosts 自己写自己挂**。开机把钉定写进 `/data/adb/ghsni-hosts`，bind mount 到 `/system/etc/hosts`，写后 `chcon u:object_r:system_file:s0`。**不向 AdGuardHome 写任何东西，不依赖任何其他模块**。
+- **hosts 自己写自己挂**。开机把钉定写进 `/data/adb/ghsni-hosts`，bind mount 到 `/system/etc/hosts`，写后 `chcon u:object_r:system_file:s0`。
 - **hosts 表自动更新**。每 6 小时拉 `https://raw.hellogithub.com/hosts`（GitHub520 项目发布的实时表），补齐 `api` / `codeload` / `*.githubassets.com` 等主域；自己的钉定优先，同域名不重复写入。
 - **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），之后按自适应节奏复检：正常 1 小时一次，出现失败就收紧到 5 分钟；不通过就按 `GH520_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni-520-bad`，24 小时内直接跳过。
 - **表外的 GitHub IP 也管**。自动表里 release 附件（S3）、`github.blog`、pipelines、fastly CDN 这些域名指向的 IP 不在那 15 个网段里，光靠静态规则等于裸连。`sync` 时把 hosts 里出现、但不在 `GH_CIDRS` 里的 GitHub 域名 IP 自动补成 `/32` 重定向规则（上限 `DYN_MAX=24` 条），hosts 一变就同步，下次重写时按新表增删。
@@ -193,10 +193,11 @@ https://github.com/dioedh/github-sni-bypass/releases
 - `ST_MIN_KBPS` / `ST_PINCHECK` / `ST_PINCHECK_EVERY_OK` / `ST_PINCHECK_EVERY` / `VERIFY_CACHE_TTL`：速率下限（0 = 关闭）、钉定自检开关、正常时的校验间隔（默认 3600 秒）、失败后的校验间隔（默认 300 秒，两项都设 0 = 跟着探测走）、verify 结论复用时长（默认 600 秒，只对手动连续调用有意义）。
 - `ST_REVIVE_COOLDOWN`：进程/规则巡检发现缺失后，两次重拉之间的最短间隔（默认 120 秒，0 = 不冷却）。
 - `ST_FASTLY_IPS`：只允许钉到 `raw` 域的 IP（默认 `151.101.16.133`）。这批 IP 不参与三域分散，避免 `raw` 通了就把 `avatars` / `objects` 也算通。v1.5.6 起 `151.101.*` 整段默认按 Fastly 处理（候选池里发现的 `151.101.48` / `151.101.112` 同样只钉 `raw`），这个名单只用来补充「不在该段、但同样只适合 raw」的 IP。
-- `ST_FASTLY_RAWCANDS` / `ST_FASTLY_TRY_MAX`：raw 专用 Fastly 后备（v1.5.11）。`185.199.108~111.133` 是唯一四个可用地址（实测换尾数一律秒断），四个同时进限速就无从切换；这里默认列 12 个 `151.101.*.133`（2026-11-29 实测全部返真实文件 200），只在 185.199 全灭且非限速态时才启用，一次最多试 `ST_FASTLY_TRY_MAX` 个（默认 4），命中只改 `raw` 一条，`avatars` / `objects` 保持原钉不动。
+- `ST_FASTLY_RAWCANDS` / `ST_FASTLY_TRY_MAX` / `ST_FASTLY_CONFIRM_GAP`：raw 专用 Fastly 后备（v1.5.11）。`185.199.108~111.133` 是唯一四个可用地址（实测换尾数一律秒断），四个同时进限速就无从切换；这里默认列 12 个 `151.101.*.133`（2026-11-29 实测全部返真实文件 200），只在 185.199 全灭且非限速态时才启用，一次最多试 `ST_FASTLY_TRY_MAX` 个（默认 4），命中只改 `raw` 一条，`avatars` / `objects` 保持原钉不动。v1.6.7 起命中前要二次确认（隔 `ST_FASTLY_CONFIRM_GAP` 默认 4 秒再取一次真实文件，两次都 200 才钉）。
 - `ST_DISCOVER` / `ST_DISCOVER_AGE`：候选池动态发现开关（默认 1）、最短发现间隔（默认 21600 秒 = 6 小时）。
 - `ST_POOL_SEEDS` / `ST_POOL_MAX` / `ST_DISCOVER_GAP`：发现用的种子 IP（每个只打一次真实文件端到端、只认 200）、池里最多保留几个发现来的候选（默认 3）、种子之间的间隔秒数（默认 3，调小会更容易触发限速）。探测目标复用 `ST_URL`。
 - `ST_VIAFB_MAX`：兜底连续多少轮就单独给 `raw` 重选钉定，默认 3，设 0 关闭。
+- `ST_STALL_MAX` / `ST_IP_ROTATE_AFTER`（v1.6.7）：前者是「全部 000 且耗时 2.5~7.4s」连续多少轮才不再当限速忍（默认 2）；后者是连续换切法仍不通多少次就判 IP 死、单独 reprobe raw（默认 2）。坏 IP 和链路限速单轮长得一模一样，只能靠轮次区分。
 - `LOG_MAX`：日志上限，默认 204800 字节。超了截到最近 400 行。
 
 改完重启模块或重启手机。
@@ -281,12 +282,15 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 判读方式：`SUB ok=2/2` 正常；`code=000 t≈3.06s` 是限速态，不等于节点坏；汇总里的 `限速态标记=1` 说明本轮出现过限速，重测前先等几分钟。
 
-另有三个脚本专门补「故障路径」，热加载不会自动跑它们：
+另有独立的测试套件 `tests/`（v1.6.7 起，取代此前散落的十几个一次性脚本），四段，热加载不会自动跑它们：
 
-- `sentinel-unit.sh`：从生产 `sentinel.sh` / `rotate.sh` / `dns-sync.sh` / `service.sh` / `hosts-conf.sh` 里抽出函数和代码块做单元测试（现为 159 项），覆盖自适应钉定校验（收紧 / 放宽 / 幂等 / `PIN_FAIL=0` 关闭）、轮换失败退避档位 600/1800/3600、长退避不被 180s 冷却截断、失败分类（握手秒断 / 限速 / 超时 / 慢速各自归类，含 5s / 7s / 7.5s 边界）、Fastly 段只钉 raw（含池里发现来的 `151.101.*`，开机分散也认）、握手参数自适应接线、限速冷却逐级加长与封顶、分散尽量不撞（2 个 IP 时 raw 独占、3 个 IP 时三域各不相同、固定域占掉的 IP 也让开、Fastly 分支不预占 raw）、候选池接线与发现判定（真实文件、只认 200、网段覆盖）、raw 专用 Fastly 后备（列表完整且排除实测 000 的地址、命中只改 raw、不铺 spread、坏名单精确跳过、一次只试上限内的几个、限速超时不误记坏名单）、存活判定用真实内容（raw / avatars 必须 200、objects 仍认 301、301 不再让 raw 判活、补测用 `$d` / `$ip` 而不是拿响应码当域名）。只读、不联网、不改模块文件：`su 2000 -c "sh /data/local/tmp/sentinel-unit.sh /data/local/tmp/modsrc/sentinel.sh /data/local/tmp/modsrc/rotate.sh /data/local/tmp/modsrc/dns-sync.sh /data/local/tmp/modsrc/service.sh /data/local/tmp/modsrc/hosts-conf.sh"`。
-- `desync-unit.sh`：切法轮换与 MSS clamp 的专项测试（现为 28 项），覆盖预设表、`set` 非法预设、状态文件被删后的归一化、`next` 跳过坏名单、限频 600 秒、6 小时上限 3 次（含 `sw` 分多行写入的计数）、坏名单 TTL、**校验被拒**（用 `nc` 占住校验端口 1181，断言返回码 2、原切法不变、名字进坏名单）、MSS 开关链 15→0→15、值可变、卸载脚本静态清理、面板显示。跑完自动还原切法与 MSS 配置：`su -c "sh /data/local/tmp/desync-unit.sh"`。
-- `probe-domains.sh`：候选 × 三个域（raw / avatars / objects）各两轮，验「同一个 IP 对三域都可用」。它自己的探测密度就不低，跑完可能把 `185.199` 段打进限速态，别和 sweep 连着跑。
-- `heal-test.sh`：`kill -9` 掉 ciadpi，量哨兵多久拉回来（期望 ≤ 70 秒；200 秒没恢复就说明自愈有问题），再复检规则 / hosts / 连通：`su -c "sh /data/local/tmp/heal-test.sh"`。
+- `tests/00-static.sh`（49 项）：语法检查、`module.prop` 关键字段、`config.conf` 关键键、新逻辑是否真的进了代码、无硬编码 token、README 合规、卸载脚本清理项、热加载入口是否齐全。纯本地。
+- `tests/10-unit.sh`（39 项）：从生产 `rotate.sh` 里原样 `sed` 抽出函数（不复制实现，改代码这里自动跟上）断言 `throttle_like` 边界（2.4/2.5/5.0/7.4/7.5）、`alive_code`（raw/avatars/release 必须 200、objects 认 301）、`probe_url`、`slow_resp`、`ip_in_cidrs`（含表外识别），外加预设表完整性、MSS 默认值不低于 536、新增参数默认值。
+- `tests/20-live.sh`（21 项）：进程 / 规则 / hosts bind 与标签 / 四域钉定存在性 / 真实通路（`uid 2000`，每项间隔 3 秒防自己打进限速）/ raw 真实字节数 / release 附件首 1KB（只取 1KB 不整包下载）/ DNS 命中。限速态只记 WARN 不记 FAIL。
+- `tests/30-fault.sh`（6 项）：`kill -9` ciadpi 量自愈时间（上限 70 秒）、自愈后规则与 hosts 必须还在、通路恢复、`verify light` 能正常收尾。
+- `tests/run-tests.sh`：总入口，按 00→10→20→30 顺序跑并汇总，`--fast` 跳过实机与故障段。
+
+跑法：`sh /data/local/tmp/tests/run-tests.sh`（先 `adb push tests /data/local/tmp/`）。
 
 ## 相关仓库
 
@@ -297,7 +301,13 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 ## 版本
 
-当前版本 **v1.6.6**（versionCode 48）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+当前版本 **v1.6.7**（versionCode 49）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+
+- v1.6.7：**修三处会导致「好 IP 被换成坏 IP、坏 IP 永远不换」的缺陷**。
+  ① `ip_in_cidrs` 判段失效：`GH_CIDRS` 是多行字符串，直接塞 `awk -v` 会 `newline in string` 报错退出、恒返回「不在网段」，于是所有候选都被当表外 IP 去补 `/32`，动态规则虚高。改为先把换行压成空格。
+  ② release-assets 的 404 被当成节点死：`REL_URL` 指向已删除的 v1.5.10 附件，探测必 404 → `verify` 判「死」→ 每删一次旧 Release 就白换一次钉定。现在 404 只标记、不动钉定，并在 `verify` 输出提示；`REL_URL` 同步更新到 v1.6.6 附件。
+  ③ 哨兵只换切法不换 IP：坏 IP 和链路限速在单轮里都是 `000 @2.5~7.4s`，旧逻辑只轮换切法，治不了死掉的 IP（实测 raw 能连续 6/6 全 000 挂 20 分钟不动）。新增 `ST_IP_ROTATE_AFTER`（默认 2）：连续换几次切法仍不通，判为 IP 已死，单独 `reprobe raw`。
+  另外：Fastly 后备候选改为「二次确认」（`ST_FASTLY_CONFIRM_GAP` 默认 4 秒，两次都 200 才钉）；`rotate.sh` 的 verify/auto 两条限速分支都改成「连续 `ST_STALL_MAX`（默认 2）轮才转判节点坏」。新增配套测试套件 `tests/`（静态 / 单元 / 实机 / 故障注入四段）。
 
 - v1.6.6：**修 MSS clamp 默认值反噬**——v1.6.5 把 `ST_MSS_VAL` 定成 60，真机 A/B 实测（单变量 8 次采样）：删掉该段 mss 规则 `8/8` 通、加回 60 `0/8` 通，抓包为 SYN 重传无回包；阈值扫描 `60/88/120/160/256` 全 `0/4`，`536/1024/1300/1460` 全 `4/4`，临界在 256 与 536 之间。默认改为 `1024`（留一倍余量、仍能切分 ClientHello），`service.sh` / `action.sh` 兜底值与 README 同步；改完热加载后 `github.com` 恢复 200。
 - v1.6.5：①新增**分片切法轮换** `desync.sh`：6 套预设、切换前用临时端口（1181）起一次 ciadpi 校验、不接受就记坏名单 24 小时并保持原切法、自动切换限频 600 秒 / 6 小时 3 次，哨兵在连续限速或换 IP 后复测仍不通时触发；②新增 **MSS clamp**：mangle 表给 15 个网段的外发 SYN 打 `--set-mss 60`（必须带 `--tcp-flags SYN,RST SYN`，否则内核报 Invalid argument）；③限速判定区间由 2.5~4.2 秒放宽到 2.5~7.4 秒（实测有 6 秒慢死，原来落进无处理分支，既不计限速也不触发轮换）；④`desync.sh` 的 `set` / `next` / `auto` 返回码改为透出 `d_switch` 的结果（原来被脚本末尾覆盖成 0，调用方分不清「切成功」和「被校验拒绝」）；⑤`action.sh` 在非交互环境（adb / `su -c`）直接跳过音量键等待返回 3，不再卡住；⑥6 小时切换次数统计改为汇总状态文件里所有 `sw` 行，不再假设只有一行。
