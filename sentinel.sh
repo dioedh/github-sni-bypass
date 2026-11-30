@@ -93,14 +93,18 @@ hosts_ok() {
 }
 
 # 3 秒级 RST 的限速特征（v1.3.7 实测：封禁期间耗时稳定卡在 3.05s 左右）
+# v1.6.5：上界由 4.2s 放宽到 7.4s。实测限速期也会出现 6s 左右的「慢死」（codeload 实测 6.0s），
+# 原来的 4.2~7.5s 区间既不算 THROTTLE 也不算 TIMEOUT（classify 会落进 BLACK，而 tick 里没有 BLACK 分支），
+# 结果这类失败被当成普通失败处理：不计入限速计数、不触发切法轮换、也不按限速退避。
+# 现在 2.5~7.4s 统一按限速处理，≥7.5s 仍是 TIMEOUT（黑洞/丢包）。
 throttle_like() { # 耗时（秒）
-  awk -v t="$1" 'BEGIN{exit !(t+0 >= 2.5 && t+0 <= 4.2)}'
+  awk -v t="$1" 'BEGIN{exit !(t+0 >= 2.5 && t+0 <= 7.4)}'
 }
 
 # v1.5.5：失败类型细分。原来只认「000 + 3 秒耗时」一种，握手阶段被秒断和超时都被
 # 当成普通失败，攒够 3 次就去换节点——可这两类换节点根本治不好，还多打一轮请求。
 #   RST      000 + ≤1.2s：握手阶段即被重置（按名字/链路精确阻断的特征）
-#   THROTTLE 000 + 2.5~4.2s：链路限速，等冷却自己好
+#   THROTTLE 000 + 2.5~7.4s：链路限速/慢死，等冷却自己好
 #   TIMEOUT  000 + ≥7.5s：黑洞/丢包
 #   SLOW     正常码但速率低于 ST_MIN_KBPS
 classify() { # code time rate
@@ -109,6 +113,7 @@ classify() { # code time rate
       if throttle_like "$2"; then echo THROTTLE
       elif awk -v t="$2" 'BEGIN{exit !(t+0 >= 7.5)}'; then echo TIMEOUT
       elif awk -v t="$2" 'BEGIN{exit !(t+0 <= 1.2)}'; then echo RST
+      # 4.2~7.5s 现已并入 THROTTLE，这里只剩理论上不可达的兜底
       else echo BLACK; fi
       ;;
     *)
@@ -141,6 +146,8 @@ restarted=0
 viafb_streak=0
 # v1.5.5：握手阶段即被重置的连续次数（区分瞬时抖动与精确阻断）
 rst_streak=0
+# v1.6.5：连续出现「3 秒级限速特征」的次数（到阈值就换切法）
+thr_streak=0
 # v1.5.5：候选池动态发现的最短间隔（秒）
 DISCOVER_AGE=${ST_DISCOVER_AGE:-21600}
 
@@ -200,6 +207,16 @@ maybe_discover() { # [强制级别]
   log "候选池发现：开始探测种子（距上次 ${last} 共 $((n - last))s）"
   sh "$MODDIR/rotate.sh" discover >> "$LOG" 2>&1
   date +%s > /data/adb/ghsni-disc-at 2>/dev/null
+  return 0
+}
+
+# v1.6.5：切法轮换。链路层如果按「分片形态」指纹化，换 IP 治不好，只能换切法。
+# 冷却/次数限制都在 desync.sh 里面做（GAP 默认 600s、6 小时最多 3 次），这里只管触发。
+desync_auto() { # 原因
+  [ "${ST_DESYNC:-1}" = "1" ] || return 0
+  [ -f "$MODDIR/desync.sh" ] || return 0
+  log "切法轮换：$1"
+  sh "$MODDIR/desync.sh" auto "$1" 2>&1 | sed "s|^|$(date '+%F %T') [ds] |" >> "$LOG"
   return 0
 }
 
@@ -334,6 +351,12 @@ while true; do
   if [ "$code" = "000" ] && throttle_like "$time"; then
     cd=$(cd_set 120)
     log "探测返回 000 且耗时 ${time}s（3 秒级 RST 特征）→ 判为链路限速，进 ${cd}s 冷却，不换节点"
+    # v1.6.5：限速特征连续出现，说明按 IP 换节点（或单一切法）已经压不住，试下一套切法
+    thr_streak=$((thr_streak + 1))
+    if [ "$thr_streak" -ge "${ST_DESYNC_RST:-2}" ]; then
+      desync_auto "连续 ${thr_streak} 次 3 秒级限速特征"
+      [ "$?" = "0" ] && thr_streak=0
+    fi
     # v1.5.3：限速也是一种故障信号，把钉定校验收紧，尽早发现被连带打死的钉定
     pin_tighten
     fails=0
@@ -347,6 +370,8 @@ while true; do
     restarted=0
     # v1.5.5：通了就把「握手秒断」计数清零
     rst_streak=0
+    # v1.6.5：通了说明这套切法能用，限速计数归零
+    thr_streak=0
     if [ "$viafb" = "1" ]; then
       viafb_streak=$((viafb_streak + 1))
       log "主探测目标不通，api.github.com 兜底通过 http=$code，本轮跳过速率判定（连续第 $viafb_streak 次）"
@@ -437,7 +462,10 @@ while true; do
       rot_fails=0
       case "$1" in
         200|204|301|302) : ;;
-        *) long_wait=120; log "轮换成功但复测仍不通，120s 后补测" ;;
+        *)
+          long_wait=120; log "轮换成功但复测仍不通，120s 后补测"
+          # v1.6.5：换了 IP 还不行，方向从「节点」转到「切法」
+          desync_auto "换 IP 后复测仍不通（http=$1）" ;;
       esac
     fi
     fails=0

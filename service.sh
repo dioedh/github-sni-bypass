@@ -2,13 +2,21 @@
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 LOG=/data/adb/ghsni.log
-PIDFILE=/data/local/tmp/ciadpi.pid
+PIDFILE=${GHSNI_TMP:-/data/local/tmp}/ciadpi.pid
 
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 CIPORT=${CIPORT:-1081}
-ARGS=${ARGS:-"-E -i 127.0.0.1 -p $CIPORT -r 1+s:4"}
+ARGS_BASE=${ARGS_BASE:-"-E -i 127.0.0.1"}
+# v1.6.5：分片参数改由 desync.sh 提供（切法轮换）。ST_DESYNC=0 时才用 config 里的整串 ARGS
+if [ "${ST_DESYNC:-1}" = "1" ] && [ -f "$MODDIR/desync.sh" ]; then
+  TAIL=$(sh "$MODDIR/desync.sh" tail 2>/dev/null)
+  [ -z "$TAIL" ] && TAIL="-r 1+s:4"
+  ARGS="$ARGS_BASE -p $CIPORT $TAIL"
+else
+  ARGS=${ARGS:-"$ARGS_BASE -p $CIPORT -r 1+s:4"}
+fi
 
 # v1.5.7：握手参数自适应。ciadpi 自带 -A：检测到 torst / redirect / ssl_err 时就地换 desync
 # 参数（-s / -f / -o 之类轮着试），-u 把试出来的参数按 IP 缓存住，避免每次都重试。
@@ -21,7 +29,7 @@ fi
 # 结果是两头空（日志里表现为「ERROR ciadpi 启动失败」+ 几秒没代理）。
 # v1.5.1：抢锁改成「建目录」——mkdir 是原子的，不会出现两个实例同时看到「没锁」
 # 再把 pid 写进同名文件（给排查和体检看）。.d 目录存在就代表锁被占。
-LOCK=/data/local/tmp/ghsni-svc.lock
+LOCK=${GHSNI_TMP:-/data/local/tmp}/ghsni-svc.lock
 LOCKD="$LOCK.d"
 if ! mkdir "$LOCKD" 2>/dev/null; then
   lp=$(cat "$LOCK" 2>/dev/null)
@@ -117,6 +125,33 @@ if [ -f "$MODDIR/hosts-conf.sh" ]; then
   . "$MODDIR/hosts-conf.sh"
   dyn_apply
   log "iptables: 动态 /32 规则 $(cat /data/adb/ghsni-dyn 2>/dev/null | wc -l) 条"
+fi
+
+# v1.6.5：MSS clamp——把 GitHub 443 的 TCP MSS 压小，让 ClientHello 天生跨多个 TCP 段。
+# 和 TLS 层分片是两层手段，可以叠加；它影响的是「握手包在传输层就被拆开」，
+# 只作用于本模块接管的网段，不碰其它网站。规则带 comment 便于精确清理与卸载。
+# v1.6.5 修正：清理必须放在开关判断之外——否则把 ST_MSS 改成 0 后旧规则会一直留着，
+# 用户以为「关了」，实际限制还在。现在不论开关都先清一遍，开着再重建。
+mss_val=${ST_MSS_VAL:-60}
+iptables -t mangle -S OUTPUT 2>/dev/null | grep -- 'ghsni-mss' | while read -r line; do
+  set -- $line
+  shift
+  iptables -t mangle -D "$@" 2>/dev/null
+done >/dev/null 2>&1
+if [ "${ST_MSS:-1}" = "1" ]; then
+  n_mss=0
+  for c in $GH_CIDRS; do
+    # v1.6.5 修正：TCPMSS 只接受命中 SYN 的规则，缺 --tcp-flags 时内核直接 Invalid argument
+    iptables -t mangle -I OUTPUT 1 -p tcp -d "$c" --dport 443 --tcp-flags SYN,RST SYN -m comment --comment ghsni-mss -j TCPMSS --set-mss "$mss_val" 2>/dev/null && n_mss=$((n_mss + 1))
+  done
+  if [ "$n_mss" -gt 0 ]; then
+    log "mangle: MSS clamp 已挂 $n_mss 个网段（mss=$mss_val）"
+    echo "$mss_val" > /data/adb/ghsni-mss-val 2>/dev/null
+  else
+    log "WARN MSS clamp 一条都没挂上（内核或 iptables 不支持 TCPMSS？已跳过，不影响重定向）"
+  fi
+else
+  log "mangle: MSS clamp 已关闭（并已清掉旧规则）"
 fi
 
 # 后台写 DNS 钉定（只走 hosts，不碰任何其他模块）

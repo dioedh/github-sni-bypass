@@ -1,4 +1,4 @@
-# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.6.4
+# GitHub SNI Bypass (ciadpi) — Magisk 模块 v1.6.5
 
 作者：Delete&
 
@@ -12,6 +12,8 @@
 - **hosts 表自动更新**。每 6 小时拉 `https://raw.hellogithub.com/hosts`（GitHub520 项目发布的实时表），补齐 `api` / `codeload` / `*.githubassets.com` 等主域；自己的钉定优先，同域名不重复写入。
 - **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），之后按自适应节奏复检：正常 1 小时一次，出现失败就收紧到 5 分钟；不通过就按 `GH520_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni-520-bad`，24 小时内直接跳过。
 - **表外的 GitHub IP 也管**。自动表里 release 附件（S3）、`github.blog`、pipelines、fastly CDN 这些域名指向的 IP 不在那 15 个网段里，光靠静态规则等于裸连。`sync` 时把 hosts 里出现、但不在 `GH_CIDRS` 里的 GitHub 域名 IP 自动补成 `/32` 重定向规则（上限 `DYN_MAX=24` 条），hosts 一变就同步，下次重写时按新表增删。
+- **切法不是焊死的**（v1.6.5）。固定 `-r 1+s:4` 的段长和顺序是稳定特征，链路侧按「分片形态」做指纹时换 IP 也没用，所以备了 6 套切法可以轮换，切换前先在临时端口试起一次 ciadpi，起不来就拉黑这条参数（见「分片切法轮换」）。
+- **外发握手改了 MSS**（v1.6.5）。mangle 表给 GitHub 15 个网段的外发 SYN 打 `--set-mss 60`，让第一段更短（见「MSS clamp」）。
 - **哨兵自愈**。进程或规则丢了自动拉起；探测连续失败自动换节点（见下一节）。
 - **两个附带工具**。`gist.sh` 走 API 读写 gist（网页被按 SNI 阻断，打不开）；`clean.sh` 在模块目录被手动删掉后负责收尾。
 
@@ -40,7 +42,7 @@
 
 - 整轮结束前再核对一次代理与规则（和上面的巡检同一套检查，防漏）；
 - 以 `uid 2000` 请求 35KB 的 `LICENSE`，算 KB/s；响应码异常**或**速率低于 `ST_MIN_KBPS`（默认 10）都记一次失败；主目标不通时用 `ST_URL2`（默认 `https://api.github.com/`）兜一层，该轮跳过速率判定；
-- **失败按类型分开处置（v1.5.5）**：`000` + ≤1.2 秒判「握手秒断」（按名字精确阻断的特征，换节点治不好，首次只排 60 秒补偿测、连续两次才进 300 秒冷却）；2.5~4.2 秒判「链路限速」（120 秒冷却）；≥7.5 秒判「超时/黑洞」（300 秒冷却）；其余 `000` 才按普通失败累计。以前这三类混在一起，攒够 3 次就去换节点，白换还多打一轮请求；
+- **失败按类型分开处置（v1.5.5）**：`000` + ≤1.2 秒判「握手秒断」（按名字精确阻断的特征，换节点治不好，首次只排 60 秒补偿测、连续两次才进 300 秒冷却）；2.5~7.4 秒判「链路限速/慢死」（120 秒冷却，连续 `ST_DESYNC_RST` 次还会顺手换一套切法）；≥7.5 秒判「超时/黑洞」（300 秒冷却）；其余 `000` 才按普通失败累计。以前这三类混在一起，攒够 3 次就去换节点，白换还多打一轮请求。**v1.6.5 把上界从 4.2 秒放宽到 7.4 秒**：实测限速期会出现 6 秒左右的慢死，落在 4.2~7.5 之间时原来两头都不判，这类失败既不计入限速计数、也不触发切法轮换；
 - 连续两轮 `rotate.sh auto` 都失败、或距上次候选发现超过 `ST_DISCOVER_AGE`（默认 6 小时），会跑一次 `rotate.sh discover`：按 `ST_POOL_SEEDS` 逐个低密度探测（间隔 `ST_DISCOVER_GAP` 默认 3 秒），可用 IP 落进 `/data/adb/ghsni-pool`，下次启动自动并进候选；种子不在 `GH_CIDRS` 里时先补一条 `/32` 再测、测完撤掉，保证测到的是「过代理」的结果而不是裸连（v1.5.6）；探测目标是真实文件 `ST_URL`、**只认 200**（根路径 301 不算可用）；坏名单只收「≤1.5 秒的干净秒断」，限速 / 超时只是这一轮不行，不会永久拉黑；跑完自己写 `/data/adb/ghsni-disc-at`，避免哨兵紧接着再跑一遍；
 - 兜底连续 `ST_VIAFB_MAX` 轮（默认 3）都是 api 撑着 → 单独给 `raw` 重选钉定（`rotate.sh reprobe`），不让 api 的假象把死掉的 raw 盖住；
 - 连续 `ST_FAILS` 次（默认 3）失败 → **先重拉一次代理**（`GHSNI_FAST=1 sh service.sh`），专治进程在、规则在、转发卡死；重拉后还失败才 `rotate.sh auto` 换节点，10 秒后复测；未到阈值才做 30/120 秒退避；
@@ -57,6 +59,70 @@
 把 `ST_PINCHECK_EVERY_OK` 和 `ST_PINCHECK_EVERY` 都设 0 就退回旧行为（两项校验跟着探测走）。
 
 单实例，pid 在 `/data/local/tmp/ghsni-st.pid`，日志带 `[st]` 前缀。想快速验证就把 `ST_INTERVAL` 改 300。
+
+## 分片切法轮换
+
+**为什么加**：`-r 1+s:4` 切出来的段长、顺序、总长都是固定的。链路侧如果按「分片形态」做指纹，换 IP 一样被限，只有把形态本身换掉才有意义。所以这里准备多套参数轮着试。
+
+**预设表**（`config.conf` 里的 `ST_DESYNC_LIST`，可增删）
+
+| 名字 | 参数 | 说明 |
+|---|---|---|
+| `r4` | `-r 1+s:4` | 默认稳的那套 |
+| `r2` | `-r 1+s:2` | 段更短 |
+| `s1` | `-s 1+s` | 只按 SNI 拆 |
+| `sf` | `-s 1+s -f 1+s -t 8` | 拆 + 乱序 |
+| `rf` | `-r 1+s:4 -f 1+s -t 8` | 拆成记录再乱序 |
+| `sfo` | `-s 1+s -f 1+s -t 8 -o 1+s` | 再加一层偏移 |
+
+**子命令**
+
+```sh
+sh desync.sh show        # 看全部预设 + 当前是哪个
+sh desync.sh tail        # 只输出当前切法的 ciadpi 参数（service.sh 就是用它拼 ARGS）
+sh desync.sh set r2      # 手动切（不受限频）
+sh desync.sh next        # 切到下一个可用的（跳过坏名单）
+sh desync.sh auto 限速   # 自动选，带原因（哨兵调的就是这个，受限频）
+sh desync.sh test        # 逐套起一次 ciadpi，报告哪套可用
+```
+
+**怎么保证切了不会把自己搞死**
+
+切换前先用临时端口（`CIPORT+100`，即 1181）按新参数起一次 ciadpi，**起得来且撑过 2 秒**才算接受。不接受就把这个名字记进坏名单、保持原切法、返回码 2。所以「参数写错导致服务起不来」这件事在切换阶段就被挡住了，不会等到 `service.sh` 重拉才发现。
+
+- 坏名单：`/data/adb/ghsni-desync` 里的 `bad <名字> <时间戳>`，TTL `ST_DESYNC_BAD_TTL`（默认 86400 秒 = 24 小时）
+- 限频：两次自动切换至少隔 `ST_DESYNC_GAP`（默认 600 秒），6 小时内最多切 `ST_DESYNC_MAX`（默认 3 次）。手动 `set` / `next` 不受限频（自己负责）
+- 重拉失败会回滚到原切法
+- 状态文件：`cur`（当前）、`since`（上次切换）、`sw`（切换时间戳列表，用于限频）、`bad`（坏名单）
+
+**谁去触发**：哨兵。出现「`000` + 2.5~7.4 秒」的限速态、连续 `ST_DESYNC_RST`（默认 2）次 → 换一套切法再测；`rotate.sh auto` 换过 IP 后复测仍不通 → 也换一套。
+
+**实测**：本机 6 套参数 ciadpi 全部接受（`desync.sh test` → `可用 6 个，不可用 0 个`）。
+
+**边界，别指望它**：如果链路是按 IP + 端口丢包（本机实测 `github.com` 四个 IP 全部 8 秒超时、ICMP 通但 443 不通），那分片、切法、MSS 都无效——这种情况下模块能做的只有「识别出来、别瞎换」，等封锁自己退。
+
+## MSS clamp
+
+`service.sh` 在 `iptables -t mangle` 里给 `GH_CIDRS` 的 15 个网段加规则，把**外发 SYN** 的 MSS 改成 `ST_MSS_VAL`（默认 60）：
+
+```
+iptables -t mangle -A OUTPUT -d <网段> -p tcp --dport 443 \
+  -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 60
+```
+
+几个踩过的坑，写在代码里了：
+
+- **必须带 `--tcp-flags SYN,RST SYN`**。不带的话内核直接报 `xt_TCPMSS: Only works on TCP SYN packets`，加一条都挂不上；
+- **不能用 `-m tcpmss --mss` 匹配**：本机内核报 `revision 0 not supported`；
+- 本机没有 nft，也没有 `iptables-nft`，所以只走 iptables 老接口。
+
+开关与值：
+
+- `ST_MSS=1` 打开（默认开），`0` 关掉并**撤掉全部规则**（清理逻辑在开关判断之外，改 0 再热加载就立刻归零）；
+- `ST_MSS_VAL` 改值（默认 60），生效后记在 `/data/adb/ghsni-mss-val`；
+- `uninstall.sh` 卸载时按规则注释撤干净，`action.sh` 面板会显示「已挂 N 个网段，mss=X」。
+
+**怎么确认真的生效**：`tcpdump -i any -n 'tcp[tcpflags] & tcp-syn != 0' -v` 抓外发 SYN，看 `options [mss 60,...]`。本机实测 15 条规则全部挂上、抓包确认第一段 SYN 的 MSS 被改写。
 
 ## 实测可用范围
 
@@ -98,13 +164,21 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.5.
 
 ## 更新
 
-`module.prop` 的 `updateJson` 指向本仓库 `main` 分支的 `update.json`；发新版改 `version` / `versionCode`（必须递增）与 `zipUrl`，并在 Releases 里挂上对应 zip，Magisk App 的模块页就会提示更新。
+**本模块不接 Magisk App 的在线检查更新**（`module.prop` 里没有 `updateJson`，所以模块页不会出现“更新”提示，也不会去拉任何远端 JSON）。要更新就自己到项目主页取：
+
+```
+https://github.com/dioedh/github-sni-bypass/releases
+```
+
+下载对应版本的 zip，在 Magisk App 里“从本地安装”覆盖即可，原有配置与状态文件（钉定、520 表、切法、MSS 值）都会保留。面板里 `sh action.sh update` 只会打印上面这个地址的入口。
 
 ## 配置
 
 编辑 `/data/adb/modules/github-sni-bypass/config.conf`：
 
-- `ARGS`：ciadpi 参数，默认 `-r 1+s:4`（稳）。更激进可试 `-s 1+s -f 1+s -t 8`（略快，但高频使用更容易触发临时限速）。
+- `ARGS`：ciadpi 参数。v1.6.5 起它由两段拼成——`ARGS_BASE`（默认 `-E -i 127.0.0.1`，基础开关）+ `desync.sh tail`（当前切法那段，如 `-r 1+s:4`），所以要改切法请用 `desync.sh`，别直接写死 `ARGS`。
+- `ST_DESYNC` / `ST_DESYNC_LIST` / `ST_DESYNC_GAP` / `ST_DESYNC_MAX` / `ST_DESYNC_RST` / `ST_DESYNC_BAD_TTL`：切法轮换开关（默认 1）、预设表、自动切换最短间隔（默认 600 秒）、6 小时上限（默认 3 次）、连续几次限速触发轮换（默认 2）、坏名单 TTL（默认 86400 秒）。
+- `ST_MSS` / `ST_MSS_VAL`：MSS clamp 开关（默认 1）、改写成的值（默认 60）。
 - `ST_ARG_AUTO` / `ST_ARG_AUTO_SPEC` / `ST_ARG_AUTO_MODE` / `ST_ARG_AUTO_T` / `ST_ARG_AUTO_CACHE`：握手参数自适应（v1.5.10）。打开后 `service.sh` 会给 `ARGS` 追加 ciadpi 自带的 `-A t,r,s,n -L 2 -T 5 -u 3600`：检测到 torst / redirect / ssl_err 时就地换 desync 参数（`-s` / `-f` / `-o` 轮着试），试出来的参数按 IP 缓存 1 小时。默认打开；自动试参会多发几个探测请求，不确定时改 `0`。
 - `GH_CIDRS`：需要重定向的网段，默认 15 段。自动表里若出现不属于这 15 段的 IP，那条域名就用不上模块的分片。
 - `PIN_LIST`：初始钉定表。首次启动生成 `/data/adb/ghsni-pins` 后以状态文件为准；改了想生效先删状态文件。
@@ -129,8 +203,14 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.5.
 # 状态（对应 Magisk App 里模块的“操作”按钮）
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/action.sh"
 
-# 音量键快捷：音量+ 打开 https://github.com/dioedh?tab=repositories、音量- 只打印链接（只受 ST_KEYS 开关控制，等按键不限时）
+# 音量键快捷：音量+ 打开 https://github.com/dioedh?tab=repositories、音量- 只打印链接（受 ST_KEYS 开关控制；终端里等按键不限时，非交互环境如 adb / su -c 直接跳过并返回 3，不会卡住）
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/action.sh keys"
+
+# 分片切法：看全部 / 切下一个 / 指定一套 / 逐套体检
+adb shell su -c "sh /data/adb/modules/github-sni-bypass/desync.sh show"
+adb shell su -c "sh /data/adb/modules/github-sni-bypass/desync.sh next"
+adb shell su -c "sh /data/adb/modules/github-sni-bypass/desync.sh set r2"
+adb shell su -c "sh /data/adb/modules/github-sni-bypass/desync.sh test"
 
 # 节点被封时自动挑一个能用的并重写钉定
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh auto"
@@ -170,6 +250,7 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 - 改完 `config.conf`（含哨兵参数）需重启模块或重启手机才生效。
 - **别用 `rm -rf /data/adb/modules/github-sni-bypass` 卸载**：那样 `uninstall.sh` 不执行，进程和 iptables 规则会留下。真发生了就跑 `clean.sh`，再重启。
 - **别手动改 `/system/etc/hosts`**：它是 bind mount，文件级覆盖，重启后被重写。要加条目写进 `/data/adb/ghsni-hosts-base`，或把 `HOSTS_PIN` 设 0。
+- 切法轮换和 MSS clamp 都只改「本机发出去的流量形态」。如果链路侧是按 IP + 端口丢包（实测 `github.com` 四 IP 全 8 秒超时、ICMP 通 443 不通），这两项都救不了，只能等封锁自己退。
 - 探测用的是 `su 2000 -c`，这是 Magisk 的语法；KernelSU / APatch 下大概率失效。
 - 没有 IPv6 处理，也没法排除单个应用（全局生效）。
 
@@ -181,7 +262,7 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 & "C:\Users\83845\ghsni-hotload\hotload.ps1"
 ```
 
-无参时按顺序做：选源（源码优先，没有再退到目录里最新的 zip）→ 推 14 个文件到 `/data/local/tmp/modsrc` → 停哨兵、按需停代理、`cmp` 只替换变化的文件 → 跑 `service.sh` → 体检 → 网络 sweep。中途失败会自动回滚到 `/data/local/tmp/ghsni-backup-*` 并把代理恢复起来。
+无参时按顺序做：选源（源码优先，没有再退到目录里最新的 zip）→ 推 16 个文件到 `/data/local/tmp/modsrc` → 停哨兵、按需停代理、`cmp` 只替换变化的文件 → 跑 `service.sh` → 体检 → 网络 sweep。中途失败会自动回滚到 `/data/local/tmp/ghsni-backup-*` 并把代理恢复起来。
 
 常用参数：
 
@@ -198,7 +279,8 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 另有三个脚本专门补「故障路径」，热加载不会自动跑它们：
 
-- `sentinel-unit.sh`：从生产 `sentinel.sh` / `rotate.sh` / `dns-sync.sh` / `service.sh` / `hosts-conf.sh` 里抽出函数和代码块做单元测试（115 项），覆盖自适应钉定校验（收紧 / 放宽 / 幂等 / `PIN_FAIL=0` 关闭）、轮换失败退避档位 600/1800/3600、长退避不被 180s 冷却截断、失败分类（握手秒断 / 限速 / 超时 / 慢速各自归类）、Fastly 段只钉 raw（含池里发现来的 `151.101.*`，开机分散也认）、握手参数自适应接线、限速冷却逐级加长与封顶、分散尽量不撞（2 个 IP 时 raw 独占、3 个 IP 时三域各不相同、固定域占掉的 IP 也让开、Fastly 分支不预占 raw）、候选池接线与发现判定（真实文件、只认 200、网段覆盖）、raw 专用 Fastly 后备（列表完整且排除实测 000 的地址、命中只改 raw、不铺 spread、坏名单精确跳过、一次只试上限内的几个、限速超时不误记坏名单）、存活判定用真实内容（raw / avatars 必须 200、objects 仍认 301、301 不再让 raw 判活、补测用 `$d` / `$ip` 而不是拿响应码当域名）。只读、不联网、不改模块文件：`su 2000 -c "sh /data/local/tmp/sentinel-unit.sh /data/local/tmp/modsrc/sentinel.sh /data/local/tmp/modsrc/rotate.sh /data/local/tmp/modsrc/dns-sync.sh /data/local/tmp/modsrc/service.sh /data/local/tmp/modsrc/hosts-conf.sh"`。
+- `sentinel-unit.sh`：从生产 `sentinel.sh` / `rotate.sh` / `dns-sync.sh` / `service.sh` / `hosts-conf.sh` 里抽出函数和代码块做单元测试（现为 159 项），覆盖自适应钉定校验（收紧 / 放宽 / 幂等 / `PIN_FAIL=0` 关闭）、轮换失败退避档位 600/1800/3600、长退避不被 180s 冷却截断、失败分类（握手秒断 / 限速 / 超时 / 慢速各自归类，含 5s / 7s / 7.5s 边界）、Fastly 段只钉 raw（含池里发现来的 `151.101.*`，开机分散也认）、握手参数自适应接线、限速冷却逐级加长与封顶、分散尽量不撞（2 个 IP 时 raw 独占、3 个 IP 时三域各不相同、固定域占掉的 IP 也让开、Fastly 分支不预占 raw）、候选池接线与发现判定（真实文件、只认 200、网段覆盖）、raw 专用 Fastly 后备（列表完整且排除实测 000 的地址、命中只改 raw、不铺 spread、坏名单精确跳过、一次只试上限内的几个、限速超时不误记坏名单）、存活判定用真实内容（raw / avatars 必须 200、objects 仍认 301、301 不再让 raw 判活、补测用 `$d` / `$ip` 而不是拿响应码当域名）。只读、不联网、不改模块文件：`su 2000 -c "sh /data/local/tmp/sentinel-unit.sh /data/local/tmp/modsrc/sentinel.sh /data/local/tmp/modsrc/rotate.sh /data/local/tmp/modsrc/dns-sync.sh /data/local/tmp/modsrc/service.sh /data/local/tmp/modsrc/hosts-conf.sh"`。
+- `desync-unit.sh`：切法轮换与 MSS clamp 的专项测试（现为 28 项），覆盖预设表、`set` 非法预设、状态文件被删后的归一化、`next` 跳过坏名单、限频 600 秒、6 小时上限 3 次（含 `sw` 分多行写入的计数）、坏名单 TTL、**校验被拒**（用 `nc` 占住校验端口 1181，断言返回码 2、原切法不变、名字进坏名单）、MSS 开关链 15→0→15、值可变、卸载脚本静态清理、面板显示。跑完自动还原切法与 MSS 配置：`su -c "sh /data/local/tmp/desync-unit.sh"`。
 - `probe-domains.sh`：候选 × 三个域（raw / avatars / objects）各两轮，验「同一个 IP 对三域都可用」。它自己的探测密度就不低，跑完可能把 `185.199` 段打进限速态，别和 sweep 连着跑。
 - `heal-test.sh`：`kill -9` 掉 ciadpi，量哨兵多久拉回来（期望 ≤ 70 秒；200 秒没恢复就说明自愈有问题），再复检规则 / hosts / 连通：`su -c "sh /data/local/tmp/heal-test.sh"`。
 
@@ -211,8 +293,9 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 ## 版本
 
-当前版本 **v1.6.4**（versionCode 46）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+当前版本 **v1.6.5**（versionCode 47）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
 
+- v1.6.5：①新增**分片切法轮换** `desync.sh`：6 套预设、切换前用临时端口（1181）起一次 ciadpi 校验、不接受就记坏名单 24 小时并保持原切法、自动切换限频 600 秒 / 6 小时 3 次，哨兵在连续限速或换 IP 后复测仍不通时触发；②新增 **MSS clamp**：mangle 表给 15 个网段的外发 SYN 打 `--set-mss 60`（必须带 `--tcp-flags SYN,RST SYN`，否则内核报 Invalid argument）；③限速判定区间由 2.5~4.2 秒放宽到 2.5~7.4 秒（实测有 6 秒慢死，原来落进无处理分支，既不计限速也不触发轮换）；④`desync.sh` 的 `set` / `next` / `auto` 返回码改为透出 `d_switch` 的结果（原来被脚本末尾覆盖成 0，调用方分不清「切成功」和「被校验拒绝」）；⑤`action.sh` 在非交互环境（adb / `su -c`）直接跳过音量键等待返回 3，不再卡住；⑥6 小时切换次数统计改为汇总状态文件里所有 `sw` 行，不再假设只有一行。
 - v1.6.4：①修 520 表解析：`gh520.sh` 里跳过注释行的正则由 `^\s*#` 改为 `^[[:space:]]*#`——模块运行时走的是 Magisk 自带 busybox awk，不认 `\s`，会让整表解析失败、每轮都退回旧表（实测卡了一整天没更新）；②按键返回码拆开：`2`=开关关、`3`=自动化跳过（`GHSNI_NO_KEY`）、`4`=getevent 不可用/没识别，自动化调用不再误报「getevent 不可用」，也不会再静默弹出浏览器。
   备注：h3/QUIC 与 IPv6 经实测在本机不可用（系统 curl 不支持 http2/http3，也解析不出 AAAA），没有做进模块；出口代理、自建反代这类需要额外汇出的方案同样不在模块职责内。
 

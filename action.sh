@@ -23,6 +23,10 @@ key_wait() {
   keys_on || return 2
   # 自动化调用（热加载体检、ghsni-check、adb 测试）必须带 GHSNI_NO_KEY=1，否则会一直等按键
   [ -n "$GHSNI_NO_KEY" ] && return 3
+  # v1.6.5：非交互环境（adb shell / su -c 里跑、stdin 不是终端）直接按自动化处理。
+  # 以前在 adb 里手动跑 action.sh 会卡在 getevent 无限等待，看起来像模块卡死。
+  # GHSNI_KEY_FORCE=1 是单元测试用的强制入口（测试替身 getevent 时 stdin 一定不是终端）
+  [ -t 0 ] || [ -n "$GHSNI_KEY_FORCE" ] || return 3
   command -v getevent >/dev/null 2>&1 || return 4
   # 不按节点过滤：同一台机的音量+ 会在 event2 / event3 之间飘，写死节点必然时灵时不灵
   _ev=$(getevent -l 2>/dev/null | grep -m1 -E 'KEY_VOLUME(UP|DOWN).*DOWN')
@@ -62,21 +66,11 @@ case "$1" in
     esac
     exit 0 ;;
   update|check-update)
-    UJ=$(sed -n 's/^updateJson=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
-    [ -z "$UJ" ] && { echo "module.prop 里没有 updateJson，无法检查更新"; exit 1; }
-    J=$(su 2000 -c "curl -sS -m 20 -L '$UJ'" 2>/dev/null)
-    if [ -z "$J" ]; then echo "拉取 update.json 失败（网络或源不可用），稍后再试"; exit 1; fi
-    newv=$(printf '%s' "$J" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
-    newc=$(printf '%s' "$J" | sed -n 's/.*"versionCode"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n1)
-    cur=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
-    curc=$(sed -n 's/^versionCode=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
-    echo "当前版本：$cur（versionCode $curc）"
-    echo "线上版本：${newv:-未知}（versionCode ${newc:-未知}）"
-    if [ -n "$newc" ] && [ "$newc" -gt "${curc:-0}" ] 2>/dev/null; then
-      echo "有新版本 $newv：可在 Magisk 模块页更新，或到 $REPO_URL/releases 下载"
-    else
-      echo "已是最新，无需更新"
-    fi
+    # v1.6.5：不再走 Magisk 的在线检查更新（module.prop 里已去掉 updateJson），
+    # 这里只给项目主页，谁要更新自己去取。
+    echo "本模块不做在线检查更新。新版本请到项目主页自己取："
+    echo "  $REPO_URL"
+    echo "  $REPO_URL/releases"
     exit 0 ;;
   clean|cache)
     rm -f /data/adb/ghsni-probe /data/adb/ghsni-520-bad /data/adb/ghsni-pool-bad
@@ -93,6 +87,27 @@ if pidof ciadpi >/dev/null 2>&1; then
   ps -A -o PID,ARGS | awk '$2=="ciadpi"'
 else
   echo "未运行"
+fi
+
+echo "=== 分片切法（v1.6.5） ==="
+if [ "${ST_DESYNC:-1}" = "1" ] && [ -f "$MODDIR/desync.sh" ]; then
+  echo "  当前：$(sh "$MODDIR/desync.sh" tail)（名字 $(cat /data/adb/ghsni-desync 2>/dev/null | awk '$1=="cur"{print $2}')）"
+  echo "  最近切换：$(cat /data/adb/ghsni-desync 2>/dev/null | awk '$1=="sw"{$1="";print}')"
+  echo "  手切：sh desync.sh next / set <名字>；看全部：sh desync.sh show"
+else
+  echo "  已关闭（ST_DESYNC=0），用 config 里的 ARGS"
+fi
+
+echo "=== MSS clamp（v1.6.5） ==="
+if [ "${ST_MSS:-1}" = "1" ]; then
+  mc=$(iptables -t mangle -S OUTPUT 2>/dev/null | grep -c -- 'ghsni-mss')
+  if [ "${mc:-0}" -gt 0 ]; then
+    echo "  已挂 $mc 个网段，mss=$(cat /data/adb/ghsni-mss-val 2>/dev/null || echo "${ST_MSS_VAL:-60}")"
+  else
+    echo "  开关开但一条都没挂上（内核/iptables 不支持 TCPMSS，或还没跑过 service.sh）"
+  fi
+else
+  echo "  已关闭（ST_MSS=0）"
 fi
 
 echo "=== 重定向规则（GitHub 网段 + 动态 /32） ==="

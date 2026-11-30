@@ -169,7 +169,9 @@ do_check() {
 # 每次 sync 后随机抽 N 条（默认 6）打一次真实请求：失败的条目从表里剔除并记 24h 坏名单，
 # 避免「表里写了个死 IP」长期占着一条 hosts 记录。抽样而不是全测，是为了不把 39 条请求一次打出去。
 probe_dom() { # domain ip -> 0 可用
-  su 2000 -c "curl -s -o /dev/null -m ${GH520_SAMPLE_T:-6} -w '%{http_code}' --resolve $1:443:$2 https://$1/" 2>/dev/null | grep -qE '^(200|301|302|404)$'
+  # v1.6.5：401/403 也算「服务器活着」——cloud.githubusercontent.com 回 403 AccessDenied、
+  # central.github.com 回 401，都是 TLS 与 HTTP 正常、只是要鉴权，以前被判失败会误删正常条目
+  su 2000 -c "curl -s -o /dev/null -m ${GH520_SAMPLE_T:-6} -w '%{http_code}' --resolve $1:443:$2 https://$1/" 2>/dev/null | grep -qE '^(200|301|302|401|403|404)$'
 }
 
 sample_check() { # 就地在 $RAW.pins 上剔除实测失败的条目

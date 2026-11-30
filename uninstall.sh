@@ -33,6 +33,14 @@ while :; do
 done
 while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
 
+# v1.6.5：撤掉 MSS clamp 的 mangle 规则（按 comment 精确删，不动别的模块）
+n_mss=0
+iptables -t mangle -S OUTPUT 2>/dev/null | grep -- 'ghsni-mss' | while read -r line; do
+  set -- $line
+  shift
+  iptables -t mangle -D "$@" 2>/dev/null
+done
+
 # hosts 钉定：先解除 bind，再清生成的文件（不清的话下次装会以旧状态为准）
 # 只卸「绑的是我们自己的文件」那一层，别误卸系统自带的 /system/etc/hosts 挂载点
 a=$(stat -c '%d:%i' /system/etc/hosts 2>/dev/null)
@@ -41,6 +49,8 @@ if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
   umount /system/etc/hosts 2>/dev/null
 fi
 rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new
+# v1.6.5：切法状态与 MSS 值也要清——留着会让重装后沿用旧 cur / 旧坏名单
+rm -f /data/adb/ghsni-desync /data/adb/ghsni-mss-val
 
 rm -f /data/local/tmp/ghsni-svc.lock
 rm -rf /data/local/tmp/ghsni-svc.lock.d
