@@ -100,8 +100,9 @@ var CMD_PROBE = PRE + [
   '  ( su 2000 -c "curl -s -o /dev/null -w \\"P=$h|%{http_code} %{time_total}\\n\\" --max-time 6 https://$h/" > $D/ghp_$i 2>/dev/null ) &',
   'done',
   'wait',
-  'cat $D/ghp_1 $D/ghp_2 $D/ghp_3 $D/ghp_4 2>/dev/null | tr "\\n" ";"',
-  'rm -f $D/ghp_*'
+  'R=$(cat $D/ghp_1 $D/ghp_2 $D/ghp_3 $D/ghp_4 2>/dev/null | tr "\\n" ";")',
+  'rm -f $D/ghp_*',
+  'echo "$R"'
 ].join('\n');
 
 var LABEL = {
@@ -314,15 +315,25 @@ async function loadProbe() {
   });
 }
 
+// 同步 exec 会占死主线程，必须先让浏览器把「检测中…」画出来，否则点击看起来毫无反应
+function nextFrame() {
+  return new Promise(function (resolve) {
+    requestAnimationFrame(function () { setTimeout(resolve, 30); });
+  });
+}
+
 async function refresh() {
   var btn = document.getElementById('btn');
   var msg = document.getElementById('msg');
   btn.disabled = true;
   btn.textContent = '检测中…';
   msg.className = 'msg';
+  msg.textContent = '';
   fillDiag('');
+  await nextFrame();
   try {
     await loadState();
+    await nextFrame();
     await loadProbe();
   } catch (e) {
     msg.textContent = '读取失败：' + (e && e.message ? e.message : String(e));

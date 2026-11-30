@@ -1,6 +1,6 @@
 {
-  "changelog": "v2.0.0：① api.github.com 改为独立钉定。实测 185.199 段与 151.101（Fastly）对 api 返 404（HTML 错误页），140.82 段里 .3/.4 会 301 重定向回 github.com 主站，只有少数边缘真服务 api。现在 api 有自己的候选表 API_CANDS，用 /rate_limit 校验且只认 200，失败时单独重选，不触发全局换节点，也不会被 185.199 的分散铺过去。② KSU WebUI 状态面板回归：只读显示版本、代理/哨兵进程、443 规则数、hosts 行数、候选游标与池数量，以及 github/raw/api/avatars 四域实时连通与延迟，带刷新按钮。③ 修复速率判定绕过豁免：api 的 /rate_limit 只有约 680 字节，原逻辑按 10KB/s 判会把它误判成「太慢」，导致三个 200 的候选全被丢弃。④ 修复 hosts 改写日志的变量污染：回显的 IP 会被其他域的值覆盖（写进 hosts 的是对的，日志骗人）。",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v2.0.0/github-sni-bypass-v2.0.0.zip",
-  "versionCode": 55,
-  "version": "v2.0.0"
+  "changelog": "v2.0.1：① 修复 WebUI 状态面板四域连通永远为空。探测命令最后一步是清理临时文件（无输出），而宿主 exec 只回传输出的最后一行，页面恒拿到空字符串、四域只显示「没拿到探测结果」。现改为先把结果存入变量、再清理、最后 echo，既拿到四域数据也不留残留。② 修复点刷新「看起来毫无反应」。宿主 exec 是同步阻塞调用，状态加探测合计占用主线程约 3 秒，期间界面无法重绘，按钮变灰和「检测中…」都画不出来。现改为阻塞前先渲染一帧，状态块先上屏，再做四域探测，点击后能立刻看到按钮进入检测态。",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v2.0.1/github-sni-bypass-v2.0.1.zip",
+  "versionCode": 56,
+  "version": "v2.0.1"
 }
