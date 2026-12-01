@@ -1,6 +1,6 @@
 {
-  "changelog": "v2.0.2：① 修复 release-assets 域探测目标过期。config.conf 里的 REL_URL 一直停在 v1.6.7，而发版后附件路径会变；旧 release 一旦被删，这一域会被判 404 并误报「节点坏」。现改为跟随当前版本。② 收窄模块介绍。原描述 169 字、超出 root 管理器一屏，现压到 5 行 139 字，只保留功能点。",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v2.0.2/github-sni-bypass-v2.0.2.zip",
-  "versionCode": 57,
-  "version": "v2.0.2"
+  "changelog": "v2.1.1：清理重构后遗留的未调用函数。删除 probe_gh、ip_in_cidrs、hosts_set_all、pinwin_drop 四个早被 pb_* 与 hosts_set_spread/one 取代的空壳，净减约 45 行，行为不变。",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v2.1.1/github-sni-bypass-v2.1.1.zip",
+  "versionCode": 59,
+  "version": "v2.1.1"
 }

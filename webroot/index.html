@@ -62,6 +62,8 @@
     <div class="item"><span>hosts 行数</span><b id="hosts">—</b></div>
     <div class="item"><span>候选游标</span><b id="pool">—</b></div>
     <div class="item"><span>候选池</span><b id="pooln">—</b></div>
+    <div class="item"><span>自动表源</span><b id="upsrc">—</b></div>
+    <div class="item"><span>表年龄</span><b id="upage">—</b></div>
   </div>
 
   <div class="sec">四域连通（uid 2000，走模块代理）</div>
@@ -87,7 +89,12 @@ var CMD_STATE = PRE + [
   'h=$(grep -c . /system/etc/hosts 2>/dev/null)',
   'po=$(cat /data/adb/ghsni-pool-idx 2>/dev/null)',
   'pn=$(grep -c . /data/adb/ghsni-pool 2>/dev/null)',
-  'echo "VER=$v;CODE=$c;PID=$p;ST=$s;RULES=$r;HOSTS=$h;POOL=$po;POOLN=$pn"'
+  'up=$(cat /data/adb/ghsni-520-src 2>/dev/null)',
+  'case "$up" in *gitlab*) us=gitlab ;; *hellogithub*) us=hellogithub ;; "") us=none ;; *) us=other ;; esac',
+  'a=$(cat /data/adb/ghsni-520-stamp 2>/dev/null)',
+  'ua=-',
+  'if [ -n "$a" ]; then ua=$(( ( $(date +%s) - a ) / 60 )); fi',
+  'echo "VER=$v;CODE=$c;PID=$p;ST=$s;RULES=$r;HOSTS=$h;POOL=$po;POOLN=$pn;UPSRC=$us;UPAGE=$ua"'
 ].join('\n');
 
 // 四域并发探测：单次 exec 是同步阻塞的，串行最坏要 4×超时，改后台并发 + wait
@@ -278,6 +285,16 @@ async function loadState() {
   setText('hosts', (o.HOSTS || '0') + ' 行');
   setText('pool', (o.POOL || '0') + ' / ' + (o.POOLN || '?'));
   setText('pooln', (o.POOLN || '0') + ' 个');
+  // 自动表：源名与上次同步时间。表超过 GH520_MAX_AGE（120 分钟）还没换新，说明多轮同步都失败
+  var SRC = { hellogithub: 'hellogithub', gitlab: 'gitlab 镜像', other: '第三方表' };
+  var u = o.UPSRC || 'none';
+  setText('upsrc', u === 'none' ? '未同步' : (SRC[u] || u), u === 'none' ? 'bad' : '');
+  if (!o.UPAGE || o.UPAGE === '-') {
+    setText('upage', '未同步', 'bad');
+  } else {
+    var m = Number(o.UPAGE);
+    setText('upage', m >= 120 ? Math.floor(m / 60) + ' 小时' : m + ' 分钟', m >= 120 ? 'bad' : '');
+  }
 }
 
 async function loadProbe() {

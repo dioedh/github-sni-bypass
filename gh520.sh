@@ -25,6 +25,10 @@ MODDIR=${0%/*}
 [ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh"
 
 URL=${GH520_URL:-https://raw.hellogithub.com/hosts}
+# v2.0.3：数据源改成候选池。原来只认 GH520_URL 单源，主力源 403/超时（实测偶发连续 000）
+# 时哨兵只能一直吃旧表，表里的死 IP 无人纠正。现在按 GH520_URLS 顺序试，第一个拿到有效表的就用。
+URLS=${GH520_URLS:-$URL}
+SRCN=/data/adb/ghsni-520-src
 STAMP=/data/adb/ghsni-520-stamp
 BAD=/data/adb/ghsni-520-bad
 MAXAGE=${GH520_MAX_AGE:-7200}
@@ -58,12 +62,34 @@ gh_lock() {
 gh_unlock() { rm -f "$PG_LOCK"; rmdir "$PG_LOCKD" 2>/dev/null; }
 
 # 拉取：必须用 uid 2000（root 命中 uid0 RETURN 绕开重定向，直连会被 SNI 阻断）
-fetch() {
-  su 2000 -c "curl -s -m 25 -L '$URL'" 2>/dev/null > "$RAW"
+# v2.0.3：单源拉取抽成 fetch_one，外面套候选池轮询
+fetch_one() { # url -> 0 = 拿到可解析的表（内容已写入 $RAW）
+  su 2000 -c "curl -s -m 25 -L '$1'" 2>/dev/null > "$RAW"
   [ -s "$RAW" ] || return 1
-  # 至少要有几条 GitHub 域名，否则当作失败（防止把错误页写进 hosts）
-  grep -c 'github' "$RAW" >/dev/null 2>&1 || return 1
+  # 至少 3 条「IP + github 域名」才认。旧写法只 grep -c 且忽略返回值，403 页/半截响应也能过
+  n=$(awk 'NF >= 2 && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && tolower($0) ~ /github/ {c++} END {print c + 0}' "$RAW" 2>/dev/null)
+  [ "${n:-0}" -ge 3 ] || return 1
   return 0
+}
+
+fetch() {
+  _tried=0
+  for _u in $URLS; do
+    _tried=$((_tried + 1))
+    if fetch_one "$_u"; then
+      printf '%s\n' "$_u" > "$SRCN" 2>/dev/null
+      log "拉取成功：$_u（$(wc -l < "$RAW") 行）"
+      return 0
+    fi
+    log "拉取失败（空响应或解析不出条目），换下一个源：$_u"
+  done
+  log "候选池 $_tried 个源全部失败，保留旧表"
+  return 1
+}
+
+# 当前生效的源（show / 日志用）
+src_name() {
+  if [ -s "$SRCN" ]; then cat "$SRCN"; else echo "$URL"; fi
 }
 
 # 「IP 域名」→「域名 IP」，只保留 GitHub 相关域名，跳过 0.0.0.0 / 127.0.0.1
@@ -88,11 +114,6 @@ probe_gh_info() { # ip -> 输出 "code time"（旧调用方要的两列，这里
   set -- $(pb_one github.com "$1" 10)
   [ -z "$1" ] && set -- 000 0 0
   echo "$1 $3"
-}
-
-probe_gh() { # ip -> 0 可用
-  set -- $(pb_one github.com "$1" 10)
-  pb_code_ok github.com "$1"
 }
 
 # v1.6.1：github.com 只该落在 GitHub 主站段。实测出现过表里给出 13.107.42.16
@@ -469,7 +490,7 @@ do_sync() {
   date +%s > "$STAMP"
   rm -f "$RAW"
   write_hosts
-  log "已更新 $n 条自动表记录（源 raw.hellogithub.com，hosts 已重写）"
+  log "已更新 $n 条自动表记录（源 $(src_name)，hosts 已重写）"
 }
 
 do_maybe() {
@@ -494,7 +515,8 @@ case "$1" in
   show)
     if [ -f "$STATE520" ]; then
       echo "最后更新：$(date -d "@$(cat "$STAMP" 2>/dev/null)" '+%F %T' 2>/dev/null || cat "$STAMP" 2>/dev/null)"
-      echo "源：$URL"
+      echo "当前源：$(src_name)"
+      echo "候选池：$URLS"
       sed 's/^/  /' "$STATE520"
     else
       echo "还没有自动表数据，跑 sh gh520.sh sync"

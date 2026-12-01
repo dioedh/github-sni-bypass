@@ -65,10 +65,6 @@ pinwin() { # 域名 1|0 -> 输出窗口内失败数
   fi
   printf '%s' "$_w" | tr -cd '0' | wc -c | tr -d ' '
 }
-pinwin_drop() { # 域名：换节点成功后清掉该域窗口
-  [ -f "$PINWIN" ] || return 0
-  awk -v d="$1" '$1 != d {print}' "$PINWIN" > "$PINWIN.t" 2>/dev/null && mv "$PINWIN.t" "$PINWIN"
-}
 pin_avoid() { # ip -> 0 = 命中钉定规避名单（PIN_AVOID）
   case " ${PIN_AVOID:-} " in *" $1 "*) return 0 ;; esac
   return 1
@@ -152,28 +148,6 @@ e2e_file() { # url ip -> 输出 "响应码 耗时 字节数"
   out=$(su 2000 -c "curl -s -o /dev/null -m 8 --resolve $d:443:$2 -w '%{http_code} %{time_total} %{size_download}' $1" 2>/dev/null)
   [ -z "$out" ] && out="000 0 0"
   echo "$out"
-}
-
-# IP 是否已被 GH_CIDRS 覆盖（覆盖了才有重定向规则，测出来才代表过代理的结果）
-ip_in_cidrs() { # ip
-  # v1.6.7：GH_CIDRS 是多行字符串，直接丢进 awk -v 会被 mawk/busybox awk 判成
-  # 「newline in string」直接报错退出（返回码 2），于是所有 IP 都被当成「表外」。
-  # 先把换行压成空格，再交给 awk。
-  cidrs=$(printf '%s' "$GH_CIDRS" | tr '\n' ' ')
-  awk -v ip="$1" -v cidrs="$cidrs" 'BEGIN{
-    if (ip !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) exit 1
-    n = split(cidrs, L, /[ \n\t]+/); v = ip2int(ip)
-    for (i = 1; i <= n; i++) {
-      c = L[i]; if (c == "") continue
-      if (index(c, "/") > 0) { split(c, p, "/"); cn = p[1]; cb = p[2] + 0 }
-      else { cn = c; cb = 32 }
-      dv = 2 ^ (32 - cb)
-      if (int(v / dv) == int(ip2int(cn) / dv)) exit 0
-    }
-    exit 1
-  }
-    function ip2int(s, a) { split(s, a, "."); return (a[1]*256 + a[2])*65536 + a[3]*256 + a[4] }
-  '
 }
 
 # 保证候选 IP 有重定向规则：返回 0=这次补的（测完失败要撤），1=本来就有，2=补失败

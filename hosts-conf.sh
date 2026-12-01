@@ -338,32 +338,6 @@ pr_cache_age() {
   echo $((now - e))
 }
 
-# 全部域名指向同一个 IP（换节点用）；PIN_FIXED_DOMAINS 里的主域保持自己的 IP 不动
-hosts_set_all() { # ip
-  [ -z "$1" ] && return 1
-  state_init
-  : > "$STATE.new"
-  while read -r d _; do
-    [ -z "$d" ] && continue
-    # v1.7.2：api 不跟其他域统一换 IP——185.199/Fastly 段对 api 返 404，只有独立候选才对
-    if [ "$d" = "api.github.com" ]; then
-      echo "$d $(pr_get_fixed "$d")" >> "$STATE.new"
-      continue
-    fi
-    fixed=0
-    for f in $PIN_FIXED_DOMAINS; do
-      [ "$d" = "$f" ] && fixed=1
-    done
-    if [ "$fixed" = "1" ]; then
-      echo "$d $(pr_get_fixed "$d")" >> "$STATE.new"
-    else
-      echo "$d $1" >> "$STATE.new"
-    fi
-  done < "$STATE"
-  mv "$STATE.new" "$STATE"
-  write_hosts
-}
-
 # v1.4.7：把几个域分散到不同 IP（第一个参数是首选，其余按顺序补）。
 # 原来三个域全指向同一个 IP，那个 IP 一抽风，raw/头像/对象三条一起断。
 # v1.5.7：从「按顺序轮」改成「尽量不撞」——先挑没人占的 IP；IP 不够用时（本机实测常年只有
