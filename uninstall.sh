@@ -32,6 +32,8 @@ while :; do
   n_del=$((n_del + 1))
 done
 while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
+# v2.2.1：uid 0 例外已改为放过 53 的形式，卸载时两种规格都要清
+while iptables -t nat -D OUTPUT -p tcp ! --dport 53 -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
 
 # v1.6.5：撤掉 MSS clamp 的 mangle 规则（按 comment 精确删，不动别的模块）
 n_mss=0
@@ -48,7 +50,7 @@ b=$(stat -c '%d:%i' /data/adb/ghsni-hosts 2>/dev/null)
 if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
   umount /system/etc/hosts 2>/dev/null
 fi
-rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new
+rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-acc /data/adb/ghsni-acc-stamp /data/adb/ghsni-acc-bad /data/adb/ghsni-acc-src /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-520-src /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new
 # v1.6.5：切法状态与 MSS 值也要清——留着会让重装后沿用旧 cur / 旧坏名单
 rm -f /data/adb/ghsni-desync /data/adb/ghsni-mss-val
 

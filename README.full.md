@@ -11,9 +11,9 @@
 - **只管 GitHub 的流量**。iptables 只把 15 个 GitHub 网段（`config.conf` 的 `GH_CIDRS`）的出站 TCP 443 重定向到本地代理，其他网站的 443 完全不碰。
 - **TLS 分片过阻断**。策略 `-r 1+s:4`，在 ClientHello 的 SNI 位置切出 4 个 TLS 记录，让中间设备拼不出完整 SNI。
 - **hosts 自己写自己挂**。开机把钉定写进 `/data/adb/ghsni-hosts`，bind mount 到 `/system/etc/hosts`，写后 `chcon u:object_r:system_file:s0`。
-- **hosts 表自动更新**。每 2 小时拉一次自动表，补齐 `api` / `codeload` / `*.githubassets.com` 等主域；自己的钉定优先，同域名不重复写入。数据源是候选池（`GH520_URLS`）：主源 `raw.hellogithub.com/hosts`（GitHub520 实时表），拉不到或内容无效就顺序回落到 `gitlab.com/ineo6/hosts` 的 `next-hosts`（同一项目的 GitLab 镜像），再不行用 `godfather1103/github-hosts` 的第三方表，全挂才保留旧表。后两个的表结构都与主源相同，落表前照样走全量实测过滤。
-- **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），之后按自适应节奏复检：正常 1 小时一次，出现失败就收紧到 5 分钟；不通过就按 `GH520_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni-520-bad`，24 小时内直接跳过。
-- **表外的 GitHub IP 也管**。自动表里 release 附件（S3）、`github.blog`、pipelines、fastly CDN 这些域名指向的 IP 不在那 15 个网段里，光靠静态规则等于裸连。`sync` 时把 hosts 里出现、但不在 `GH_CIDRS` 里的 GitHub 域名 IP 自动补成 `/32` 重定向规则（上限 `DYN_MAX=24` 条），hosts 一变就同步，下次重写时按新表增删。
+- **hosts 表自动更新**。每 2 小时拉一次加速表，补齐 `api` / `codeload` / `*.githubassets.com` 等主域；自己的钉定优先，同域名不重复写入。数据源是候选池（`GHACC_URLS`）：主源 `raw.hellogithub.com/hosts`（GitHub 加速表），拉不到或内容无效就顺序回落到 `gitlab.com/ineo6/hosts` 的 `next-hosts`（同一项目的 GitLab 镜像），再不行用 `godfather1103/github-hosts` 的第三方表，全挂才保留旧表。后两个的表结构都与主源相同，落表前照样走全量实测过滤。
+- **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），之后按自适应节奏复检：正常 1 小时一次，出现失败就收紧到 5 分钟；不通过就按 `GHACC_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni-acc-bad`，24 小时内直接跳过。
+- **表外的 GitHub IP 也管**。加速表里 release 附件（S3）、`github.blog`、pipelines、fastly CDN 这些域名指向的 IP 不在那 15 个网段里，光靠静态规则等于裸连。`sync` 时把 hosts 里出现、但不在 `GH_CIDRS` 里的 GitHub 域名 IP 自动补成 `/32` 重定向规则（上限 `DYN_MAX=24` 条），hosts 一变就同步，下次重写时按新表增删。
 - **切法不是焊死的**。固定的段长和顺序本身就是稳定特征，链路侧按「分片形态」做指纹时换 IP 也没用，所以内置多套切法可轮换，切换前先在临时端口试起一次 ciadpi，起不来就把这条参数拉黑（见「分片切法轮换」）。
 - **外发握手改写 MSS**。mangle 表给 GitHub 各网段的外发 SYN 改写 MSS，让第一段更短、握手跨段，值和开关都在配置里（见「MSS clamp」）。
 - **哨兵自愈**。进程或规则丢了自动拉起；探测连续失败自动换节点（见下一节）。
@@ -25,10 +25,10 @@
 2. `iptables -t nat` 只把 `GH_CIDRS` 里的出站 TCP 443 重定向过来（15 条静态规则），`uid 0` 提前 RETURN，防止代理自己的上游连接死循环；静态网段管不到的 GitHub IP 由动态 `/32` 规则补齐；
 3. ciadpi 拆 TLS 记录，走原本线路发出去；
 4. hosts 先于 DNS 生效，把 `github.com` / `raw` / `api` / `codeload` / `avatars` / `objects` 等钉到实测可用的 IP；
-5. `dns-sync.sh` 负责组装 hosts 并挂载，`gh520.sh` 负责拉取与校验自动表；
+5. `dns-sync.sh` 负责组装 hosts 并挂载，`gh520.sh` 负责拉取与校验加速表；
 6. `sentinel.sh` 定时看住上面所有环节。
 
-关键路径：`/data/adb/ghsni-hosts-base`（原始 hosts 备份）、`/data/adb/ghsni-hosts`（工作副本）、`/data/adb/ghsni-pins`（运行时钉定）、`/data/adb/ghsni-pins-520`（自动表条目）、`/data/adb/ghsni-520-bad`（坏 IP 记录）、`/data/adb/ghsni-probe`（探测缓存与退避）、`/data/adb/ghsni.log`（日志）。
+关键路径：`/data/adb/ghsni-hosts-base`（原始 hosts 备份）、`/data/adb/ghsni-hosts`（工作副本）、`/data/adb/ghsni-pins`（运行时钉定）、`/data/adb/ghsni-acc`（加速表条目）、`/data/adb/ghsni-acc-bad`（坏 IP 记录）、`/data/adb/ghsni-probe`（探测缓存与退避）、`/data/adb/ghsni.log`（日志）。
 
 ## 哨兵
 
@@ -48,14 +48,14 @@
 - 连续两轮 `rotate.sh auto` 都失败、或距上次候选发现超过 `ST_DISCOVER_AGE`（默认 6 小时），会跑一次 `rotate.sh discover`：按 `ST_POOL_SEEDS` 逐个低密度探测（间隔 `ST_DISCOVER_GAP` 默认 3 秒），可用 IP 落进 `/data/adb/ghsni-pool`，下次启动自动并进候选；种子不在 `GH_CIDRS` 里时先补一条 `/32` 再测、测完撤掉，保证测到的是「过代理」的结果而不是裸连（v1.5.6）；探测目标是真实文件 `ST_URL`、**只认 200**（根路径 301 不算可用）；坏名单只收「≤1.5 秒的干净秒断」，限速 / 超时只是这一轮不行，不会永久拉黑；跑完自己写 `/data/adb/ghsni-disc-at`，避免哨兵紧接着再跑一遍；
 - 兜底连续 `ST_VIAFB_MAX` 轮（默认 3）都是 api 撑着 → 单独给 `raw` 重选钉定（`rotate.sh reprobe`），不让 api 的假象把死掉的 raw 盖住；
 - 连续 `ST_FAILS` 次（默认 3）失败 → **先重拉一次代理**（`GHSNI_FAST=1 sh service.sh`），专治进程在、规则在、转发卡死；重拉后还失败才 `rotate.sh auto` 换节点，10 秒后复测；未到阈值才做 30/120 秒退避；
-- 成功时顺带跑一次 `gh520.sh maybe`，判断自动表要不要刷新。
+- 成功时顺带跑一次 `gh520.sh maybe`，判断加速表要不要刷新。
 
 **校验 tick，自适应间隔（正常 `ST_PINCHECK_EVERY_OK` 默认 3600 秒即 1 小时，失败后收紧到 `ST_PINCHECK_EVERY` 默认 300 秒即 5 分钟；开机 45 秒先跑一次）**
 
 - 先查 hosts：bind 还在不在、标记还在不在，不在就重写重挂。`rotate.sh verify` 用的是 `--resolve`、绕过了 hosts，所以这一步必须单独做；
 - `rotate.sh verify light`：只做走代理的端到端判定（3 次 curl），不通就换。手动跑 `verify`（不带 `light`）仍是两层校验。**判死改为 3 次里过 2 次**：第一次就过只花 1 次请求，第一次不过才补测两次，两次都过也算活。单次 3 秒 RST 不再当成死节点。
 - `gh520.sh check`：复检 hosts 里 `github.com` 的 IP 还活不活，不活就切候选并重写 hosts；
-- 重写完顺手 `dyn_apply`，让动态 `/32` 规则跟着新的 hosts 增删（`GH520=0` 时也会跑）；
+- 重写完顺手 `dyn_apply`，让动态 `/32` 规则跟着新的 hosts 增删（`GHACC=0` 时也会跑）；
 - 顺带 `log_rotate`：日志超过 `LOG_MAX`（默认 200KB）就截到最近 400 行。
 
 把 `ST_PINCHECK_EVERY_OK` 和 `ST_PINCHECK_EVERY` 都设 0 就退回旧行为（两项校验跟着探测走）。
@@ -174,7 +174,7 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-v1.5.
 https://github.com/dioedh/github-sni-bypass/releases
 ```
 
-下载对应版本的 zip，在 Magisk App 里“从本地安装”覆盖即可，原有配置与状态文件（钉定、520 表、切法、MSS 值）都会保留。面板里 `sh action.sh update` 只会打印上面这个地址的入口。
+下载对应版本的 zip，在 Magisk App 里“从本地安装”覆盖即可，原有配置与状态文件（钉定、加速表、切法、MSS 值）都会保留。面板里 `sh action.sh update` 只会打印上面这个地址的入口。
 
 ## 配置
 
@@ -184,10 +184,10 @@ https://github.com/dioedh/github-sni-bypass/releases
 - `ST_DESYNC` / `ST_DESYNC_LIST` / `ST_DESYNC_GAP` / `ST_DESYNC_MAX` / `ST_DESYNC_RST` / `ST_DESYNC_BAD_TTL`：切法轮换开关（默认 1）、预设表、自动切换最短间隔（默认 600 秒）、6 小时上限（默认 3 次）、连续几次限速触发轮换（默认 2）、坏名单 TTL（默认 86400 秒）。
 - `ST_MSS` / `ST_MSS_VAL`：MSS clamp 开关（默认 1）、改写成的值（默认 1024，别低于 536）。
 - `ST_ARG_AUTO` / `ST_ARG_AUTO_SPEC` / `ST_ARG_AUTO_MODE` / `ST_ARG_AUTO_T` / `ST_ARG_AUTO_CACHE`：握手参数自适应（v1.5.10）。打开后 `service.sh` 会给 `ARGS` 追加 ciadpi 自带的 `-A t,r,s,n -L 2 -T 5 -u 3600`：检测到 torst / redirect / ssl_err 时就地换 desync 参数（`-s` / `-f` / `-o` 轮着试），试出来的参数按 IP 缓存 1 小时。默认打开；自动试参会多发几个探测请求，不确定时改 `0`。
-- `GH_CIDRS`：需要重定向的网段，默认 15 段。自动表里若出现不属于这 15 段的 IP，那条域名就用不上模块的分片。
+- `GH_CIDRS`：需要重定向的网段，默认 15 段。加速表里若出现不属于这 15 段的 IP，那条域名就用不上模块的分片。
 - `PIN_LIST`：初始钉定表。首次启动生成 `/data/adb/ghsni-pins` 后以状态文件为准；改了想生效先删状态文件。
 - `HOSTS_PIN`：1 = 接管 hosts；0 = 不写 hosts，只靠分片。
-- `GH520` / `GH520_URLS` / `GH520_URL` / `GH520_MAX_AGE` / `GH520_GH_FALLBACK`：自动表开关、数据源候选池（空格分隔，按序回落）、单源兼容项、刷新间隔（默认 7200 秒）、`github.com` 兜底候选。`GH520=0` 关掉自动表，不影响 `PIN_LIST`。
+- `GHACC` / `GHACC_URLS` / `GHACC_URL` / `GHACC_MAX_AGE` / `GHACC_GH_FALLBACK`：加速表开关、数据源候选池（空格分隔，按序回落）、单源兼容项、刷新间隔（默认 7200 秒）、`github.com` 兜底候选。`GHACC=0` 关掉加速表，不影响 `PIN_LIST`。
 - `DYN_RULES` / `DYN_MAX` / `DYN_SUFFIX`：动态 `/32` 规则开关（默认 1）、条数上限（默认 24）、只对这些域名后缀生效（默认 `github githubusercontent githubassets ghcr.io`）。关掉就只保留 15 条静态网段。
 - `ST_INTERVAL` / `ST_FAILS` / `ST_URL` / `ST_URL2`：探测间隔、失败阈值、探测目标、兜底目标。
 - `ST_MIN_KBPS` / `ST_PINCHECK` / `ST_PINCHECK_EVERY_OK` / `ST_PINCHECK_EVERY` / `VERIFY_CACHE_TTL`：速率下限（0 = 关闭）、钉定自检开关、正常时的校验间隔（默认 3600 秒）、失败后的校验间隔（默认 300 秒，两项都设 0 = 跟着探测走）、verify 结论复用时长（默认 600 秒，只对手动连续调用有意义）。
@@ -223,7 +223,7 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh test"
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh verify"
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/rotate.sh set raw.githubusercontent.com 185.199.109.133"
 
-# 自动表：立即拉 / 看内容 / 只校验 github.com
+# 加速表：立即拉 / 看内容 / 只校验 github.com
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/gh520.sh sync"
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/gh520.sh show"
 adb shell su -c "sh /data/adb/modules/github-sni-bypass/gh520.sh check"
@@ -286,17 +286,35 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 - `check.ps1`：总入口，按 S→R→C→U→L→W 顺序执行并汇总。`-Fast` 只跑静态段，`-SkipLive` / `-SkipWeb` 跳过真机段，`-Keep` 保留设备上的临时目录。
 - `[S]` 静态与配置一致性：包清单与 `module.prop` / `update.json` 对齐、版本三段式、`config.conf` 自洽、无 BOM / CRLF、页面 DOM id 双向一致；含死代码扫描（函数定义 vs 调用点、同文件重名、跨文件重名）。
-- `[R]` 历史已现问题回归：`/data/resource-cache` 不被清理脚本触碰、sed 不使用 mksh 不支持的 `\?`、520 落表时 `api.github.com` 保留自己的钉定、`REL_URL` 404 只提示不换钉定、卸载还原 hosts、切法切换前先起临时实例校验、源码不含 token。
+- `[R]` 历史已现问题回归：`/data/resource-cache` 不被清理脚本触碰、sed 不使用 mksh 不支持的 `\?`、加速表落表时 `api.github.com` 保留自己的钉定、`REL_URL` 404 只提示不换钉定、卸载还原 hosts、切法切换前先起临时实例校验、源码不含 token。
 - `[C]` 模块间冲突（只读）：443 重定向规则的归属、1081 端口占用、其它模块是否自建 443 REDIRECT 或 bind 覆盖 `/system/etc/hosts`。
-- `[U]` 逻辑单元：从生产脚本里原样抽函数，断言 `pb_code_ok` / `pb_alive` / `pb_throttle_like` / `pb_classify` / `pb_is_fastly` / `pb_url` / `gh_main_ip` / 自动表解析与拉取阈值 / 数据源标签 / 版本规则。
-- `[L]` 真机连通与延迟：进程与规则、hosts、四域连通、自动表三源可达、临时文件残留与日志。
+- `[U]` 逻辑单元：从生产脚本里原样抽函数，断言 `pb_code_ok` / `pb_alive` / `pb_throttle_like` / `pb_classify` / `pb_is_fastly` / `pb_url` / `gh_main_ip` / 加速表解析与拉取阈值 / 数据源标签 / 版本规则。
+- `[L]` 真机连通与延迟：进程与规则、hosts、四域连通、加速表三源可达、临时文件残留与日志。
 - `[W]` KSU WebUI：把页面里 `CMD_STATE` / `CMD_PROBE` 的命令原样在机上执行，逐字段校验。
 
 跑法：`pwsh -NoProfile -File check.ps1`（电脑本地执行，临时脚本推上去跑完即删）。
 
 ## 版本
 
-当前版本 **v2.1.3**（versionCode 61）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+当前版本 **v2.3.0**（versionCode 77）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+
+- v2.3.0：**新增兜底层 fallback.sh**（按需分流、随时回滚、尽量少改底层）。主路径不变，兜底只处理失效：① `proxy` / `direct` / `off` 三态，代理死了但 443 重定向还挂着时自动摘规则回落纯直连——否则全指到无人监听的端口会秒拒，比不通更糟；② `service.sh` 启动失败也走同一摘除逻辑；③ 哨兵每 60 秒自检，`direct` 态按 `ST_FB_TRY_EVERY`（默认 300 秒）再试拉起；④ WebUI 新增「分流模式」状态与「净空分流 / 恢复分流 / 完全还原」三个按钮，命令行 `sh action.sh fb status|on|off|purge` 同效。
+- v2.2.8：**修复主站有可用 IP 却一直不换**。重启后实测 github.com 持续  00（加速表钉的 20.233.83.145 已被 RST），同一时刻 20.27.177.113 连测 3/3 都是 200/0.4s、140.82.112.3 与 4.237.22.38 也 200。根因在 gh520.sh 的 ix_gh：候选筛选是「规避名单硬跳过 + 24h 坏名单硬跳过」，20.27.177.113 正在 GHACC_GH_AVOID 里、其余候选又都在坏名单，于是「兜底候选全不可用，保留 cur」，主站永远不换。修复：候选改三级兜底（常规 → 规避 → 坏名单重测），规避与坏名单降级为优先级而非永久禁用。两处都改成同一套三级兜底，保证哨兵 120 秒巡检也能选回被降级的活 IP。
+- v2.2.7：**修复资源域被 api 的 IP 顶掉**。热加载后 objects.githubusercontent.com 被钉到 20.205.243.168（api 的地址），实测 http=000 全断，正确值 185.199.109.133 则返 404 正常；同时已钉 IPv6 的 pkg-containers 被冲回 IPv4。根因：hosts_set_spread 把 doauto 的 ALIVE 列表原样当候选，而该列表遍历全部钉定域（含 api），api 的 20.205.x 于是一起被铺给 avatars/objects；分散也不区分 IPv4/IPv6。修复：分散候选只接受 185.199.* 内容段；doauto 选优挡掉非内容段（api 20.205.x、主站 20.233.x/140.82.x）；已钉 IPv6 的域整行原样保留。
+- v2.2.6：**修复 IPv6 段失效不自愈**。实测 Fastly 四个 anycast 段可用性随时间漂移（raw 的 `8000` 段从可通变连续 `000`，`8003` 稳、`8001` 通、`8002` 时通时断）。原 `v6_guard` 对已走 IPv6 的域直接 `continue`，只在 IPv4→IPv6 时选一次段；钉上的段失效后该域一直 `000`，只能等 `rotate` 判死回切 IPv4，在「IPv4 已死只剩 IPv6」时等于通道断掉。新增 `v6_selfheal`：当前段仍活则不动、当前段死了在同域其它候选里重选、全都不通则删钉定回切 IPv4 默认解析并清窗口记录防震荡。
+- v2.2.5：**修复 IPv6 切换被修剪的真实缺陷**。v2.2.4 扩容后实测发现：`v6_guard` 切到 IPv6 后日志报「切换成功」，但 `pins` 查不到、`hosts` 仍是旧 IPv4、实际连接仍走 IPv4。根因是 `state_init` 的修剪白名单只取 `PIN_LIST`（5 个 IPv4 域），`PIN_LIST6` 的域不在白名单，切换写入的行下一次 `state_init` 就被当遗留项删掉。修复为白名单并入 `PIN_LIST6` 域名。五个新增域实测切换后 `pins`／`hosts`／`curl remote_ip` 三处一致为 IPv6，业务正常；`check.ps1` 增加回归检查。
+- v2.2.4：**IPv6 备用通道扩容到 11 个域**。上一版只收了 5 个域，实测与全网取证（5 个公共 DNS 交叉 + 官方 `api.github.com/meta` + kekylin/wzshiming hosts + 设备逐个 curl 实测）确认 GitHub 真实有 AAAA 且能连通的域共 11 个：`raw / avatars / media / user-images / raw.github.com / pkg-containers / resources / docs / github.githubassets`（尾数 154/215，`2606:50c0` 段）、`pages.github.com`（`::153`）、`pipelines.actions.githubusercontent.com`（`2620:1ec:21::16`，Azure 段）。每域给全 8000~8003 四段、探测首个可用即钉——实测 Fastly 各段并非每段每时都通（`raw.github.com`、`docs` 在 8001/8003 挂、8000/8002 通）。已排除 `gist.github.com` 的 `2001::1`（BaiduDNS 污染，实测不通）与 `github.global.ssl.fastly.net` 的 `2a03:2880`（仅 1/5 返回，不通）。同时修正 `pb_code_ok`：`pkg-containers` 根路径恒返 400、`resources` 返 308，原不在白名单会被误判死节点，已补；`v6_try_pool` 探测超时改 10s（每域 4 段，沿用默认 20s 会卡住哨兵 tick）。
+- v2.2.3：**新增 IPv6 双栈备用通道**。先摸清了三道硬约束：本机内核没有 `ip6tables nat` 表，也没有 `ip6table_nat` / `nf_nat_ipv6` 模块可加载，`ciadpi` 的 `-E` 透明模式又读不到 IPv6 的 `SO_ORIGINAL_DST`——实测把 IPv6 包用 mangle MARK + 策略路由投到本地 443、让 ciadpi 接管，连接在 0.3ms 就断。所以 **IPv6 流量永远进不了 ciadpi，也就没有分片保护**，只能当直连备用通道。据此实现：`config.conf` 新增 `PIN_LIST6`（raw / avatars / githubassets / user-images / pkg-containers 五个真有 AAAA 的域，地址都在 `2606:50c0:8000~8003::/112`，尾数 `154` 或 `215`）；`sentinel.sh` 新增 `v6_guard`，每 `ST_V6_EVERY`（600s）检查一次，某域 IPv4 窗口失败达阈值时按候选顺序实测，`pb_alive` 通过才 `hosts_set_one` 切到该 IPv6 地址，候选全不通就保持 IPv4 不动；回切 IPv4 由 `rotate.sh verify` 完成（v6 地址若不可用会被判死并换回 v4 候选），不另写一套逻辑。`probe.sh` 的 `pb_one` / `pb_head` 支持 IPv6：地址含冒号时套方括号并强制 `-6`，否则裸地址被当域名解析失败、一律 000。`hosts_align_groups` 在 avatars 走 IPv6 期间暂停图片组对齐——那 11 个图片域没有 AAAA，把 IPv6 铺过去等于全断。WebUI 新增「IPv6 备用」状态项。实测数据：`::215` 段 4/4 全通（0.8s）；`::154` 段的 8001/8003 可用，8000/8002 常挂；raw / avatars 在 IPv6 上仍有间歇 SNI 阻断（同一地址换 pkg-containers 反而通），所以是"逐条实测、通才钉"，绝不整段写死。
+
+- v2.2.2：**修 check 双重加锁导致空转**。`gh520.sh` 的 `case` 分发层已经对 `sync|maybe|check` 统一 `gh_lock` 并设 `trap` 解锁，而 `do_check()` 函数内部又调了一次 `gh_lock`——第二次必然撞上自己刚建的锁，函数立刻 `return 0`，于是**每一个 check 进程都在第一行空转退出，github.com 复检从未真正执行过**，`|| pin_tighten` 也永远不触发。现场证据：日志每 120 秒一条撞锁，撞锁者 pid 与持锁者 pid 完全相同、启动时刻也相同（同一进程撞自己的锁）。现在 `do_check()` 只调用 `do_check_locked()`，锁完全交给分发层。
+
+- v2.2.1：**修 uid 0 例外规则漏了 DNS 放行**。原规则 `-p tcp -m owner --uid-owner 0 -j RETURN` 是无条件 RETURN 全部 root TCP，一旦占住 nat OUTPUT 链首，root 身份 App 的 TCP DNS（53）就被拦在本链之外，后面的 DNS 过滤规则永远轮不到。改为 `! --dport 53` 形式：代理自身上游连接照样绕过重定向（防死循环），但 53 端口放行。`sentinel.sh` 的 `prio_guard` 判定条件同步从「链首有没有 uid 0」升级为「链首是不是带 `! --dport 53` 的版本」，已装在手机上的旧裸规则会被自动清掉重建；`uninstall.sh` / `clean.sh` 对新旧两种规格都能删干净。
+
+- v2.2.0：**修主站检查「周期比单次耗时还短」**。github.com 不通时，一次 check 要走 HEAD → GET 确证 → 交叉判定 → 换 IP 并发测速，实测 50~60 秒；而 `ST_GH_CHECK_EVERY` 是 30 秒，于是每分钟都会起一个新实例撞上互斥锁、直接 `exit 0`，既不更快，`|| pin_tighten` 也不会触发。周期改为 120 秒（单次的两倍余量）；撞锁日志同时按「持锁 pid + 分钟」去重，同一分钟内只记一条，避免正常互斥把日志刷满。
+
+- v2.1.9：**撞锁日志补上持锁进程身份**。v2.1.8 之后每条互斥日志虽然只剩一行，但只记了 pid，事后没法判断占锁的是谁。现在会一并写入该 pid 的 `/proc/<pid>/cmdline`（截 90 字符），直接从日志就能看出是 `sync`、`check` 还是别的调用；这条日志同时改为只写文件不回显，不再依赖调用方的重定向方式。
+
+- v2.1.8：**修互斥日志重复三遍**。`gh520.sh` 的 `gh_lock()` 里有一条裸 `echo` 和紧随其后的 `log`，两句说的是同一件事；而 `log()` 走 `pb_log`（写文件并回显），四个调用方又把 stdout 重定向进同一个日志文件，于是一次「另一个实例正在跑」被写成三行。现在删掉冗余 `echo`，`service.sh` 与 `sentinel.sh` 的三处调用改为 `>/dev/null 2>>"$LOG"`，stdout 由日志函数自己负责、stderr 仍进日志，每条严格一行；手动跑 `sync|check` 时终端输出照旧。
 
 - v1.6.8：**修「github.com 主站死了没人管」这条盲区**。① `gh520.sh` 的 `do_check` 把 `000 + 2.5~4.2s` 一律判成链路限速、只进冷却不换 IP，而死 IP 的失败形态与限速完全一样（实测 `20.247.166.64` 连续 `000@3.06s`，同域换 `20.205.243.166` 立刻 `200@1.7s`），结果是 hosts 把 github.com 钉死在坏 IP 上、终身不自愈。现在按 `ST_STALL_MAX`（默认 2）连续计数，达阈值转判 IP 已死并走候选，成功即清零。
   ② `sentinel.sh` 里 github.com 的检查原来挂在 `PIN_EVERY`（默认 1 小时）的 early return 后面，四域全绿时 pincheck 不失败、间隔永不收紧，最慢要 2 小时才换 IP。现在提到 tick 开头走独立周期 `ST_GH_CHECK_EVERY`（默认 300 秒），失败即 `pin_tighten`。
@@ -312,7 +330,7 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 - v1.6.6：**修 MSS clamp 默认值反噬**——v1.6.5 把 `ST_MSS_VAL` 定成 60，真机 A/B 实测（单变量 8 次采样）：删掉该段 mss 规则 `8/8` 通、加回 60 `0/8` 通，抓包为 SYN 重传无回包；阈值扫描 `60/88/120/160/256` 全 `0/4`，`536/1024/1300/1460` 全 `4/4`，临界在 256 与 536 之间。默认改为 `1024`（留一倍余量、仍能切分 ClientHello），`service.sh` / `action.sh` 兜底值与 README 同步；改完热加载后 `github.com` 恢复 200。
 - v1.6.5：①新增**分片切法轮换** `desync.sh`：6 套预设、切换前用临时端口（1181）起一次 ciadpi 校验、不接受就记坏名单 24 小时并保持原切法、自动切换限频 600 秒 / 6 小时 3 次，哨兵在连续限速或换 IP 后复测仍不通时触发；②新增 **MSS clamp**：mangle 表给 15 个网段的外发 SYN 打 `--set-mss 60`（必须带 `--tcp-flags SYN,RST SYN`，否则内核报 Invalid argument）；③限速判定区间由 2.5~4.2 秒放宽到 2.5~7.4 秒（实测有 6 秒慢死，原来落进无处理分支，既不计限速也不触发轮换）；④`desync.sh` 的 `set` / `next` / `auto` 返回码改为透出 `d_switch` 的结果（原来被脚本末尾覆盖成 0，调用方分不清「切成功」和「被校验拒绝」）；⑤`action.sh` 在非交互环境（adb / `su -c`）直接跳过音量键等待返回 3，不再卡住；⑥6 小时切换次数统计改为汇总状态文件里所有 `sw` 行，不再假设只有一行。
-- v1.6.4：①修 520 表解析：`gh520.sh` 里跳过注释行的正则由 `^\s*#` 改为 `^[[:space:]]*#`——模块运行时走的是 Magisk 自带 busybox awk，不认 `\s`，会让整表解析失败、每轮都退回旧表（实测卡了一整天没更新）；②按键返回码拆开：`2`=开关关、`3`=自动化跳过（`GHSNI_NO_KEY`）、`4`=getevent 不可用/没识别，自动化调用不再误报「getevent 不可用」，也不会再静默弹出浏览器。
+- v1.6.4：①修加速表解析：`gh520.sh` 里跳过注释行的正则由 `^\s*#` 改为 `^[[:space:]]*#`——模块运行时走的是 Magisk 自带 busybox awk，不认 `\s`，会让整表解析失败、每轮都退回旧表（实测卡了一整天没更新）；②按键返回码拆开：`2`=开关关、`3`=自动化跳过（`GHSNI_NO_KEY`）、`4`=getevent 不可用/没识别，自动化调用不再误报「getevent 不可用」，也不会再静默弹出浏览器。
   备注：h3/QUIC 与 IPv6 经实测在本机不可用（系统 curl 不支持 http2/http3，也解析不出 AAAA），没有做进模块；出口代理、自建反代这类需要额外汇出的方案同样不在模块职责内。
 
 ## 许可证
@@ -331,4 +349,4 @@ GPL-3.0（见 `LICENSE`）。改造后如果要分发，同样得开源。
 
 ## 卸载
 
-Magisk 里删除模块即可，`uninstall.sh` 会：停哨兵、杀 ciadpi、删 iptables 规则、解除 hosts bind、清所有状态文件（含自动表与坏 IP 记录）与日志。
+Magisk 里删除模块即可，`uninstall.sh` 会：停哨兵、杀 ciadpi、删 iptables 规则、解除 hosts bind、清所有状态文件（含加速表与坏 IP 记录）与日志。

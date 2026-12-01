@@ -41,6 +41,10 @@
   }
   button:active { background: #2ea043; }
   button:disabled { opacity: .55; }
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .btns button { width: auto; flex: 1 1 44%; margin-top: 0; padding: 11px 8px; font-size: 13px; }
+  .btns button.warn { background: #21262d; border-color: #30363d; color: #c9d1d9; }
+  .btns button.danger { background: #3d1418; border-color: #6e2029; color: #ffb3bb; }
   .msg {
     margin-top: 12px; padding: 10px 12px; font-size: 12px; line-height: 1.65;
     color: #f85149; background: #1c1114; border: 1px solid #4a1f24; border-radius: 9px;
@@ -62,14 +66,24 @@
     <div class="item"><span>hosts 行数</span><b id="hosts">—</b></div>
     <div class="item"><span>候选游标</span><b id="pool">—</b></div>
     <div class="item"><span>候选池</span><b id="pooln">—</b></div>
-    <div class="item"><span>自动表源</span><b id="upsrc">—</b></div>
+    <div class="item"><span>加速表源</span><b id="upsrc">—</b></div>
     <div class="item"><span>表年龄</span><b id="upage">—</b></div>
+    <div class="item"><span>IPv6 备用</span><b id="v6">—</b></div>
+    <div class="item"><span>分流模式</span><b id="fb">—</b></div>
   </div>
 
   <div class="sec">四域连通（uid 2000，走模块代理）</div>
   <div class="probe" id="probe"></div>
 
-  <button id="btn">刷新</button>
+  <div class="sec">状态表条目（18 张，单位：条）</div>
+  <div class="probe" id="tables"></div>
+
+  <div class="btns">
+    <button id="btn">刷新</button>
+    <button id="btnOff" class="warn">净空分流</button>
+    <button id="btnOn">恢复分流</button>
+    <button id="btnPurge" class="danger">完全还原</button>
+  </div>
   <div class="msg" id="msg"></div>
   <div class="diag" id="diag"></div>
 </div>
@@ -89,12 +103,40 @@ var CMD_STATE = PRE + [
   'h=$(grep -c . /system/etc/hosts 2>/dev/null)',
   'po=$(cat /data/adb/ghsni-pool-idx 2>/dev/null)',
   'pn=$(grep -c . /data/adb/ghsni-pool 2>/dev/null)',
-  'up=$(cat /data/adb/ghsni-520-src 2>/dev/null)',
-  'case "$up" in *gitlab*) us=gitlab ;; *hellogithub*) us=hellogithub ;; "") us=none ;; *) us=other ;; esac',
-  'a=$(cat /data/adb/ghsni-520-stamp 2>/dev/null)',
+  'up=$(cat /data/adb/ghsni-acc-src 2>/dev/null)',
+  'case "$up" in *源合并*) us=merged ;; *gitlab*) us=gitlab ;; *hellogithub*) us=hellogithub ;; "") us=none ;; *) us=other ;; esac',
+  'a=$(cat /data/adb/ghsni-acc-stamp 2>/dev/null)',
   'ua=-',
   'if [ -n "$a" ]; then ua=$(( ( $(date +%s) - a ) / 60 )); fi',
-  'echo "VER=$v;CODE=$c;PID=$p;ST=$s;RULES=$r;HOSTS=$h;POOL=$po;POOLN=$pn;UPSRC=$us;UPAGE=$ua"'
+  'v6=$(awk \'$2 ~ /:/\' /data/adb/ghsni-pins 2>/dev/null | wc -l | tr -d " ")',
+  'fb=$(cat /data/adb/ghsni-fb 2>/dev/null); [ -z "$fb" ] && fb=proxy',
+  'echo "VER=$v;CODE=$c;PID=$p;ST=$s;RULES=$r;HOSTS=$h;POOL=$po;POOLN=$pn;UPSRC=$us;UPAGE=$ua;V6=$v6;FB=$fb"'
+].join('\n');
+
+// 状态表清点：18 张表逐项统计行数。单次 exec 同步返回只取最后一行，所以全部压成 "名=N;" 一串
+var CMD_TABLES = PRE + [
+  'D=/data/adb',
+  'o=""',
+  'add(){ if [ -e "$2" ]; then c=$(grep -c . "$2" 2>/dev/null); else c=-; fi; o="$o$1=$c;"; }',
+  'add 钉定表 $D/ghsni-pins',
+  'add 加速表 $D/ghsni-acc',
+  'add 加速表坏IP $D/ghsni-acc-bad',
+  'add 加速表源 $D/ghsni-acc-src',
+  'add 加速表时间 $D/ghsni-acc-stamp',
+  'add hosts副本 $D/ghsni-hosts',
+  'add 候选池 $D/ghsni-pool',
+  'add 候选评分 $D/ghsni-pool-score',
+  'add 候选坏名单 $D/ghsni-pool-bad',
+  'add 候选游标 $D/ghsni-pool-idx',
+  'add 失败窗口 $D/ghsni-pinwin',
+  'add 主站窗口 $D/ghsni-gh-win',
+  'add 动态规则 $D/ghsni-dyn',
+  'add 探测缓存 $D/ghsni-probe',
+  'add 切法状态 $D/ghsni-desync',
+  'add MSS值 $D/ghsni-mss-val',
+  'add 上次发现 $D/ghsni-disc-at',
+  'add 推广开关 $D/ghsni-promo',
+  'echo "$o"'
 ].join('\n');
 
 // 四域并发探测：单次 exec 是同步阻塞的，串行最坏要 4×超时，改后台并发 + wait
@@ -285,10 +327,17 @@ async function loadState() {
   setText('hosts', (o.HOSTS || '0') + ' 行');
   setText('pool', (o.POOL || '0') + ' / ' + (o.POOLN || '?'));
   setText('pooln', (o.POOLN || '0') + ' 个');
-  // 自动表：源名与上次同步时间。表超过 GH520_MAX_AGE（120 分钟）还没换新，说明多轮同步都失败
-  var SRC = { hellogithub: 'hellogithub', gitlab: 'gitlab 镜像', other: '第三方表' };
+  // 加速表：源名与上次同步时间。表超过 GHACC_MAX_AGE（120 分钟）还没换新，说明多轮同步都失败
+  var SRC = { hellogithub: 'hellogithub', gitlab: 'gitlab 镜像', merged: '3 源合并', other: '第三方表' };
   var u = o.UPSRC || 'none';
   setText('upsrc', u === 'none' ? '未同步' : (SRC[u] || u), u === 'none' ? 'bad' : '');
+  // IPv6 备用通道：钉定表里有多少个域当前走 IPv6（地址含冒号）。0 = 全部走 IPv4 主路
+  var v6n = Number(o.V6 || 0);
+  setText('v6', v6n > 0 ? v6n + ' 域走 IPv6' : '未启用', v6n > 0 ? 'ok' : '');
+  // 分流模式（v2.3.0 兜底层）：proxy 主路径 / direct 代理不可用回落纯直连 / off 手动净空
+  var FBI = { proxy: ['proxy 主路径', 'ok'], direct: ['direct 纯直连兜底', 'bad'], off: ['off 已净空', ''] };
+  var fb = FBI[o.FB] || [o.FB || 'proxy', ''];
+  setText('fb', fb[0], fb[1]);
   if (!o.UPAGE || o.UPAGE === '-') {
     setText('upage', '未同步', 'bad');
   } else {
@@ -332,6 +381,38 @@ async function loadProbe() {
   });
 }
 
+async function loadTables() {
+  var box = document.getElementById('tables');
+  box.innerHTML = '';
+  var r = await execShell(CMD_TABLES);
+  var s = (r.stdout || '').trim().split('\n').pop() || '';
+  var items = s.split(';').map(function (x) { return x.trim(); })
+    .filter(function (x) { return x.indexOf('=') > 0; });
+  if (!items.length) {
+    var row0 = document.createElement('div');
+    row0.className = 'row';
+    row0.textContent = '没读到状态表' + (r.stderr ? '：' + r.stderr.trim().slice(0, 120) : '');
+    box.appendChild(row0);
+    return;
+  }
+  items.forEach(function (kv) {
+    var cut = kv.indexOf('=');
+    var name = kv.slice(0, cut);
+    var n = kv.slice(cut + 1);
+    var row = document.createElement('div');
+    row.className = 'row';
+    var h = document.createElement('div');
+    h.className = 'h';
+    h.textContent = name;
+    var rr = document.createElement('div');
+    rr.className = 'r' + (n === '-' ? '' : (n === '0' ? '' : ' ok'));
+    rr.textContent = n === '-' ? '无' : n + ' 条';
+    row.appendChild(h);
+    row.appendChild(rr);
+    box.appendChild(row);
+  });
+}
+
 // 同步 exec 会占死主线程，必须先让浏览器把「检测中…」画出来，否则点击看起来毫无反应
 function nextFrame() {
   return new Promise(function (resolve) {
@@ -352,6 +433,8 @@ async function refresh() {
     await loadState();
     await nextFrame();
     await loadProbe();
+    await nextFrame();
+    await loadTables();
   } catch (e) {
     msg.textContent = '读取失败：' + (e && e.message ? e.message : String(e));
     msg.className = 'msg show';
@@ -362,6 +445,36 @@ async function refresh() {
     btn.textContent = '刷新';
   }
 }
+
+// v2.3.0 兜底操作：同步 exec 会占死主线程，先让浏览器把「执行中」画出来，再跑命令
+async function act(id, label, cmd) {
+  var b = document.getElementById(id);
+  var msg = document.getElementById('msg');
+  var old = b.textContent;
+  b.disabled = true;
+  b.textContent = label + '中…';
+  msg.className = 'msg show';
+  msg.style.color = '#c9d1d9';
+  msg.textContent = '正在执行「' + label + '」…';
+  await nextFrame();
+  var text = '', ok = true;
+  try {
+    var r = await execShell(PRE + 'MOD=/data/adb/modules/github-sni-bypass; sh "$MOD/fallback.sh" ' + cmd);
+    text = ((r.stdout || '') + (r.stderr ? '\n' + r.stderr : '')).trim() || '已执行';
+  } catch (e) {
+    ok = false;
+    text = '执行失败：' + (e && e.message ? e.message : String(e));
+  }
+  try { await refresh(); } catch (e) {}
+  b.disabled = false;
+  b.textContent = old;
+  msg.className = 'msg show';
+  msg.style.color = ok ? '#3fb950' : '#f85149';
+  msg.textContent = text;
+}
+document.getElementById('btnOn').addEventListener('click', function () { act('btnOn', '恢复分流', 'on'); });
+document.getElementById('btnOff').addEventListener('click', function () { act('btnOff', '净空分流', 'off'); });
+document.getElementById('btnPurge').addEventListener('click', function () { act('btnPurge', '完全还原', 'purge'); });
 
 document.getElementById('btn').addEventListener('click', refresh);
 refresh();

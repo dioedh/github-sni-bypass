@@ -9,10 +9,39 @@
 #   /data/adb/ghsni-pins        每行 "域名 IP"，是实际生效的钉定表
 # init 时若没有这个文件，就从 config.conf 的 PIN_LIST 生成。
 
-BASE=/data/adb/ghsni-hosts-base
-WORK=/data/adb/ghsni-hosts
-STATE=/data/adb/ghsni-pins
-STATE520=/data/adb/ghsni-pins-520
+# 状态文件路径（v2.1.7 集中定义）：以前 6 个脚本各写一份 /data/adb/ghsni-*，
+# 改一次名要全局搜；现在只在这里定义，其余脚本引用。
+# 独立入口（action.sh / clean.sh / uninstall.sh）不加载本文件，仍自带字面量——
+# 卸载时模块文件可能已被删，不能依赖这里。
+GHSD=${GHSD:-/data/adb}
+BASE=${BASE:-$GHSD/ghsni-hosts-base}
+WORK=${WORK:-$GHSD/ghsni-hosts}
+STATE=${STATE:-$GHSD/ghsni-pins}
+STATE_ACC=${STATE_ACC:-$GHSD/ghsni-acc}
+ACC_SRC=${ACC_SRC:-$GHSD/ghsni-acc-src}
+ACC_STAMP=${ACC_STAMP:-$GHSD/ghsni-acc-stamp}
+ACC_BAD=${ACC_BAD:-$GHSD/ghsni-acc-bad}
+PINWIN=${PINWIN:-$GHSD/ghsni-pinwin}
+GH_WIN=${GH_WIN:-$GHSD/ghsni-gh-win}
+POOL=${POOL:-$GHSD/ghsni-pool}
+POOL_BAD=${POOL_BAD:-$GHSD/ghsni-pool-bad}
+POOL_IDX=${POOL_IDX:-$GHSD/ghsni-pool-idx}
+POOL_SCORE=${POOL_SCORE:-$GHSD/ghsni-pool-score}
+PROBE_STATE=${PROBE_STATE:-$GHSD/ghsni-probe}
+DYN_STATE=${DYN_STATE:-$GHSD/ghsni-dyn}
+DISC_AT=${DISC_AT:-$GHSD/ghsni-disc-at}
+LOG=${LOG:-$GHSD/ghsni.log}
+# v2.1.6：加速表状态文件统一改名（旧 ghsni-pins-520 / ghsni-520-* → ghsni-acc*）。
+# 只在新名不存在时迁一次，避免升级后表丢空、要多跑一轮 2 分钟的全量校验。
+if [ -f /data/adb/ghsni-pins-520 ] && [ ! -f "$STATE_ACC" ]; then
+  mv -f /data/adb/ghsni-pins-520 "$STATE_ACC" 2>/dev/null
+fi
+for _mig in bad src stamp; do
+  if [ -f "/data/adb/ghsni-520-$_mig" ] && [ ! -f "/data/adb/ghsni-acc-$_mig" ]; then
+    mv -f "/data/adb/ghsni-520-$_mig" "/data/adb/ghsni-acc-$_mig" 2>/dev/null
+  fi
+done
+unset _mig
 MB="# >>> ghsni pin >>>"
 ME="# <<< ghsni pin <<<"
 
@@ -36,12 +65,23 @@ state_init() {
     log_h "钉定状态文件已生成（$(wc -l <"$STATE") 条，来自 PIN_LIST）"
     return 0
   fi
-  # 老版本遗留的域名（从 PIN_LIST 里删掉的，比如 github.com 改由自动表管）
-  # 从状态文件里清掉，否则会一直压着自动表给的值
+  # 老版本遗留的域名（从 PIN_LIST 里删掉的，比如 github.com 改由加速表管）
+  # 从状态文件里清掉，否则会一直压着加速表给的值
   # v1.4.8：PIN_LIST 为空时直接跳过修剪。config.conf 没读到（MODDIR 指错、文件损坏）
   # 的场合，白名单是空的，修剪会把整张钉定表清成 0 条——一次意外就把 hosts 钉定全废。
   [ -n "$PIN_LIST" ] || return 0
   hosts_pin_list > "$STATE.allowed"
+  # v2.2.4（缺陷修复）：修剪白名单以前只取 PIN_LIST（5 个 IPv4 域），PIN_LIST6 里的域
+  # 不在白名单，v6_guard 切到 IPv6 后写进 STATE 的那一行，下一次 state_init 就被当遗留项删掉，
+  # 表现为「日志显示切换成功、pins 查不到、hosts 仍是旧 IPv4」。这里把 PIN_LIST6 的域名并入白名单。
+  if [ -n "$PIN_LIST6" ]; then
+    printf '%s\n' "$PIN_LIST6" | while IFS= read -r _l6; do
+      _d6=${_l6%%=*}
+      [ -z "$_d6" ] && continue
+      [ "$_d6" = "$_l6" ] && continue
+      echo "$_d6"
+    done >> "$STATE.allowed"
+  fi
   awk 'NR == FNR {allow[$1] = 1; next}
        ($1 != "" && ($1 in allow))' "$STATE.allowed" "$STATE" > "$STATE.prune"
   rm -f "$STATE.allowed"
@@ -91,18 +131,21 @@ hosts_off() {
 }
 
 # v1.6.11：图片/资产类子域统一对齐到 avatars 的当前钉定。
-# 起因：520 表把这 9 个域一起钉在 185.199.111.133，而 avatars 早换到 109.154；
+# 起因：加速表把这 9 个域一起钉在 185.199.111.133，而 avatars 早换到 109.154；
 # 111.133 恰好是大文件吞吐最差的一个（实测 282KB 要 12.5 秒），首页所有头像、camo 代理图
 # 一起被拖慢。统一跟随 avatars 之后，avatars 的窗口失败率机制会顺带把这组一起搬家。
 hosts_align_groups() {
   case "${ST_GROUP_ALIGN:-1}" in 0|off|no) return 0 ;; esac
-  [ -f "$STATE520" ] || return 1
+  [ -f "$STATE_ACC" ] || return 1
   ip=$(awk '$1 == "avatars.githubusercontent.com" {print $2; exit}' "$STATE" 2>/dev/null)
-  [ -z "$ip" ] && ip=$(awk '$1 == "avatars.githubusercontent.com" {print $2; exit}' "$STATE520" 2>/dev/null)
+  [ -z "$ip" ] && ip=$(awk '$1 == "avatars.githubusercontent.com" {print $2; exit}' "$STATE_ACC" 2>/dev/null)
   [ -z "$ip" ] && return 1
+  # v2.2.3：avatars 处于 IPv6 备用通道时不做对齐。那 11 个图片域没有 AAAA，
+  # 把 IPv6 地址铺给它们等于全部解析到走不通的路径；等 avatars 切回 IPv4 再对齐。
+  case "$ip" in *:*) log_h "图片组不对齐：avatars 当前 $ip 是 IPv6，IPv4 图片域保持原样"; return 0 ;; esac
   # v1.6.11：对齐前先确认 avatars 这个 IP 还站得住。原来是无条件跟随，avatars 一死，
   # 11 个图片域被一起拖到同一个死 IP 上——比各钉各的还脆弱。这里只读状态、不联网：
-  #   ① 在 520 坏名单 / 池坏名单里 → 已知死，别跟
+  #   ① 在 加速表坏名单 / 池坏名单里 → 已知死，别跟
   #   ② avatars 在钉定窗口里最近几轮失败已达阈值 → 正在抖，等它换好再跟
   if align_blocked "$ip"; then
     log_h "图片组不对齐：avatars 当前 $ip 判为不可靠，11 个图片域保持各自原样"
@@ -110,12 +153,12 @@ hosts_align_groups() {
   fi
   awk -v ip="$ip" '
     $1 ~ /^(avatars[0-5]|camo|cloud|media|user-images|private-user-images)\.githubusercontent\.com$/ && $2 != ip { $2 = ip }
-    NF >= 2 { print }' "$STATE520" > "$STATE520.t" 2>/dev/null || return 1
-  if cmp -s "$STATE520.t" "$STATE520" 2>/dev/null; then
-    rm -f "$STATE520.t"
+    NF >= 2 { print }' "$STATE_ACC" > "$STATE_ACC.t" 2>/dev/null || return 1
+  if cmp -s "$STATE_ACC.t" "$STATE_ACC" 2>/dev/null; then
+    rm -f "$STATE_ACC.t"
     return 0
   fi
-  mv "$STATE520.t" "$STATE520" || return 1
+  mv "$STATE_ACC.t" "$STATE_ACC" || return 1
   log_h "图片组已统一到 $ip（跟随 avatars）"
   return 0
 }
@@ -123,7 +166,7 @@ hosts_align_groups() {
 # v1.6.11：对齐门禁。返回 0 = 这个 avatars IP 不可靠，不要跟。
 align_blocked() { # ip
   _ab_ip=$1
-  for _ab_f in "${GH520_BAD:-/data/adb/ghsni-520-bad}" "${POOL_BAD:-/data/adb/ghsni-pool-bad}"; do
+  for _ab_f in "${GHACC_BAD:-/data/adb/ghsni-acc-bad}" "${POOL_BAD:-/data/adb/ghsni-pool-bad}"; do
     [ -f "$_ab_f" ] || continue
     if awk -v ip="$_ab_ip" 'NF >= 1 && $1 == ip { found = 1 } END { exit !found }' "$_ab_f" 2>/dev/null; then
       return 0
@@ -149,12 +192,12 @@ write_hosts() {
     cat "$BASE"
     echo "$MB"
     # 状态文件是「域名 IP」，hosts 语法要求「IP 域名」，这里换序
-    # 先写本模块自己的钉定（优先命中），再写 GitHub520 补充段
+    # 先写本模块自己的钉定（优先命中），再写 GitHub 加速表补充段
     awk 'NF>=2 {print $2, $1}' "$STATE"
-    # 520 段里已经出现在自己钉定里的域名跳过，避免 hosts 里出现同一域名两条
-    if [ -f "$STATE520" ]; then
+    # 加速表段里已经出现在自己钉定里的域名跳过，避免 hosts 里出现同一域名两条
+    if [ -f "$STATE_ACC" ]; then
       awk 'NR==FNR && NF>=2 {own[$1]=1; next}
-           NF>=2 && !($1 in own) {print $2, $1}' "$STATE" "$STATE520"
+           NF>=2 && !($1 in own) {print $2, $1}' "$STATE" "$STATE_ACC"
     fi
     echo "$ME"
   } > "$WORK" 2>/dev/null || { log_h "写 $WORK 失败"; return 1; }
@@ -175,13 +218,13 @@ write_hosts() {
   done
   if hosts_mounted; then
     # 挂载点上看到的就是 $WORK 这个文件（inode 相同）→ 上面的内容已经就地生效，不用重挂
-    log_h "hosts 就地更新：$(wc -l <"$STATE") 条钉定$([ -f "$STATE520" ] && echo " + $(wc -l <"$STATE520") 条 520")"
+    log_h "hosts 就地更新：$(wc -l <"$STATE") 条钉定$([ -f "$STATE_ACC" ] && echo " + $(wc -l <"$STATE_ACC") 条加速表")"
     dyn_apply
     return 0
   fi
   if mount 2>/dev/null | grep -q " /system/etc/hosts "; then umount /system/etc/hosts 2>/dev/null; fi
   if mount -o bind "$WORK" /system/etc/hosts 2>/dev/null; then
-    log_h "hosts 已挂载：$(wc -l <"$STATE") 条钉定$([ -f "$STATE520" ] && echo " + $(wc -l <"$STATE520") 条 520")"
+    log_h "hosts 已挂载：$(wc -l <"$STATE") 条钉定$([ -f "$STATE_ACC" ] && echo " + $(wc -l <"$STATE_ACC") 条加速表")"
   else
     log_h "hosts bind 挂载失败"
     return 1
@@ -191,10 +234,10 @@ write_hosts() {
 }
 
 # ---- 动态网段（v1.4.3）----
-# 自动表里 release 附件（S3）、github.blog、pipelines.actions、fastly CDN 这些域名
+# 加速表里 release 附件（S3）、github.blog、pipelines.actions、fastly CDN 这些域名
 # 的 IP 不在 GH_CIDRS 里，静态规则管不到，等于裸连，被阻断时表现为大附件下载失败/极慢。
 # 这里把 hosts 里实际出现的 GitHub 域名 IP 补成 /32 规则，只增删自己加的那部分。
-DYNSTATE=/data/adb/ghsni-dyn
+DYNSTATE=$DYN_STATE
 DYN_WARN=/data/local/tmp/.ghsni-dynwarn
 
 dyn_wanted() {
@@ -287,7 +330,7 @@ dyn_apply() {
 # 状态文件是 key=value 的纯文本，rotate.sh 与 sentinel.sh 共用：
 #   cache_ok=<epoch>        最近一次「钉定全部可用」的探测时间，10 分钟内不再重复探测
 #   cooldown_until=<epoch>  疑似被链路限速的冷却截止时间，期间不探测、不换节点
-PSTATE=/data/adb/ghsni-probe
+PSTATE=$PROBE_STATE
 
 pr_get() {
   [ -f "$PSTATE" ] || return 0
@@ -346,6 +389,15 @@ pr_cache_age() {
 # IP 也算「已占」，不再重复分给别的域。
 hosts_set_spread() { # ip1 [ip2 ...]
   [ -z "$1" ] && return 1
+  # v2.2.7：分散候选只许 GitHub 内容段（185.199.*）。实测把 api 的 20.205.243.168 当"可用节点"
+  # 铺给 objects，objects 直接 000 全断（该 IP 只服 api）；主站 20.233.x / 140.82.x 同理。
+  # Fastly 段由 pin_fastly 单独管，不从这里走。
+  _sp=""
+  for _c in "$@"; do
+    case "$_c" in 185.199.*) _sp="$_sp $_c" ;; esac
+  done
+  [ -z "$_sp" ] && return 1
+  set -- $_sp
   state_init
   n=$#
   : > "$STATE.new"
@@ -358,6 +410,13 @@ hosts_set_spread() { # ip1 [ip2 ...]
       echo "raw.githubusercontent.com $(pr_get_fixed raw.githubusercontent.com)" >> "$STATE.new"
     fi
     rawdone=1
+  fi
+  # v2.2.7：raw 已钉 IPv6 时整行原样保留——分散是 IPv4 的活，不得把 IPv6 钉定冲成 IPv4
+  if [ "$rawdone" = "0" ]; then
+    _r6=$(awk '$1 == "raw.githubusercontent.com" {print $2; exit}' "$STATE" 2>/dev/null)
+    case "$_r6" in
+      *:*) echo "raw.githubusercontent.com $_r6" >> "$STATE.new"; rawdone=1 ;;
+    esac
   fi
   # raw 若不在固定名单里，先给它占首选 IP（不管它在 STATE 里排第几；
   # 实测状态文件里 raw 排在最后，按顺序分会让 avatars/objects 先把好 IP 占掉）
@@ -376,6 +435,11 @@ hosts_set_spread() { # ip1 [ip2 ...]
   while read -r d _; do
     [ -z "$d" ] && continue
     [ "$d" = "raw.githubusercontent.com" ] && [ "$rawdone" = "1" ] && continue
+    # v2.2.7：已钉 IPv6 的域保持原钉，不参与 IPv4 分散（否则热加载/换节点会把 IPv6 通道冲掉）
+    _c6=$(awk -v d="$d" '$1 == d {print $2; exit}' "$STATE" 2>/dev/null)
+    case "$_c6" in
+      *:*) echo "$d $_c6" >> "$STATE.new"; continue ;;
+    esac
     # v1.5.13：release-assets 只该钉 Fastly（185.199 对它的附件路径会被限速，实测下载直接 reset），
     # 所以它不参与 185.199 的三域分散，保留原钉；原钉不存在时用 Fastly 首选地址兜底。
     if [ "$d" = "release-assets.githubusercontent.com" ]; then
@@ -455,7 +519,7 @@ hosts_set_one() { # 域名 ip
 # 哨兵每小时一轮、每 15 分钟一个 tick，日志只增不减。以前超过上限直接截到最近 400 行，
 # 限速窗口出问题时上一轮证据已经没了；现在改成把整份日志转成 ghsni.log.1（只保留一份），
 # 再开新文件继续写，排查时能回看上一整份。
-LOGF=/data/adb/ghsni.log
+LOGF=$LOG
 log_rotate() {
   [ -f "$LOGF" ] || return 0
   sz=$(wc -c < "$LOGF" 2>/dev/null) || return 0

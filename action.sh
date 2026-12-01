@@ -37,6 +37,14 @@ key_wait() {
   return 4
 }
 case "$1" in
+  fb|fallback|mode)
+    # v2.3.0：兜底层入口。fb status | fb on | fb off | fb purge
+    if [ -f "$MODDIR/fallback.sh" ]; then
+      sh "$MODDIR/fallback.sh" "${2:-status}"
+    else
+      echo "fallback.sh 不存在"
+    fi
+    ;;
   repo|github|home)
     am start -a android.intent.action.VIEW -d "$REPO_URL" >/dev/null 2>&1 \
       || echo "打开失败：可以手动访问 $REPO_URL"
@@ -73,8 +81,8 @@ case "$1" in
     echo "  $REPO_URL/releases"
     exit 0 ;;
   clean|cache)
-    rm -f /data/adb/ghsni-probe /data/adb/ghsni-520-bad /data/adb/ghsni-pool-bad
-    echo "已清空：探测缓存、520 坏名单、候选池坏名单（代理与 iptables 规则不受影响）"
+    rm -f /data/adb/ghsni-probe /data/adb/ghsni-acc-bad /data/adb/ghsni-pool-bad
+    echo "已清空：探测缓存、加速表坏名单、候选池坏名单（代理与 iptables 规则不受影响）"
     exit 0 ;;
 esac
 CIPORT=${CIPORT:-1081}
@@ -150,15 +158,43 @@ else
   echo "  状态文件 /data/adb/ghsni-pins 不存在"
 fi
 echo
-echo "=== GitHub520（主域 IP 表） ==="
-if [ -f /data/adb/ghsni-pins-520 ]; then
-  echo "  条数：$(wc -l < /data/adb/ghsni-pins-520)"
-  ts=$(cat /data/adb/ghsni-520-stamp 2>/dev/null)
+echo "=== GitHub 加速表（主域 IP 表） ==="
+if [ -f /data/adb/ghsni-acc ]; then
+  echo "  条数：$(wc -l < /data/adb/ghsni-acc)"
+  ts=$(cat /data/adb/ghsni-acc-stamp 2>/dev/null)
   [ -n "$ts" ] && echo "  最后更新：$(date -d "@$ts" '+%F %T' 2>/dev/null || echo "$ts")"
-  grep -E '^github\.com |^api\.github\.com ' /data/adb/ghsni-pins-520 | sed 's/^/  /'
+  grep -E '^github\.com |^api\.github\.com ' /data/adb/ghsni-acc | sed 's/^/  /'
 else
   echo "  未同步（sh gh520.sh sync）"
 fi
+
+echo
+echo "=== 状态表条目（18 张） ==="
+show_tbl() {
+  if [ -e "$2" ]; then
+    echo "  $1：$(grep -c . "$2" 2>/dev/null) 条"
+  else
+    echo "  $1：无"
+  fi
+}
+show_tbl "钉定表"      /data/adb/ghsni-pins
+show_tbl "加速表"      /data/adb/ghsni-acc
+show_tbl "加速表坏IP"  /data/adb/ghsni-acc-bad
+show_tbl "加速表源"    /data/adb/ghsni-acc-src
+show_tbl "加速表时间"  /data/adb/ghsni-acc-stamp
+show_tbl "hosts副本"   /data/adb/ghsni-hosts
+show_tbl "候选池"      /data/adb/ghsni-pool
+show_tbl "候选评分"    /data/adb/ghsni-pool-score
+show_tbl "候选坏名单"  /data/adb/ghsni-pool-bad
+show_tbl "候选游标"    /data/adb/ghsni-pool-idx
+show_tbl "失败窗口"    /data/adb/ghsni-pinwin
+show_tbl "主站窗口"    /data/adb/ghsni-gh-win
+show_tbl "动态规则"    /data/adb/ghsni-dyn
+show_tbl "探测缓存"    /data/adb/ghsni-probe
+show_tbl "切法状态"    /data/adb/ghsni-desync
+show_tbl "MSS值"       /data/adb/ghsni-mss-val
+show_tbl "上次发现"    /data/adb/ghsni-disc-at
+show_tbl "推广开关"    /data/adb/ghsni-promo
 
 echo "=== 最近日志 ==="
 tail -8 /data/adb/ghsni.log 2>/dev/null

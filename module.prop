@@ -1,7 +1,7 @@
 id=github-sni-bypass
 name=GitHub SNI Bypass (ciadpi)
-version=v2.1.3
-versionCode=61
+version=v2.3.0
+versionCode=77
 author=Delete&
 description=TLS 分片绕开 GitHub 的 SNI 阻断，只接管 GitHub 网段的 443。
 自带 hosts 表解 DNS 污染，api、raw、头像各用独立候选。

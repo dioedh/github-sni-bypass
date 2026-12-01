@@ -85,9 +85,13 @@ sleep 2
 
 if [ -z "$(pidof ciadpi)" ]; then
   log "ERROR ciadpi 启动失败（端口 $CIPORT 可能被占用，或 bin/ciadpi 不可执行）"
+  # v2.3.0：代理起不来时绝不能把重定向留着——443 全指到无人监听的端口会瞬间被拒，比不通更糟。
+  # 摘干净并标 direct，GitHub 回落纯直连；哨兵会在 ST_FB_TRY_EVERY 后再试拉起。
+  [ -f "$MODDIR/fallback.sh" ] && sh "$MODDIR/fallback.sh" drop >/dev/null 2>&1
   exit 1
 fi
 log "ciadpi started pid=$(cat "$PIDFILE" 2>/dev/null) args=$ARGS"
+echo proxy > /data/adb/ghsni-fb 2>/dev/null
 
 # 重建 iptables 规则（幂等）
 # v1.6.1：统一先清「所有指到本端口的 443 规则」再重建。
@@ -104,10 +108,17 @@ while :; do
   n_del=$((n_del + 1))
 done
 [ "$n_del" -gt 0 ] && log "规则重建：已清掉 $n_del 条旧 443 规则（含历史残留 /32）"
+# v2.2.1：裸的 uid 0 例外必须清掉。它无条件 RETURN 全部 root TCP，一旦占住链首，
+# root 身份 App 的 TCP DNS(53) 就被拦在本链之外，后面的 DNS 过滤规则永远轮不到。
 while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
 
-# uid 0 是代理自己的上游连接，必须绕过重定向，否则死循环
-iptables -t nat -I OUTPUT 1 -p tcp -m owner --uid-owner 0 -j RETURN
+# uid 0 是代理自己的上游连接，必须绕过重定向，否则死循环；
+# 但 53 端口要放过，否则 root 的 TCP DNS 不经过滤。链首已是该版本就不重复插。
+_first=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -m1 -- '-A OUTPUT')
+case "$_first" in
+  *'! --dport 53'*'--uid-owner 0'*) ;;
+  *) iptables -t nat -I OUTPUT 1 -p tcp ! --dport 53 -m owner --uid-owner 0 -j RETURN ;;
+esac
 
 # v1.6.3：本模块规则插到链首（位置 2，位置 1 留给 uid 0 例外），确保优先于其它模块的 443 规则
 n=0
@@ -159,9 +170,9 @@ fi
 # 后台写 DNS 钉定（只走 hosts，不碰任何其他模块）
 sh "$MODDIR/dns-sync.sh" >> "$LOG" 2>&1 &
 
-# 开机同步 GitHub520 表（超过 GH520_MAX_AGE 才拉，未同步过则立刻拉）
-if [ "${GH520:-1}" = "1" ] && [ -f "$MODDIR/gh520.sh" ]; then
-  sh "$MODDIR/gh520.sh" maybe >> "$LOG" 2>&1 &
+# 开机同步 GitHub加速表（超过 GHACC_MAX_AGE 才拉，未同步过则立刻拉）
+if [ "${GHACC:-1}" = "1" ] && [ -f "$MODDIR/gh520.sh" ]; then
+  sh "$MODDIR/gh520.sh" maybe >/dev/null 2>> "$LOG" &
 fi
 
 # 启动哨兵；GHSNI_NO_SENTINEL 由哨兵自己重跑 service.sh 时设置，避免递归拉起

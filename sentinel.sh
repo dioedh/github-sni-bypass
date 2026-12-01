@@ -12,7 +12,7 @@ MODDIR=${0%/*}
 # v1.3.7：借用 hosts-conf.sh 里的探测状态读写（cache_ok / cooldown_until）
 [ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh"
 
-LOG=/data/adb/ghsni.log
+# LOG 由 hosts-conf.sh 定义（v2.1.7 路径集中）
 STPID=/data/local/tmp/ghsni-st.pid
 INTERVAL=${ST_INTERVAL:-3600}
 THRESHOLD=${ST_FAILS:-3}
@@ -24,7 +24,7 @@ CIPORT=${CIPORT:-1081}
 # v1.4.7：主探测目标连续多少轮靠兜底通过，就单独给 raw 换一次钉定
 VIAFB_MAX=${ST_VIAFB_MAX:-3}
 
-log() { echo "$(date '+%F %T') [st] $*" >> "$LOG"; }
+log() { pb_logf st "$*"; }
 
 # 单实例：pid 文件里的进程还活着、且确实是 sentinel.sh 才退出
 # v1.3.5：只靠 kill -0 会被「重启后 pid 被别的进程重新占用」骗到（例如微信占了旧 pid），
@@ -190,12 +190,12 @@ revive_guard() {
 maybe_discover() { # [强制级别]
   [ "${ST_DISCOVER:-1}" = "1" ] || return 0
   n=$(date +%s)
-  last=$(cat /data/adb/ghsni-disc-at 2>/dev/null)
+  last=$(cat "$DISC_AT" 2>/dev/null)
   [ -z "$last" ] && last=0
   if [ "${1:-0}" -lt 2 ] && [ "$n" -lt $((last + DISCOVER_AGE)) ]; then return 0; fi
   log "候选池发现：开始探测种子（距上次 ${last} 共 $((n - last))s）"
   sh "$MODDIR/rotate.sh" discover >> "$LOG" 2>&1
-  date +%s > /data/adb/ghsni-disc-at 2>/dev/null
+  date +%s > "$DISC_AT" 2>/dev/null
   return 0
 }
 
@@ -209,17 +209,97 @@ desync_auto() { # 原因
   return 0
 }
 
+# v2.2.3：IPv6 备用通道巡检。
+# 主路是 IPv4 走 ciadpi 分片；IPv6 只能直连（内核无 nat6、ciadpi 透明模式不认 IPv6），
+# 所以这里只做一件事：某个双栈域的 IPv4 窗口失败达阈值时，按 PIN_LIST6 顺序实测候选，
+# 通的那个才切过去。切回 IPv4 由 rotate.sh verify 完成（它会把不可用的钉定判死并换回 v4），
+# 两处不各写一套回切逻辑，避免互相覆盖。
+V6_NEXT=0
+v6_try_pool() { # 域名 候选串 -> 0 = 切成功
+  # v2.2.4：v6 候选扩到每域 4 段、共 11 域，若沿用默认 20s 超时，最坏 4×20=80s/域，
+  # 多域串行会把哨兵 tick 卡住十几分钟。IPv6 直连实测 0.55~6.2s，给 10s 足够且失败快退。
+  _vd=$1; _vp=$2; _vto=${ST_V6_TO:-10}
+  for _va in $_vp; do
+    set -- $(pb_one "$_vd" "$_va" "$_vto")
+    if pb_alive "$_vd" "$1" "$2" "$3"; then
+      hosts_set_one "$_vd" "$_va" && log "IPv6：$_vd 切到 $_va（http=$1 ${3}s）"
+      return 0
+    fi
+    log "IPv6：$_vd 的 $_va 不可用（http=$1 ${3}s），试下一个"
+  done
+  log "IPv6：$_vd 候选全部不可用，保持 IPv4 钉定不动"
+  return 1
+}
+
+# v2.2.6：已在 IPv6 的域做段内自愈。
+# 起因（实测）：Fastly 四个 anycast 段可用性随时间漂移——raw 的 8000 段从可通变成连续 000，
+# 8003 稳、8001 通、8002 时通时断。原来 v6_guard 对已走 IPv6 的域直接跳过，钉上的段失效后
+# 该域会一直 000，只能等 rotate 判死回切 IPv4；在「IPv4 已死、只剩 IPv6 逃生」时等于通道断掉。
+# 三段处理：①当前段仍活 → 不动；②当前段死了 → 同域其它候选里重选；③全部不通 → 回切 IPv4。
+v6_selfheal() { # 域名 当前IPv6 候选串
+  _hd=$1; _hcur=$2; _hp=$3; _hto=${ST_V6_TO:-10}
+  set -- $(pb_one "$_hd" "$_hcur" "$_hto")
+  if pb_alive "$_hd" "$1" "$2" "$3"; then return 0; fi
+  log "IPv6：$_hd 当前段 $_hcur 不可用（http=$1 ${3}s），在同域其它段里自愈"
+  for _ha in $_hp; do
+    [ "$_ha" = "$_hcur" ] && continue
+    set -- $(pb_one "$_hd" "$_ha" "$_hto")
+    if pb_alive "$_hd" "$1" "$2" "$3"; then
+      hosts_set_one "$_hd" "$_ha" && log "IPv6：$_hd 自愈切到 $_ha（http=$1 ${3}s）"
+      return 0
+    fi
+  done
+  # 全部不通：删掉该域钉定，回落加速表/系统默认 IPv4（新增域不一定在 PIN_LIST 里，
+  # 回落默认解析比写死某个 IPv4 更稳）。同时清掉该域窗口记录，避免下一轮立即又切回来震荡。
+  awk -v d="$_hd" '$1 != d' "$STATE" > "$STATE.new" 2>/dev/null && mv "$STATE.new" "$STATE"
+  if [ -f "${PINWIN:-/data/adb/ghsni-pinwin}" ]; then
+    awk -v d="$_hd" '$1 != d' "$PINWIN" > "$PINWIN.new" 2>/dev/null && mv "$PINWIN.new" "$PINWIN"
+  fi
+  write_hosts && log "IPv6：$_hd 所有段均不可用，已回切 IPv4 默认解析"
+  return 1
+}
+
+v6_guard() {
+  [ "${ST_V6:-1}" = "1" ] || return 0
+  [ -n "$PIN_LIST6" ] || return 0
+  [ -f "$MODDIR/hosts-conf.sh" ] || return 0
+  _th=${ST_PIN_WIN_FAIL:-3}
+  printf '%s\n' "$PIN_LIST6" | while IFS= read -r _line; do
+    _d=${_line%%=*}
+    _pool=${_line#*=}
+    [ -z "$_d" ] && continue
+    [ "$_pool" = "$_line" ] && continue
+    _cur=$(awk -v d="$_d" '$1 == d {print $2; exit}' "$STATE" 2>/dev/null)
+    # v2.2.6：已走 IPv6 的域不再直接跳过，改为段内自愈（当前段已死就换同域其它段，
+    # 全部不通再回切 IPv4）。否则钉上的段一旦失效，该域会一直 000，只能等 rotate 判死。
+    case "$_cur" in
+      *:*) v6_selfheal "$_d" "$_cur" "$_pool"; continue ;;
+    esac
+    # 窗口失败数：PINWIN 里该域最近 _th 轮的记录中 0（失败）的个数
+    _nf=$(awk -v d="$_d" '$1 == d {print $2; exit}' "${PINWIN:-/data/adb/ghsni-pinwin}" 2>/dev/null | tail -c "$_th" | tr -cd '0' | wc -c | tr -d ' ')
+    [ "${_nf:-0}" -ge "$_th" ] 2>/dev/null || continue
+    log "IPv4：$_d 最近 ${_th} 轮失败 $_nf 次（≥${_th}），尝试切 IPv6 备用通道"
+    v6_try_pool "$_d" "$_pool"
+  done
+  return 0
+}
+
 # v1.6.3：优先级维护（ST_PRIO=1 默认开）
 # 目标：nat OUTPUT 第 1 行是本模块的 uid 0 例外，紧随其后是本模块的 443 重定向。
 # 别的模块若用 -I OUTPUT 1 插队，会把我们挤到后面 → 同一 IP 会被对方先劫走，这里拉回来。
 prio_guard() {
   case "${ST_PRIO:-1}" in 0|off|no) return 0 ;; esac
   _first=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -m1 -- '-A OUTPUT')
-  if ! printf '%s' "$_first" | grep -q -- '--uid-owner 0'; then
-    while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
-    iptables -t nat -I OUTPUT 1 -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null \
-      && log "优先级：uid 0 例外被别的规则挤下链首，已拉回第 1 行"
-  fi
+  # v2.2.1：判定条件从「有没有 uid 0」升级为「是不是带 ! --dport 53 的版本」。
+  # 只看 uid 0 会漏掉裸规则占链首的情况——那条同样匹配，却把 root 的 TCP DNS 一起 RETURN 了。
+  case "$_first" in
+    *'! --dport 53'*'--uid-owner 0'*) ;;
+    *)
+      while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
+      iptables -t nat -I OUTPUT 1 -p tcp ! --dport 53 -m owner --uid-owner 0 -j RETURN 2>/dev/null \
+        && log "优先级：uid 0 例外已重建为带 DNS(53) 放行的版本，置于第 1 行"
+      ;;
+  esac
   _r443=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -m1 -- '--dport 443')
   [ -z "$_r443" ] && return 0
   case "$_r443" in
@@ -239,21 +319,21 @@ tick() {
   prio_guard
   # v1.6.1：候选池坏名单自动维护——攒到上限就整体清空，下次发现会重新试这些地址，
   # 避免坏名单长期压死候选池（以前只能手动删文件）
-  if [ -f /data/adb/ghsni-pool-bad ]; then
-    pbn=$(wc -l < /data/adb/ghsni-pool-bad 2>/dev/null)
+  if [ -f "$POOL_BAD" ]; then
+    pbn=$(wc -l < "$POOL_BAD" 2>/dev/null)
     if [ "${pbn:-0}" -ge "${ST_POOLBAD_MAX:-5}" ] 2>/dev/null; then
-      : > /data/adb/ghsni-pool-bad 2>/dev/null
+      : > "$POOL_BAD" 2>/dev/null
       log "候选池坏名单已攒到 $pbn 条（上限 ${ST_POOLBAD_MAX:-5}），已自动清空，下次发现会重新试这些地址"
     fi
   fi
   # v1.6.8：github.com 主站单独走短周期（默认 ST_GH_CHECK_EVERY=300s）。它死了四个钉定域
   # 仍然全绿，pincheck 不会失败，PIN_EVERY 就一直是 1 小时；再配上 ST_STALL_MAX=2，最慢要
   # 2 小时才换 IP。所以这段必须放在 PIN_EVERY 的 early return 之前，不能挂在它后面。
-  if [ "${GH520:-1}" = "1" ] && [ -f "$MODDIR/gh520.sh" ]; then
+  if [ "${GHACC:-1}" = "1" ] && [ -f "$MODDIR/gh520.sh" ]; then
     now_g=$(date +%s)
     if [ "${GH_NEXT:-0}" -le "$now_g" ] 2>/dev/null; then
-      GH_NEXT=$((now_g + ${ST_GH_CHECK_EVERY:-30}))
-      sh "$MODDIR/gh520.sh" check >> "$LOG" 2>&1 || pin_tighten
+      GH_NEXT=$((now_g + ${ST_GH_CHECK_EVERY:-120}))
+      sh "$MODDIR/gh520.sh" check >/dev/null 2>> "$LOG" || pin_tighten
     fi
   fi
   # v1.6.10：钉定域（raw / avatars / objects / release-assets）也走独立短周期，默认 600s。
@@ -266,6 +346,7 @@ tick() {
       pincheck
     fi
   fi
+  # v2.1.4：默认关闭（ST_POOL_TICK=0 时整段跳过），改由 discover 按需现场测，平时不占连接。
   # v1.6.11：候选池慢爬——每 ST_POOL_TICK 秒测 ST_POOL_BATCH 个种子，环形轮转（一圈 = 种子数/BATCH×TICK）。
   # 挂在 60s 分片 tick 里，与已有探测共用同一个 radio 活跃窗口，边际耗电接近 0；
   # 不在 tick 外另起进程，避免沉睡期反复唤醒无线。判死活不判快慢，快慢交给实时竞速。
@@ -274,6 +355,23 @@ tick() {
     if [ "${PT_NEXT:-0}" -le "$now_pt" ] 2>/dev/null; then
       PT_NEXT=$((now_pt + ${ST_POOL_TICK:-60}))
       sh "$MODDIR/rotate.sh" pooltick "${ST_POOL_BATCH:-1}" >> "$LOG" 2>&1
+    fi
+  fi
+  # v2.3.0：兜底自检（默认 60s）。只处理一种真故障——代理死了但 443 重定向还挂着，
+  # 那时 GitHub 全被导向无人监听的端口、秒拒，比不通更糟。轻量：两次 iptables -S + pidof。
+  if [ "${ST_FB:-1}" = "1" ] && [ -f "$MODDIR/fallback.sh" ]; then
+    now_f=$(date +%s)
+    if [ "${FB_NEXT:-0}" -le "$now_f" ] 2>/dev/null; then
+      FB_NEXT=$((now_f + ${ST_FB_EVERY:-60}))
+      sh "$MODDIR/fallback.sh" guard >> "$LOG" 2>&1
+    fi
+  fi
+  # v2.2.3：IPv6 备用通道巡检（默认 600s）
+  if [ "${ST_V6:-1}" = "1" ] && [ -n "$PIN_LIST6" ]; then
+    now_v=$(date +%s)
+    if [ "${V6_NEXT:-0}" -le "$now_v" ] 2>/dev/null; then
+      V6_NEXT=$((now_v + ${ST_V6_EVERY:-600}))
+      v6_guard
     fi
   fi
   [ "$PIN_EVERY" = "0" ] && return 0
@@ -292,7 +390,7 @@ tick() {
   else
     log "钉定校验已由短周期覆盖（PIN_NEXT 未到期），本次不重复"
   fi
-  # v1.4.7：动态 /32 同步挪到 GH520 判断外面。以前 GH520=0 时动态规则丢了没人补，
+  # v1.4.7：动态 /32 同步挪到 GHACC 判断外面。以前 GHACC=0 时动态规则丢了没人补，
   # 而 rules_ok 只校验那 15 个静态网段，看不见动态的那几条。
   ( . "$MODDIR/hosts-conf.sh" 2>/dev/null; dyn_apply ) >> "$LOG" 2>&1
 }
@@ -431,11 +529,11 @@ while true; do
       pr_set probe_ok "$(date +%s)"
       # v1.5.7：通了就把逐级冷却复位（下次再被限速又从 120s 起）
       cd_reset
-      # 每轮顺带检查 GitHub520 表是否需要刷新（距上次超过 GH520_MAX_AGE 才拉）
-      [ -f "$MODDIR/gh520.sh" ] && sh "$MODDIR/gh520.sh" maybe >> "$LOG" 2>&1
+      # 每轮顺带检查 GitHub加速表是否需要刷新（距上次超过 GHACC_MAX_AGE 才拉）
+      [ -f "$MODDIR/gh520.sh" ] && sh "$MODDIR/gh520.sh" maybe >/dev/null 2>> "$LOG"
       # v1.4.3：github.com 复检和钉定校验挪到 tick（默认 15 分钟一次），这里只在关闭 tick 时兜底
       if [ "$PIN_EVERY" = "0" ]; then
-        [ -f "$MODDIR/gh520.sh" ] && sh "$MODDIR/gh520.sh" check >> "$LOG" 2>&1
+        [ -f "$MODDIR/gh520.sh" ] && sh "$MODDIR/gh520.sh" check >/dev/null 2>> "$LOG"
         pincheck
       fi
       continue

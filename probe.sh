@@ -44,6 +44,13 @@ pb_code_ok() { # 域名 响应码 -> 0 可接受
       [ "$2" = "200" ] ;;
     objects.githubusercontent.com)
       case "$2" in 200|301|302|404) return 0 ;; *) return 1 ;; esac ;;
+    pkg-containers.githubusercontent.com)
+      # v2.2.4：根路径恒返 400（不是可浏览资源）。400 说明 TLS 握手与边缘都正常，可当活。
+      case "$2" in 200|400|404) return 0 ;; *) return 1 ;; esac ;;
+    resources.github.com)
+      # v2.2.4：根路径 308 永久重定向到 github.com 主站，308 即 Fastly 边缘在服务。
+      # 不能加 -L 跟到 github.com（主站无 IPv6，必死），故原地认 3xx。
+      case "$2" in 200|301|302|308) return 0 ;; *) return 1 ;; esac ;;
     github.com)
       # 主站根路径只会回 200/301/302；4xx 意味着被拦或路径变了，不能当活
       case "$2" in 200|301|302) return 0 ;; *) return 1 ;; esac ;;
@@ -112,12 +119,18 @@ pb_curl() { # url [超时] -> "响应码 字节数 耗时"
 }
 
 # 绑定指定 IP 探测（绕过 DNS）。release-assets 需要 -L 跟 302。
+# v2.2.3：IPv6 地址必须套方括号并强制 -6。裸地址（带冒号）会先被 curl 当域名解析失败，
+# 表现为一律 000，把可用的 IPv6 钉定误判成死节点。
 pb_one() { # 域名 ip [超时] -> "响应码 字节数 耗时"
   d=$1; ip=$2; to=${3:-$PB_TO}
   u=$(pb_url "$d")
   L=""
   [ "$d" = "release-assets.githubusercontent.com" ] && L="-L"
-  o=$(su 2000 -c "curl -s $L -o /dev/null -m $to --max-filesize 400000 --resolve $d:443:$ip -w '%{http_code} %{size_download} %{time_total}' '$u'" 2>/dev/null)
+  case "$ip" in
+    *:*) R="[$ip]"; V6="-6" ;;
+    *)   R="$ip";   V6="" ;;
+  esac
+  o=$(su 2000 -c "curl -s $L $V6 -o /dev/null -m $to --max-filesize 400000 --resolve $d:443:$R -w '%{http_code} %{size_download} %{time_total}' '$u'" 2>/dev/null)
   [ -z "$o" ] && o="000 0 0"
   echo "$o"
 }
@@ -129,7 +142,11 @@ pb_one() { # 域名 ip [超时] -> "响应码 字节数 耗时"
 pb_head() { # 域名 ip [超时] -> "响应码 耗时"
   _d=$1; _ip=$2; to=${3:-$PB_TO}
   u=$(pb_url "$_d")
-  o=$(su 2000 -c "curl -s -I -o /dev/null -m $to --resolve $_d:443:$_ip -w '%{http_code} %{time_total}' '$u'" 2>/dev/null)
+  case "$_ip" in
+    *:*) _r="[$_ip]"; _v6="-6" ;;
+    *)   _r="$_ip";   _v6="" ;;
+  esac
+  o=$(su 2000 -c "curl -s -I $_v6 -o /dev/null -m $to --resolve $_d:443:$_r -w '%{http_code} %{time_total}' '$u'" 2>/dev/null)
   [ -z "$o" ] && o="000 0"
   echo "$o"
 }
@@ -206,4 +223,68 @@ pb_ensure_route() { # ip：0=本次补的 1=本来就有 2=补失败
 pb_drop_route() { # ip
   p=${CIPORT:-1081}
   while iptables -t nat -D OUTPUT -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$p" 2>/dev/null; do :; done
+}
+
+# ---- 公共小件（v2.1.7）----
+# 以下几件事以前在 rotate / gh520 / sentinel / hosts-conf 里各写一份，口径已经漂移过。
+# 现在只在这里留一份：日志前缀、名单匹配、窗口失败率、坏名单、原子改写。
+
+# 日志。TAG 取代各脚本自带的 [st] / [acc] / [dns]
+pb_logf() { # tag msg...   只写日志文件
+  _t=$1; shift
+  echo "$(date '+%F %T') [$_t] $*" >> "${LOG:-/data/adb/ghsni.log}"
+}
+pb_log() { # tag msg...    写日志文件并回显
+  _t=$1; shift
+  _m="$(date '+%F %T') [$_t] $*"
+  echo "$_m" >> "${LOG:-/data/adb/ghsni.log}"
+  echo "$_m"
+}
+
+# 空格分隔名单匹配（PIN_AVOID / GHACC_GH_AVOID 都走这里）
+pb_in_list() { # "名单串" 值 -> 0 = 命中
+  case " ${1:-} " in *" $2 "*) return 0 ;; esac
+  return 1
+}
+
+# 窗口失败率：保留最近 N 次结果（1 通 / 0 失败），返回窗口内失败个数。
+# 旧逻辑按「连续失败」计数、成功即清零，通 3 挂 2 的间歇 RST IP 永远凑不满阈值，页面就一直时好时坏。
+pb_win() { # 文件 N 值(1|0|reset) -> 输出窗口内失败数
+  _f=$1; _n=$2; _v=$3
+  if [ "$_v" = "reset" ]; then : > "$_f" 2>/dev/null; echo 0; return 0; fi
+  _w=$(tr -d '\n' < "$_f" 2>/dev/null)
+  _w="$_w$_v"
+  _w=$(printf '%s' "$_w" | tail -c "$_n")
+  printf '%s' "$_w" > "$_f" 2>/dev/null
+  printf '%s' "$_w" | tr -cd '0' | wc -c | tr -d ' '
+}
+pb_win_dom() { # 文件 N 域名 值 -> 输出该域名窗口内失败数（一文件多域名）
+  _f=$1; _n=$2; _d=$3; _v=$4
+  _w=$(awk -v d="$_d" '$1 == d {print $2}' "$_f" 2>/dev/null)
+  _w="${_w}${_v}"
+  _w=$(printf '%s' "$_w" | tail -c "$_n")
+  if [ -f "$_f" ]; then
+    awk -v d="$_d" -v w="$_w" '$1 != d {print} END {print d, w}' "$_f" > "$_f.t" 2>/dev/null && mv "$_f.t" "$_f"
+  else
+    printf '%s %s\n' "$_d" "$_w" > "$_f" 2>/dev/null
+  fi
+  printf '%s' "$_w" | tr -cd '0' | wc -c | tr -d ' '
+}
+
+# 坏名单：key 带时间戳，TTL 内算命中；同一 key 只留最近一条，避免越滚越长
+pb_bad_put() { # 文件 key [ttl秒=86400]
+  _f=$1; _k=$2; _ttl=${3:-86400}; _now=$(date +%s)
+  { [ -f "$_f" ] && awk -v t="$((_now - _ttl))" '$2 > t' "$_f"; echo "$_k $_now"; } > "$_f.t" 2>/dev/null
+  awk '{last[$1] = $0} END {for (k in last) print last[k]}' "$_f.t" > "$_f.t2" 2>/dev/null && mv "$_f.t2" "$_f" 2>/dev/null
+  rm -f "$_f.t"
+}
+pb_bad_has() { # 文件 key [ttl秒=86400] -> 0 = 命中
+  [ -f "$1" ] || return 1
+  awk -v ip="$2" -v t="$(( $(date +%s) - ${3:-86400} ))" '$1 == ip && $2 > t {found=1} END {exit !found}' "$1"
+}
+
+# 就地原子改写：命令的 stdout 先写 .t，成功才 mv 覆盖，失败自动清临时文件
+pb_atomic() { # 目标文件 命令...   （命令里读原文件、写到 stdout 即可）
+  _f=$1; shift
+  "$@" > "$_f.t" 2>/dev/null && mv "$_f.t" "$_f" 2>/dev/null || { rm -f "$_f.t"; return 1; }
 }

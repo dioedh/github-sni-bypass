@@ -59,6 +59,10 @@ log "iptables 443 规则已删 $del 条"
 while iptables -t nat -C OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do
   iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null
 done
+# v2.2.1：uid 0 例外已改为放过 53 的形式，两种规格都清
+while iptables -t nat -C OUTPUT -p tcp ! --dport 53 -m owner --uid-owner 0 -j RETURN 2>/dev/null; do
+  iptables -t nat -D OUTPUT -p tcp ! --dport 53 -m owner --uid-owner 0 -j RETURN 2>/dev/null
+done
 
 # 5. hosts 兜底（v1.3.4）：只解「绑的是本模块文件」那一层
 # v1.6.1：以前只要有挂载就 umount。本机 /system/etc/hosts 本身是 dm-NN 的文件挂载点，
@@ -70,7 +74,7 @@ if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
 else
   log "hosts 挂的不是本模块文件（或是系统自带挂载点），不动它"
 fi
-rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new
+rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-acc /data/adb/ghsni-acc-stamp /data/adb/ghsni-acc-bad /data/adb/ghsni-acc-src /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-520-src /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new
 
 echo
 log "清理完成，建议 adb reboot。"

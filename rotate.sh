@@ -50,33 +50,23 @@ is_fastly() { pb_is_fastly "$1"; }
 # 旧逻辑单轮失败就 doauto 换节点：间歇死的 IP 每轮都「3 次里 2 过」永不触发，
 # 而一次限速抖动又被当死节点换掉（换来换去还越换越差）。现在按域名跨轮记最近 N 轮结果，
 # 失败累计到阈值才换。文件和 github.com 的窗口分开存，互不干扰。
-PINWIN=${PINWIN:-/data/adb/ghsni-pinwin}
+# PINWIN 由 hosts-conf.sh 定义（v2.1.7 路径集中）
 PIN_WIN_N=${ST_PIN_WIN_N:-6}
 PIN_WIN_FAIL=${ST_PIN_WIN_FAIL:-3}
 pinwin() { # 域名 1|0 -> 输出窗口内失败数
-  _dw=$1; _vw=$2
-  _w=$(awk -v d="$_dw" '$1 == d {print $2}' "$PINWIN" 2>/dev/null)
-  _w="${_w}${_vw}"
-  _w=$(printf '%s' "$_w" | tail -c "$PIN_WIN_N")
-  if [ -f "$PINWIN" ]; then
-    awk -v d="$_dw" -v w="$_w" '$1 != d {print} END {print d, w}' "$PINWIN" > "$PINWIN.t" 2>/dev/null && mv "$PINWIN.t" "$PINWIN"
-  else
-    printf '%s %s\n' "$_dw" "$_w" > "$PINWIN" 2>/dev/null
-  fi
-  printf '%s' "$_w" | tr -cd '0' | wc -c | tr -d ' '
+  pb_win_dom "$PINWIN" "$PIN_WIN_N" "$1" "$2"
 }
 pin_avoid() { # ip -> 0 = 命中钉定规避名单（PIN_AVOID）
-  case " ${PIN_AVOID:-} " in *" $1 "*) return 0 ;; esac
-  return 1
+  pb_in_list "${PIN_AVOID:-}" "$1"
 }
 
 # v1.5.5：候选池动态发现的结果接在这里。写死的 4+1 个 IP 一旦被撤或被限死，
 # 轮换就无处可去；discover 探测到的可用 IP 会落到这个文件，下次启动就并进候选。
-POOLF=/data/adb/ghsni-pool
-POOLBAD=/data/adb/ghsni-pool-bad
+POOLF=$POOL
+POOLBAD=$POOL_BAD
 # v1.6.11：慢爬的两个状态文件——环形游标 + 评分表（ip 码 耗时 ts）。
-POOLIDX=/data/adb/ghsni-pool-idx
-POOLSCORE=/data/adb/ghsni-pool-score
+POOLIDX=$POOL_IDX
+POOLSCORE=$POOL_SCORE
 if [ -f "$POOLF" ]; then
   while read -r ip; do
     [ -z "$ip" ] && continue
@@ -309,6 +299,13 @@ doauto() {
     [ "$alive" = "1" ] || mark="  ← 不可用"
     printf "  %-18s http=%s %ss%s\n" "$ip" "$code" "$rt" "$mark"
     if [ "$alive" = "1" ]; then
+      # v2.2.7：只有 GitHub 内容段（185.199.*）与 Fastly（151.101.*）能当资源域节点。
+      # api 的 20.205.x、主站 20.233.x / 140.82.x 实测对 objects/avatars 返 000，
+      # 一旦被选成 BEST 铺下去，资源域整条断。pick 的候选表里会混进这些地址，必须在这里挡掉。
+      case "$ip" in
+        185.199.*|151.101.*) ;;
+        *) printf "  %-18s ← 非内容段（%s），跳过\n" "$ip" "$code"; continue ;;
+      esac
       ALLFAIL=0
       ALIVE="$ALIVE $ip"
       [ -z "$BEST" ] && BEST=$ip
@@ -441,7 +438,7 @@ dodiscover() {
     cnt=$((cnt + 1))
   done
   # v1.5.6：手动跑 discover 也要落时间戳，否则哨兵读到 0 会立刻再跑一遍（多打一轮种子）
-  date +%s > /data/adb/ghsni-disc-at 2>/dev/null
+  date +%s > "$DISC_AT" 2>/dev/null
   echo "本次命中 ${hit} 个，池里保留 ${cnt} 个：$(tr '\n' ' ' < "$POOLF")"
   [ "$hit" -gt 0 ] && return 0
   return 1
@@ -504,14 +501,14 @@ api_repin() {
   return 1
 }
 
-# v1.6.8：github.com 主站不在四个钉定域里（它由 gh520 的自动表管），但 release 附件的 302
+# v1.6.8：github.com 主站不在四个钉定域里（它由 gh520 的加速表管），但 release 附件的 302
 # 是 github.com 发起的，主站一死附件就下不动，而 verify 会报「钉定全部可用」——这次的坑就是这样
 # 被盖住的（20.247.166.64 连续 000@3.06s，四域全绿）。这里只读旁路探一次，只打印结论，
 # 不改钉定、不参与 ALLFAIL、不写 cache_ok。
 gh_main_bypass() {
-  [ "${GH520:-1}" = "1" ] || return 0
-  [ -f /data/adb/ghsni-pins-520 ] || return 0
-  ghip=$(awk '$1 == "github.com" {print $2; exit}' /data/adb/ghsni-pins-520 2>/dev/null)
+  [ "${GHACC:-1}" = "1" ] || return 0
+  [ -f "$STATE_ACC" ] || return 0
+  ghip=$(awk '$1 == "github.com" {print $2; exit}' "$STATE_ACC" 2>/dev/null)
   [ -z "$ghip" ] && return 0
   gho=$(su 2000 -c "curl -s -o /dev/null -m 8 -w '%{http_code} %{time_total}' --resolve github.com:443:$ghip https://github.com/" 2>/dev/null)
   [ -z "$gho" ] && gho="000 0"

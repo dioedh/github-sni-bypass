@@ -41,10 +41,10 @@ cands_for() { # 域全名 -> 候选列表
   echo 185.199.109.133
   echo 185.199.110.133
   echo 185.199.111.133
-  if [ -f /data/adb/ghsni-pins ]; then
-    awk -v d="$1" '$1 == d {print $2}' /data/adb/ghsni-pins 2>/dev/null
+  if [ -f "$STATE" ]; then
+    awk -v d="$1" '$1 == d {print $2}' "$STATE" 2>/dev/null
   fi
-  [ -f /data/adb/ghsni-pool ] && cat /data/adb/ghsni-pool 2>/dev/null
+  [ -f "$POOL" ] && cat "$POOL" 2>/dev/null
 }
 
 pick() { # 域 [ip...]
@@ -91,7 +91,7 @@ pick() { # 域 [ip...]
   echo "$rows" | while IFS='|' read -r ip al code t spd a; do
     [ -z "$ip" ] && continue
     # 临时补的 /32 用完撤掉（已在钉定里的除外）
-    if [ "$a" = "1" ] && ! awk -v ip="$ip" '$1 == ip {f=1} END {exit(f?0:1)}' /data/adb/ghsni-pins 2>/dev/null; then
+    if [ "$a" = "1" ] && ! awk -v ip="$ip" '$1 == ip {f=1} END {exit(f?0:1)}' "$STATE" 2>/dev/null; then
       pb_drop_route "$ip"
     fi
   done

@@ -15,10 +15,12 @@
 - **只接管 GitHub 的流量**：iptables 只把 15 个 GitHub 网段的出站 443 重定向到本地代理，其它网站不碰；表外的 GitHub IP 自动补 `/32` 规则。
 - **TLS 分片过阻断**：在 ClientHello 的 SNI 位置切出多条 TLS 记录，让中间设备拼不出完整 SNI；内置 6 套切法可轮换，切之前先试起一次，起不来就不切。
 - **hosts 自己写自己挂**：钉定写进 `/data/adb/ghsni-hosts`，bind 到 `/system/etc/hosts`，卸载即还原。
-- **IP 不盲信**：每 2 小时拉一次 GitHub520 实时表（三个源按序回落，主源挂了自动换下一个）补齐 `api` / `codeload` / `assets` 等主域；每个 IP 采纳前两次校验，之后按节奏复检，坏的 24 小时内跳过。
+- **IP 不盲信**：每 2 小时拉一次 GitHub 加速表（三个源按序回落，主源挂了自动换下一个）补齐 `api` / `codeload` / `assets` 等主域；每个 IP 采纳前两次校验，之后按节奏复检，坏的 24 小时内跳过。
 - **api 单独一套候选**：`api.github.com` 不能和图片域共用 IP——实测 185.199 段和 Fastly 段对它返 404，140.82 段里也有一半会 301 回主站。所以它有自己的候选表（`API_CANDS`），用 `/rate_limit` 只认 200，失败了单独重选，不牵动其他域。
 - **外发握手改写 MSS**：给 GitHub 网段的外发 SYN 改 MSS（默认 1024），让第一段更短；**别压到 256 以下**，实测会全线超时。
+- **IPv6 备用通道**：11 个有 AAAA 且实测可连通的域（raw / avatars / media / user-images / raw.github.com / pkg-containers / resources / docs / githubassets / pages / pipelines.actions）各存一组 IPv6 候选，IPv4 某域连续失败时才逐条实测并切过去，恢复后自动切回。IPv6 走直连、不经代理（内核无 `ip6tables nat`，ciadpi 也不认 IPv6 的 `SO_ORIGINAL_DST`），所以它只兜底、不分片。
 - **哨兵自愈**：进程或规则丢了自动拉起，探测连续失败自动换节点，全程无人工。
+- **兜底与一键回滚**：主路径是「定点重定向 → 本地代理」。代理死了但重定向还挂着时（443 全指到无人监听的端口、秒拒，比不通更糟），哨兵 60 秒内自动摘规则、回落到纯直连；`sh action.sh fb off|on|purge` 与 WebUI 三个按钮可随时净空/恢复/完全还原，不用卸载。
 
 ## 原理
 
@@ -29,7 +31,7 @@ hosts 先于 DNS 生效 → 把 github.com / raw / api / codeload / avatars 等�
 sentinel.sh 定时看住上面所有环节
 ```
 
-状态文件都在 `/data/adb/`：`ghsni-pins`（钉定）、`ghsni-hosts`（工作副本）、`ghsni-520-bad`（坏 IP）、`ghsni-probe`（探测缓存）、`ghsni.log`（日志）。
+状态文件都在 `/data/adb/`：`ghsni-pins`（钉定）、`ghsni-hosts`（工作副本）、`ghsni-acc-bad`（坏 IP）、`ghsni-probe`（探测缓存）、`ghsni.log`（日志）。
 
 ## 安装
 
@@ -60,7 +62,7 @@ su -c "sh $M/action.sh keys"            # 音量+ 跳作者仓库列表，音量
 su -c "sh $M/rotate.sh auto"            # 被封时自动挑可用节点并重写钉定
 su -c "sh $M/rotate.sh verify"          # 校验当前钉定是否还活着
 su -c "sh $M/desync.sh show|next|set r2|test"   # 分片切法：看/切下一个/指定/逐套体检
-su -c "sh $M/gh520.sh sync|show|check"  # 自动表：立即拉/看内容/只校验 github.com
+su -c "sh $M/gh520.sh sync|show|check"  # 加速表：立即拉/看内容/只校验 github.com
 su -c "sh $M/gist.sh get <id>"          # gist 网页被单独拦截，内容用这个拿
 ```
 
@@ -73,12 +75,15 @@ su -c "sh $M/gist.sh get <id>"          # gist 网页被单独拦截，内容用
 | 项 | 默认 | 说明 |
 |---|---|---|
 | `ST_MSS` / `ST_MSS_VAL` | 1 / 1024 | MSS 改写开关与值（别低于 536） |
-| `GH520` / `GH520_MAX_AGE` | 1 / 7200 | 自动表开关与刷新间隔 |
-| `GH520_URLS` | 3 个源 | 自动表数据源候选池，按序回落（hellogithub → gitlab 镜像 → 第三方表） |
+| `GHACC` / `GHACC_MAX_AGE` | 1 / 7200 | 加速表开关与刷新间隔 |
+| `GHACC_URLS` | 3 个源 | 加速表数据源候选池，按序回落（hellogithub → gitlab 镜像 → 第三方表） |
 | `HOSTS_PIN` | 1 | 0 = 不写 hosts，只靠分片 |
 | `DYN_RULES` / `DYN_MAX` | 1 / 24 | 表外 GitHub IP 的 `/32` 规则 |
 | `ST_INTERVAL` / `ST_MIN_KBPS` | 3600 / 10 | 探测间隔、速率下限 |
 | `ST_DESYNC` / `ST_DESYNC_LIST` | 1 / 6 套 | 切法轮换开关与预设表 |
+| `ST_V6` / `PIN_LIST6` | 1 / 11 域 | IPv6 备用通道开关与各域 AAAA 候选 |
+| `ST_FB` / `ST_FB_EVERY` | 1 / 60 | 兜底层开关与自检周期（秒） |
+| `ST_FB_TRY_EVERY` | 300 | direct 态下重新拉起代理的最小间隔（秒） |
 | `GH_CIDRS` | 15 段 | 需要重定向的网段 |
 
 全部参数的逐条说明见 [`README.full.md`](README.full.md)。
