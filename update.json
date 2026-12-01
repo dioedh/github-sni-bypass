@@ -1,6 +1,6 @@
 {
-  "version": "v2.3.0",
-  "versionCode": 77,
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v2.3.0/github-sni-bypass-v2.3.0.zip",
-  "changelog": "v2.3.0：新增兜底层 fallback.sh（按需分流、随时回滚、尽量少改底层）。主路径仍是「GitHub 网段 443 定点重定向 → ciadpi」，兜底只处理失效：① proxy/direct/off 三态，代理死了但重定向还挂着时自动摘规则回落纯直连（不然 443 全指到无人监听端口、秒拒，比不通更糟）；② service.sh 启动失败也走同一摘除逻辑，哨兵每 60 秒自检一次；③ 哨兵按 ST_FB_TRY_EVERY 定期尝试恢复主路径；④ WebUI 新增分流模式状态与「净空分流 / 恢复分流 / 完全还原」三个按钮，命令行 sh action.sh fb status|on|off|purge 同效。"
+  "version": "v3.0.1",
+  "versionCode": 79,
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v3.0.1/github-sni-bypass-v3.0.1.zip",
+  "changelog": "v3.0.1：大版本，底层分层重构（能力不减，只收敛职责）。① 全模块 26 种加速手段按六层归位：寻址 / 传输 / 接管 / 决策 / 守护 / 接口，每层职责边界写进 README，核心与兜底明确分层。核心五件事——TLS 分片代理、15 网段定点重定向、hosts 钉定、加速表同步、哨兵自愈；其余全部定位为兜底。② 合并重复实现：代理与规则的健康判定收敛到 fallback.sh guard 单一入口，哨兵只在兜底层整体关闭时接管，消除两处同时判定、同时拉起抢动作的问题。③ 自适应合并：ciadpi 的 -A 自动试参默认关闭，改参统一由 desync.sh 切法轮换负责，避免两套参数互相覆盖。④ 判活口径统一到 probe.sh，gh520.sh 退化为薄封装，不再各写一套探测。⑤ 修 pb_batch 被强杀后的临时目录残留（启动前清理 .ghsni-pb.*）。⑥ REL_URL 由「版本声明」改为「固定探测靶子」，与版本号解耦，升版本不再需要改它，也不会因新 Release 未上传而把 release-assets 钉定误判为死节点。默认行为不变，升级无需改配置。"
 }

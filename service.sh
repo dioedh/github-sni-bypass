@@ -80,6 +80,10 @@ for p in $(pidof ciadpi); do kill -9 "$p" 2>/dev/null; done
 sleep 1
 
 # 启动透明代理
+# v2.4.0：清掉被中断的 pb_batch 临时目录。pb_batch 正常结束会自删，但进程被 kill -9
+# 或检测中途断开时来不及，会留下 /data/local/tmp/.ghsni-pb.<pid> 累积占用。
+# 此刻哨兵尚未拉起、不会并发探测，删是安全的。
+rm -rf "${GHSNI_TMP:-/data/local/tmp}"/.ghsni-pb.* 2>/dev/null
 "$MODDIR/bin/ciadpi" $ARGS -D -w "$PIDFILE"
 sleep 2
 

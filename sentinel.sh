@@ -313,8 +313,10 @@ prio_guard() {
 }
 
 tick() {
-  # 每分钟必做：进程与规则活着没有（v1.5.4，不再依赖整轮间隔）
-  revive_guard
+  # v2.4.0：代理/规则健康判定收敛到唯一负责人 fallback.sh 的 guard（每 60s 一次，
+  # 它处理「代理死但规则还挂着」这个真故障，并在 direct 态按 ST_FB_TRY_EVERY 重试恢复）。
+  # 只有把兜底层整体关掉（ST_FB=0）时，才由哨兵自己承担这项巡检，避免两处重复判断。
+  if [ "${ST_FB:-1}" = "1" ]; then :; else revive_guard; fi
   # v1.6.3：优先级维护——本模块要让位给别的模块时自动抢回链首
   prio_guard
   # v1.6.1：候选池坏名单自动维护——攒到上限就整体清空，下次发现会重新试这些地址，
@@ -425,14 +427,9 @@ while true; do
     tick
   done
 
-  # 代理或规则丢了先修（带 GHSNI_NO_SENTINEL，避免 service.sh 再拉一个哨兵）
-  if [ -z "$(pidof ciadpi)" ] || ! rules_ok; then
-    log "检测到代理进程或重定向规则缺失，重跑 service.sh"
-    # v1.5.0：同步执行并看返回值。exit 3 = 被互斥锁挡住（另一个实例正在跑）
-    GHSNI_NO_SENTINEL=1 sh "$MODDIR/service.sh" >> "$LOG" 2>&1
-    [ "$?" = "3" ] && log "重拉被互斥锁挡住（另一个 service.sh 正在跑），本轮只等它自己起来"
-    sleep 20
-  fi
+  # v2.4.0：这里的「检测代理/规则 → 重跑 service.sh」已删除。
+  # 同一判断每 60s 由 fallback.sh guard 做一次（更严谨：只在代理死且规则仍在时才动手，
+  # 并带 direct 态恢复节流）。两处各判一次会互相抢动作，且冷却时间不同。
 
   set -- $(probe)
   code=$1; size=$2; time=$3; viafb=$4

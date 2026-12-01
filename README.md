@@ -33,6 +33,22 @@ sentinel.sh 定时看住上面所有环节
 
 状态文件都在 `/data/adb/`：`ghsni-pins`（钉定）、`ghsni-hosts`（工作副本）、`ghsni-acc-bad`（坏 IP）、`ghsni-probe`（探测缓存）、`ghsni.log`（日志）。
 
+## 分层结构（v3.0.1）
+
+模块按六层组织，每层只有一个负责人，其它脚本只能调用、不各写一份：
+
+| 层 | 负责 | 文件 |
+| --- | --- | --- |
+| L1 寻址 | 写 hosts、动态 `/32`、分散对齐 | `hosts-conf.sh`、`dns-sync.sh` |
+| L2 接管 | 建立/拆除 443 重定向与 MSS | `service.sh`、`fallback.sh` |
+| L3 传输 | ciadpi 生命周期与切法轮换 | `service.sh`、`desync.sh` |
+| L4 决策 | 探测、判活、选路、换节点 | `probe.sh`、`rotate.sh` |
+| L5 守护 | 定时器与降级状态机 | `sentinel.sh`、`fallback.sh` |
+| L6 接口 | 操作按钮、WebUI、gist 工具 | `action.sh`、`webroot/` |
+
+**核心与兜底**：真正不可替代的只有五件事——TLS 分片代理（`ciadpi`）、15 网段定点重定向、hosts 钉定、加速表同步、哨兵自愈。其余（IPv6 备用通道、Fastly 后备、MSS clamp、fallback 三态、启动失败摘规则等）全部是兜底，主路正常时它们不动作。
+
+两条收敛规则：**健康判定**只有 `fallback.sh guard` 一个入口（`ST_FB=0` 时才由哨兵接管）；**分片自适应**只有 `desync.sh` 一套（`ST_ARG_AUTO` 默认关）。
 ## 安装
 
 ```sh
