@@ -3,8 +3,8 @@ name=GitHub SNI Bypass (ciadpi)
 version=v2.1.3
 versionCode=61
 author=Delete&
-description=TLS 分片绕开 GitHub 的 SNI 阻断，只接管 GitHub 自己的 IP。
+description=TLS 分片绕开 GitHub 的 SNI 阻断，只接管 GitHub 网段的 443。
 自带 hosts 表解 DNS 污染，api、raw、头像各用独立候选。
-候选定时验证，失效 IP 自动换。
-分片切法与 MSS clamp 随链路自适应，哨兵定时自检。
-卸载即还原，不改系统分区。
+候选定时验证，失效自动换。
+分片切法与 MSS 随链路自适应，哨兵定时自检、失败自动换节点。
+不占 VPN 槽、不装证书、不改系统分区，卸载即还原。

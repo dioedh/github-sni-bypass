@@ -294,13 +294,6 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 跑法：`pwsh -NoProfile -File check.ps1`（电脑本地执行，临时脚本推上去跑完即删）。
 
-## 相关仓库
-
-同作者的另外两个项目，彼此独立、互不依赖，可以只装其中一个：
-
-- `dioedh/github-sni-bypass-pc` — 同一套思路的 Windows 桌面版（PAC 局部代理 + WinDivert 把出站 SYN 反射成入站），不是本模块的依赖，也不共享配置文件；
-- `dioedh/coloros-cloud-block` — ColorOS 云控拦截模块，跟 GitHub 加速无关。
-
 ## 版本
 
 当前版本 **v2.1.3**（versionCode 61）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。

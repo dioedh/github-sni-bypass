@@ -2,13 +2,13 @@
 
 作者：Delete&
 
-在手机本地跑 [byedpi/ciadpi](https://github.com/hufrea/byedpi)，只接管 GitHub 的流量。
+在手机本地跑 [byedpi/ciadpi](https://github.com/hufrea/byedpi)，只接管 GitHub 的流量：
+把 ClientHello 切成多条 TLS 记录，让中间设备拼不出完整 SNI。
 
-- **TLS 分片绕开 SNI 阻断**：只把 GitHub 网段的出站 443 重定向到本地代理，其他网站不碰。
-- **自带 hosts 解 DNS 污染**：api、raw、头像各用独立候选（这几个域在同段 IP 上的行为不一样），定时刷新、逐条验证，失效 IP 自动换。
-- **KSU WebUI 状态面板**：在 KernelSU/APatch 的 WebUI 里直接看版本、进程、443 规则数、hosts 行数和四域实时延迟。
-- **切法与 MSS 可调**：6 套分片切法可轮换，握手 MSS 可调，按链路表现自动调整。
-- **哨兵自愈**：每分钟看进程与规则，挂了自动重拉。不占 VPN 槽、不做 MITM、不装证书、不改系统分区，卸载即还原。
+- **只动 GitHub**：只把 15 个 GitHub 网段的出站 443 重定向到本地代理，其他网站不碰。
+- **hosts 解污染**：api、raw、头像各用独立候选，定时验证，失效自动换。
+- **自适应**：6 套分片切法轮换、MSS 可调，哨兵每分钟自检、失败自动换节点。
+- **干净**：不占 VPN 槽、不装证书、不改系统分区，卸载即还原。
 
 ## 能力
 
@@ -108,15 +108,6 @@ su 2000 -c "curl -s -o /dev/null -w '%{http_code}\n' https://api.github.com/"
 ## 实测范围
 
 `github.com`、`api`、`raw`、`codeload`、`avatars`、`github.githubassets.com` 正常；`gist.github.com` 网页不通（用 `gist.sh` 走 API）。
-
-## 相关仓库
-
-- [`dioedh/github-sni-bypass-pc`](https://github.com/dioedh/github-sni-bypass-pc) — 同思路的 Windows 桌面版，独立项目、互不依赖。
-- [`dioedh/coloros-cloud-block`](https://github.com/dioedh/coloros-cloud-block) — ColorOS 云控拦截模块，与加速无关。
-
-## 版本
-
-当前 **v1.6.8**（versionCode 50）。历史版本与逐条改动见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)，完整开发记录见 [`README.full.md`](README.full.md)。
 
 ## 许可证
 
