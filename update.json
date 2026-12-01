@@ -1,6 +1,6 @@
 {
-  "changelog": "v2.1.1：清理重构后遗留的未调用函数。删除 probe_gh、ip_in_cidrs、hosts_set_all、pinwin_drop 四个早被 pb_* 与 hosts_set_spread/one 取代的空壳，净减约 45 行，行为不变。",
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v2.1.1/github-sni-bypass-v2.1.1.zip",
-  "versionCode": 59,
-  "version": "v2.1.1"
+  "changelog": "v2.1.3：① 换 IP 后自动清该域失败窗口。清理动作内建在写 hosts 的唯一入口 hosts_set_one 里，单域重选（reprobe、api 重选）乃至以后任何换 IP 路径都不会漏，新 IP 不再继承旧 IP 的失败计数。② 哨兵里抓 URL 的函数改名 fetch_url，与换节点脚本「域名转探测地址」的 probe_url 区分开（同名不同义）。③ 完整文档里已不存在的 tests/ 套件描述改成现行检测套件。",
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v2.1.3/github-sni-bypass-v2.1.3.zip",
+  "versionCode": 61,
+  "version": "v2.1.3"
 }

@@ -433,6 +433,14 @@ pr_get_fixed() {
 }
 
 # 单条改写（不动其他域名）
+# 窗口失败率按域记在 PINWIN 文件里（rotate.sh 写）。清窗口必须跟「换 IP」绑死，
+# 而换 IP 只走 hosts_set_one，所以清动作放这里——任何换 IP 路径都绕不过去，不靠调用方记得。
+pinwin_clear() { # 域名
+  _pw=${PINWIN:-/data/adb/ghsni-pinwin}
+  [ -f "$_pw" ] || return 0
+  awk -v d="$1" '$1 != d {print}' "$_pw" > "$_pw.t" 2>/dev/null && mv "$_pw.t" "$_pw"
+}
+
 hosts_set_one() { # 域名 ip
   [ -z "$1" ] || [ -z "$2" ] && return 1
   state_init
@@ -440,6 +448,7 @@ hosts_set_one() { # 域名 ip
   echo "$1 $2" >> "$STATE.new"
   mv "$STATE.new" "$STATE"
   write_hosts
+  pinwin_clear "$1"
 }
 
 # ---- 日志轮转（v1.4.5，v1.6.1 改为轮转保留一份）----

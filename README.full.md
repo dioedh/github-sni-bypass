@@ -282,15 +282,17 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 判读方式：`SUB ok=2/2` 正常；`code=000 t≈3.06s` 是限速态，不等于节点坏；汇总里的 `限速态标记=1` 说明本轮出现过限速，重测前先等几分钟。
 
-另有独立的测试套件 `tests/`（v1.6.7 起，取代此前散落的十几个一次性脚本），四段，热加载不会自动跑它们：
+另有独立的检测套件，跑在电脑上（PowerShell），不进模块包、热加载也不会执行它：
 
-- `tests/00-static.sh`（49 项）：语法检查、`module.prop` 关键字段、`config.conf` 关键键、新逻辑是否真的进了代码、无硬编码 token、README 合规、卸载脚本清理项、热加载入口是否齐全。纯本地。
-- `tests/10-unit.sh`（39 项）：从生产 `rotate.sh` 里原样 `sed` 抽出函数（不复制实现，改代码这里自动跟上）断言 `throttle_like` 边界（2.4/2.5/5.0/7.4/7.5）、`alive_code`（raw/avatars/release 必须 200、objects 认 301）、`probe_url`、`slow_resp`、`ip_in_cidrs`（含表外识别），外加预设表完整性、MSS 默认值不低于 536、新增参数默认值。
-- `tests/20-live.sh`（21 项）：进程 / 规则 / hosts bind 与标签 / 四域钉定存在性 / 真实通路（`uid 2000`，每项间隔 3 秒防自己打进限速）/ raw 真实字节数 / release 附件首 1KB（只取 1KB 不整包下载）/ DNS 命中。限速态只记 WARN 不记 FAIL。
-- `tests/30-fault.sh`（6 项）：`kill -9` ciadpi 量自愈时间（上限 70 秒）、自愈后规则与 hosts 必须还在、通路恢复、`verify light` 能正常收尾。
-- `tests/run-tests.sh`：总入口，按 00→10→20→30 顺序跑并汇总，`--fast` 跳过实机与故障段。
+- `check.ps1`：总入口，按 S→R→C→U→L→W 顺序执行并汇总。`-Fast` 只跑静态段，`-SkipLive` / `-SkipWeb` 跳过真机段，`-Keep` 保留设备上的临时目录。
+- `[S]` 静态与配置一致性：包清单与 `module.prop` / `update.json` 对齐、版本三段式、`config.conf` 自洽、无 BOM / CRLF、页面 DOM id 双向一致；含死代码扫描（函数定义 vs 调用点、同文件重名、跨文件重名）。
+- `[R]` 历史已现问题回归：`/data/resource-cache` 不被清理脚本触碰、sed 不使用 mksh 不支持的 `\?`、520 落表时 `api.github.com` 保留自己的钉定、`REL_URL` 404 只提示不换钉定、卸载还原 hosts、切法切换前先起临时实例校验、源码不含 token。
+- `[C]` 模块间冲突（只读）：443 重定向规则的归属、1081 端口占用、其它模块是否自建 443 REDIRECT 或 bind 覆盖 `/system/etc/hosts`。
+- `[U]` 逻辑单元：从生产脚本里原样抽函数，断言 `pb_code_ok` / `pb_alive` / `pb_throttle_like` / `pb_classify` / `pb_is_fastly` / `pb_url` / `gh_main_ip` / 自动表解析与拉取阈值 / 数据源标签 / 版本规则。
+- `[L]` 真机连通与延迟：进程与规则、hosts、四域连通、自动表三源可达、临时文件残留与日志。
+- `[W]` KSU WebUI：把页面里 `CMD_STATE` / `CMD_PROBE` 的命令原样在机上执行，逐字段校验。
 
-跑法：`sh /data/local/tmp/tests/run-tests.sh`（先 `adb push tests /data/local/tmp/`）。
+跑法：`pwsh -NoProfile -File check.ps1`（电脑本地执行，临时脚本推上去跑完即删）。
 
 ## 相关仓库
 
@@ -301,7 +303,7 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 ## 版本
 
-当前版本 **v1.6.8**（versionCode 50）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+当前版本 **v2.1.3**（versionCode 61）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
 
 - v1.6.8：**修「github.com 主站死了没人管」这条盲区**。① `gh520.sh` 的 `do_check` 把 `000 + 2.5~4.2s` 一律判成链路限速、只进冷却不换 IP，而死 IP 的失败形态与限速完全一样（实测 `20.247.166.64` 连续 `000@3.06s`，同域换 `20.205.243.166` 立刻 `200@1.7s`），结果是 hosts 把 github.com 钉死在坏 IP 上、终身不自愈。现在按 `ST_STALL_MAX`（默认 2）连续计数，达阈值转判 IP 已死并走候选，成功即清零。
   ② `sentinel.sh` 里 github.com 的检查原来挂在 `PIN_EVERY`（默认 1 小时）的 early return 后面，四域全绿时 pincheck 不失败、间隔永不收紧，最慢要 2 小时才换 IP。现在提到 tick 开头走独立周期 `ST_GH_CHECK_EVERY`（默认 300 秒），失败即 `pin_tighten`。

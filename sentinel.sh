@@ -47,19 +47,19 @@ echo $$ > "$STPID"
 log "哨兵启动 pid=$$ interval=${INTERVAL}s threshold=$THRESHOLD min=${MIN_KBPS}KB/s pincheck=$PINCHECK"
 log "探测目标 $TEST_URL"
 
-probe_url() { pb_curl "$1" "${2:-20}"; }
+fetch_url() { pb_curl "$1" "${2:-20}"; }
 
 # v1.4.5：主探测目标（仓库里的 LICENSE）出问题不该让哨兵误报全灭，
 # 主目标不通时用 api.github.com 兜一层，且该轮跳过速率判定（api 的响应本来就小）。
 # 输出 "code size time fallback"
 probe() {
-  out=$(probe_url "$TEST_URL")
+  out=$(fetch_url "$TEST_URL")
   case "${out%% *}" in
     200|204|301|302) echo "$out 0"; return 0 ;;
   esac
   # 兜底目标只给 10 秒：它的作用是判断「是不是只有一个域不通」，
   # 卡死时不该陪着主目标一起耗满 20 秒
-  out2=$(probe_url "$TEST_URL2" 10)
+  out2=$(fetch_url "$TEST_URL2" 10)
   case "${out2%% *}" in
     200|204|301|302) echo "$out2 1"; return 0 ;;
   esac

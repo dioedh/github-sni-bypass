@@ -11,10 +11,11 @@ MODDIR=${0%/*}
 # 分散这件事本身就是一次写 hosts，所以走分散就不再单独 write_hosts，免得写两遍刷两行日志。
 # v1.5.6：Fastly 段（151.101.*）对 avatars / objects 实测不稳，只许钉 raw。
 # 开机分散时如果把这个判定漏掉，池里发现来的 151.101.48 / .112 会被铺到 avatars / objects，
-# 每次重启都会把 v1.5.4 修好的东西又铺回去（rotate.sh 里有同名函数，这里独立一份）。
+# 每次重启都会把 v1.5.4 修好的东西又铺回去。本脚本不加载 probe.sh（避免带进整套探测依赖），
+# 所以这里独立一份；默认值与 probe.sh 的 PB_FASTLY 保持一致，口径不会漂。
 is_fastly() { # ip
   case "$1" in 151.101.*) return 0 ;; esac
-  case " ${ST_FASTLY_IPS:-} " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+  case " ${ST_FASTLY_IPS:-151.101.16.133} " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
 # v1.6.11：写 hosts 前先把图片组对齐到 avatars 的钉定（幂等，纯本地改写，不联网）
