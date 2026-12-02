@@ -57,8 +57,19 @@ fi
 # 免得把已经钉在 185.199 段的好 raw 硬拽到 Fastly 上。
 fraw=$(echo $fips | awk '{print $1}')
 if [ -n "$fraw" ] && is_fastly "$rawwas"; then
-  hosts_set_one raw.githubusercontent.com "$fraw"
-  echo "$(date '+%F %T') [dns] raw 单独钉在 Fastly 段：$fraw（其余域走非 Fastly 段）"
+  # v3.0.8：原来这里无条件把 raw 钉到 Fastly 首个 IP，只要那个 IP 当刻不可用，
+  # raw 就会一路 000 到下一次 rotate 纠正为止（实测能挂两小时）。钉之前先验一次：
+  # dyn_direct_ok 会先撤掉该 IP 的 /32 再 curl --resolve 直连，测的是 IP 本身活不活，
+  # 结果带 ST_DIRECT_CACHE 秒缓存，开机多探一次的开销可忽略。
+  if dyn_direct_ok "$fraw" raw.githubusercontent.com; then
+    hosts_set_one raw.githubusercontent.com "$fraw"
+    echo "$(date '+%F %T') [dns] raw 单独钉在 Fastly 段：$fraw（直连 ${DYND_CODE:-?}，其余域走非 Fastly 段）"
+  elif [ "$fraw" != "$rawwas" ] && dyn_direct_ok "$rawwas" raw.githubusercontent.com; then
+    hosts_set_one raw.githubusercontent.com "$rawwas"
+    echo "$(date '+%F %T') [dns] Fastly 首选 $fraw 不可用，raw 保留在原钉定 $rawwas（直连 ${DYND_CODE:-?}）"
+  else
+    echo "$(date '+%F %T') [dns] 警告：Fastly 段 $fraw 与 $rawwas 均不可用，raw 暂保持现钉定，交给 rotate 重选"
+  fi
 fi
 
 # 自检：挂上了 + 标签对，两个条件都满足才算生效

@@ -1,6 +1,6 @@
 {
-  "version": "v3.0.1",
-  "versionCode": 79,
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v3.0.1/github-sni-bypass-v3.0.1.zip",
-  "changelog": "v3.0.1：大版本，底层分层重构（能力不减，只收敛职责）。① 全模块 26 种加速手段按六层归位：寻址 / 传输 / 接管 / 决策 / 守护 / 接口，每层职责边界写进 README，核心与兜底明确分层。核心五件事——TLS 分片代理、15 网段定点重定向、hosts 钉定、加速表同步、哨兵自愈；其余全部定位为兜底。② 合并重复实现：代理与规则的健康判定收敛到 fallback.sh guard 单一入口，哨兵只在兜底层整体关闭时接管，消除两处同时判定、同时拉起抢动作的问题。③ 自适应合并：ciadpi 的 -A 自动试参默认关闭，改参统一由 desync.sh 切法轮换负责，避免两套参数互相覆盖。④ 判活口径统一到 probe.sh，gh520.sh 退化为薄封装，不再各写一套探测。⑤ 修 pb_batch 被强杀后的临时目录残留（启动前清理 .ghsni-pb.*）。⑥ REL_URL 由「版本声明」改为「固定探测靶子」，与版本号解耦，升版本不再需要改它，也不会因新 Release 未上传而把 release-assets 钉定误判为死节点。默认行为不变，升级无需改配置。"
+  "version": "v3.3.5",
+  "versionCode": 105,
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v3.3.5/github-sni-bypass-v3.3.5.zip",
+  "changelog": "v3.3.5（多模块共存下不再自环）：443 重定向规则全部加 -m owner ! --uid-owner 0，root 出站永不匹配本模块规则，链序被别的模块重排也不会自环（实测 googledirect 升级后每约 30 秒把 uid0 顶到 30 行之后，旧版会整段失效、20 域只剩 6 个通）；检测侧 C04 判据由顺序改为 root 免疫。v3.3.4（检测侧判定收敛）：复查通过后要把新值写回采集文件，否则 L07/L08 仍用旧的 000/慢值判缺陷；W06/W07 复查时连页面状态一起重取（之前只重取实际值，页面侧的瞬时半份数据仍会误报）；L07 对「代理 000 而直连通」的域增加一次 2 秒复查。模块脚本无功能变更。"
 }

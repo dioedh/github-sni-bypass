@@ -31,6 +31,80 @@ PROBE_STATE=${PROBE_STATE:-$GHSD/ghsni-probe}
 DYN_STATE=${DYN_STATE:-$GHSD/ghsni-dyn}
 DISC_AT=${DISC_AT:-$GHSD/ghsni-disc-at}
 LOG=${LOG:-$GHSD/ghsni.log}
+
+# ---- v3.2.0 状态单入口 ----
+# 为什么要这一层：全模块有 20 处调用点会改写钉定表，来自 rotate / gh520 / dns-sync / sentinel
+# 四个脚本，而原来的 hosts_set_one 是裸的「整表读 → awk 过滤 → 追加 → mv」，没有锁。
+# 两个写者各自拿着旧快照落地，谁后写谁赢 —— 实测就是「日志说切到 IPv6、pins 里却是 v4」，
+# 以及 v6 钉定被 IPv4 分散冲掉。这里把「取锁 + 读 + 改 + 落盘 + 写 hosts」收成一次事务，
+# 所有写路径都绕不过去，不再依赖调用方记得加锁。
+PINS_LOCK=${PINS_LOCK:-$GHSD/.ghsni-pinlock}
+PINLOG=${PINLOG:-$GHSD/ghsni-pinlog}
+PINLOG_MAX=${ST_PINLOG_MAX:-200}
+
+pin_lock() {
+  [ "${PINLOCK_HELD:-0}" = "1" ] && return 0
+  _pi=0
+  while ! mkdir "$PINS_LOCK" 2>/dev/null; do
+    _pp=$(cat "$PINS_LOCK/pid" 2>/dev/null)
+    # 持有者已经死了（进程被杀/断电），锁是残留，直接收掉重建
+    if [ -n "$_pp" ] && ! kill -0 "$_pp" 2>/dev/null; then
+      rm -rf "$PINS_LOCK" 2>/dev/null
+      continue
+    fi
+    # v3.2.0：持锁者在「mkdir 成功 → 写 pid」之间被杀时，锁里没有 pid 文件。旧写法只认 pid，
+    # 这种情况下锁永远收不掉，之后所有钉定写入都会失败（实测装机时被 kill -9 就碰上了）。
+    # 按目录龄兜底：没有 pid 且已存在 5 秒以上，判为残锁。
+    if [ -z "$_pp" ]; then
+      _pm=$(stat -c %Y "$PINS_LOCK" 2>/dev/null)
+      _pn=$(date +%s)
+      if [ -n "$_pm" ] && [ $((_pn - _pm)) -ge 5 ]; then
+        rm -rf "$PINS_LOCK" 2>/dev/null
+        continue
+      fi
+    fi
+    _pi=$((_pi + 1))
+    [ "$_pi" -gt 50 ] && return 1
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  echo $$ > "$PINS_LOCK/pid" 2>/dev/null
+  PINLOCK_HELD=1
+  return 0
+}
+
+pin_unlock() {
+  [ "${PINLOCK_HELD:-0}" = "1" ] || return 0
+  PINLOCK_HELD=0
+  rm -rf "$PINS_LOCK" 2>/dev/null
+  return 0
+}
+
+pin_get() { awk -v d="$1" '$1 == d {print $2; exit}' "$STATE" 2>/dev/null; }
+
+pin_del() { # 域名  —— 删一条钉定，同样走唯一事务入口
+  [ -n "$1" ] || return 1
+  pin_lock || { log_h "取钉定锁失败，放弃删除 $1"; return 1; }
+  state_init
+  _pd_old=$(pin_get "$1")
+  awk -v d="$1" '$1 != d' "$STATE" > "$STATE.new" && mv "$STATE.new" "$STATE"
+  write_hosts
+  pin_unlock
+  [ -n "$_pd_old" ] && pin_log "$1" "$_pd_old" "删除"
+  return 0
+}
+
+# 变更留痕：谁、旧值、新值。排查「自己跳回旧 IP」时不用再翻整份日志。
+# 有上限，超了截断，遵守「所有文件都要有容量上限」。
+pin_log() { # 域名 旧值 新值（v3.2.4：临时文件按进程号隔离）
+  # 原来固定用 "$PINLOG.new"：两个写者同刻进来会互相截断，一个 mv 走另一个的临时文件，
+  # 结果要么丢一条记录，要么读侧在交接瞬间读不到文件。改为 pid 唯一名。
+  _plf="$PINLOG.new.$$"
+  { [ -f "$PINLOG" ] && tail -n $(( ${PINLOG_MAX} - 1 )) "$PINLOG"; } 2>/dev/null > "$_plf"
+  echo "$(date '+%F %T') $1 ${2:-无} -> $3 pid=$$" >> "$_plf"
+  mv -f "$_plf" "$PINLOG" 2>/dev/null
+  rm -f "$_plf"
+}
+
 # v2.1.6：加速表状态文件统一改名（旧 ghsni-pins-520 / ghsni-520-* → ghsni-acc*）。
 # 只在新名不存在时迁一次，避免升级后表丢空、要多跑一轮 2 分钟的全量校验。
 if [ -f /data/adb/ghsni-pins-520 ] && [ ! -f "$STATE_ACC" ]; then
@@ -45,7 +119,7 @@ unset _mig
 MB="# >>> ghsni pin >>>"
 ME="# <<< ghsni pin <<<"
 
-log_h() { echo "$(date '+%F %T') [dns] $*"; }
+log_h() { pb_log_cap; echo "$(date '+%F %T') [dns] $*"; }
 
 # config.conf 的 PIN_LIST → "域名 IP" 行
 hosts_pin_list() {
@@ -59,7 +133,16 @@ hosts_pin_list() {
   done
 }
 
-state_init() {
+state_init() { # v3.2.0：加锁包装，内部逻辑不变
+  if [ "${PINLOCK_HELD:-0}" = "1" ]; then _state_init_core; return $?; fi
+  pin_lock || return 1
+  _state_init_core
+  _si_rc=$?
+  pin_unlock
+  return $_si_rc
+}
+
+_state_init_core() {
   if [ ! -f "$STATE" ]; then
     hosts_pin_list > "$STATE"
     log_h "钉定状态文件已生成（$(wc -l <"$STATE") 条，来自 PIN_LIST）"
@@ -172,18 +255,31 @@ align_blocked() { # ip
       return 0
     fi
   done
-  _ab_pw=${PINWIN:-/data/adb/ghsni-pinwin}
-  if [ -f "$_ab_pw" ]; then
-    _ab_w=$(awk '$1 == "avatars.githubusercontent.com" { print $2; exit }' "$_ab_pw" 2>/dev/null)
-    if [ -n "$_ab_w" ]; then
-      _ab_n=$(printf '%s' "$_ab_w" | tail -c "${ST_PIN_WIN_FAIL:-3}" | tr -cd '0' | wc -c | tr -d ' ')
-      [ "${_ab_n:-0}" -ge "${ST_PIN_WIN_FAIL:-3}" ] 2>/dev/null && return 0
-    fi
+  # v3.0.2：不再读 PINWIN 里 avatars 的窗口。avatars 已划入 C 组（static），
+  # 失败只记录、不写窗口，旧窗口记录会永久滞留——曾经抖过一次，图片组就再也不对齐了。
+  # 改为读 ghsni-static 里 avatars 最近一次的真实探测码（doverify 每轮写）：
+  # 探得通才跟，最近一次不通就不跟。这是新鲜证据，不会像窗口那样永久卡住。
+  _ab_s=${STATIC_STATE:-/data/adb/ghsni-static}
+  if [ -f "$_ab_s" ]; then
+    _ab_c=$(awk '$1 == "avatars.githubusercontent.com" { print $2; exit }' "$_ab_s" 2>/dev/null)
+    case "$_ab_c" in
+      ''|200|301|302|304) ;;   # 没记录或最近一次通 → 允许跟
+      *) return 0 ;;           # 最近一次不通 → 别跟
+    esac
   fi
   return 1
 }
 
-write_hosts() {
+write_hosts() { # v3.2.0：加锁包装（已持锁则直接写，避免自锁）
+  if [ "${PINLOCK_HELD:-0}" = "1" ]; then write_hosts_core; return $?; fi
+  pin_lock || { log_h "取钉定锁失败，跳过写 hosts"; return 1; }
+  write_hosts_core
+  _wh_rc=$?
+  pin_unlock
+  return $_wh_rc
+}
+
+write_hosts_core() {
   # v1.4.5：不接管 hosts 时，动态规则也没有依据了，一并撤掉（原来是直接 return，规则会留在表里）
   if [ "$HOSTS_PIN" = "0" ]; then hosts_off; dyn_apply; return 0; fi
   state_init
@@ -282,7 +378,7 @@ dyn_purge() {
   n=0
   if [ -f "$DYNSTATE" ]; then
     for ip in $(cat "$DYNSTATE" 2>/dev/null); do
-      while iptables -t nat -D OUTPUT -p tcp -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do
+      while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do
         n=$((n + 1))
       done
     done
@@ -293,9 +389,177 @@ dyn_purge() {
 }
 
 # 与 hosts 同步增量补规则；-C 判重所以可重复调用
-dyn_apply() {
+# v3.0.8：/32 必须插在 uid0 RETURN **之后**。此前固定插到第 2 条，排在 RETURN 前面，
+# ciadpi 自己（root）出站到这些 IP 时又被 REDIRECT 回 1081，形成自环，实测表现为
+# 内容段一律 000@0.05s（快速 RST），而走网段规则的 20.x 正常——就是这个原因。
+dyn_ret_pos() {
+  _ln=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '/owner UID match 0/ {print $1; exit}')
+  # v3.2.5：找不到 uid0 放行规则时返回 0（=无锚点），由调用方跳过本轮插入。
+  # 原来默认 1，于是在 service.sh 重建规则表的空窗里，动态 /32 会插到放行规则之前，
+  # root 探测被自己的 REDIRECT 抓走形成自环，实测 C04 报「13 条规则跑到 uid0 之前」，
+  # 同刻 L02/L05 代理侧 000 而直连正常——就是自环把直连探测也拽进了代理。
+  [ -z "$_ln" ] && { echo 0; return 0; }
+  echo $((_ln + 1))
+}
+
+# v3.0.8：内容段直连优先。运营商的策略会变：有些时段对内容段（Fastly / 185.199）
+# 的标准握手完全放行、却把分片握手丢掉，这时经代理反而 000@3s，直连 0.6s 就 301。
+# 所以加规则前先做一次 root 直连探测（root 被 uid0 RETURN 放行，探测的是真实直连），
+# 能直连就不接管。结果缓存 ST_DIRECT_CACHE 秒，避免每次写 hosts 都探一遍。
+DYN_DIRECT_CACHE=${DYN_DIRECT_CACHE:-/data/adb/ghsni-direct}
+# v3.2.8：直连放行名单。内容域钉定的 IP 若「直连通、代理不通」，这里记一份，
+# 由 dyn_direct_sync 在 uid0 放行之后插带 ghsni-direct 标记的 RETURN，真正绕开 REDIRECT。
+DYN_DIRECT_SET=${DYN_DIRECT_SET:-/data/adb/ghsni-directset}
+dyn_direct_sync() {
+  # 先清本模块所有直连放行规则（按标记删，幂等），再按名单重建
+  while :; do
+    line=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- 'ghsni-direct' | head -n 1)
+    [ -z "$line" ] && break
+    set -- $line
+    shift
+    iptables -t nat -D "$@" 2>/dev/null || break
+  done
+  _dsn=0
+  [ -f "$DYN_DIRECT_SET" ] || return 0
+  for _dip in $(cat "$DYN_DIRECT_SET" 2>/dev/null); do
+    _pos=$(dyn_ret_pos)
+    [ "$_pos" = "0" ] && continue
+    iptables -t nat -I OUTPUT "$_pos" -p tcp -m owner ! --uid-owner 0 -d "$_dip" --dport 443 \
+      -m comment --comment ghsni-direct -j RETURN 2>/dev/null && _dsn=$((_dsn + 1))
+  done
+  [ "$_dsn" -gt 0 ] && log_h "动态网段：$_dsn 条直连放行（绕开 443 代理）"
+  return 0
+}
+dyn_direct_ok() { # ip 域名 [force] -> 0 = 直连可用
+  # v3.2.2：内部变量一律 dd_ 前缀。sh 的函数变量是全局作用域，原来这里用 _ip/_d/_c/_tt/_dt，
+  # 而 _dt 正是 rotate.sh 里「最快直连耗时」的变量名——本函数把临时文件路径写进 _dt 后，
+  # 调用方的耗时比较就变成「比路径名」，实测日志打出「直连可用 /data/adb/ghsni-direct.18007s」，
+  # 选优退化成永远取第一个候选。变量名隔离后这种跨函数污染不会再发生。
+  dd_ip=$1; dd_d=$2; dd_fd=$3
+  [ -z "$dd_ip" ] || [ -z "$dd_d" ] && return 1
+  dd_now=$(date +%s)
+  # v3.0.9：缓存只能省探测，不能替探测下结论。旧实现命中缓存就 DYND_CODE=${DYND_CODE:-200}，
+  # 于是钉定校验把已经死掉的 IP 报成 200@0s（实测 185.199.109.133 全灭，日志仍全绿）。
+  # 现在缓存连响应码一起存，命中就用真实码；校验类调用传 force=1 强制重探。
+  if [ "$dd_fd" != "1" ] && [ -f "$DYN_DIRECT_CACHE" ]; then
+    dd_hit=$(awk -v ip="$dd_ip" -v now="$dd_now" -v ttl="${ST_DIRECT_CACHE:-120}" \
+         'NF==4 && $1 == ip && (now - $2) < ttl {print $3 " " $4; exit}' "$DYN_DIRECT_CACHE" 2>/dev/null)
+    case "$dd_hit" in
+      "1 "*) DYND_CODE=${dd_hit#1 }; DYND_CODE=${DYND_CODE# }; [ -z "$DYND_CODE" ] && DYND_CODE=200; DYND_T=0; return 0 ;;
+      "1") DYND_CODE=200; DYND_T=0; return 0 ;;
+      "0"*) DYND_T=0; return 1 ;;
+    esac
+  fi
+  # 探测前先撤掉这个 IP 的 /32，否则 root 也会被它 REDIRECT 进代理，
+  # 测出来的是「代理是否可用」而不是「直连是否可用」——旧布局下会死锁成永远判直连不可用。
+  dd_port=${CIPORT:-1081}
+  DYND_CODE=""; DYND_T=0
+  while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$dd_ip" --dport 443 -j REDIRECT --to-ports "$dd_port" 2>/dev/null; do :; done
+  dd_r=$(curl -s -o /dev/null -m 4 -w '%{http_code} %{time_total}' --resolve "$dd_d:443:$dd_ip" "https://$dd_d/" 2>/dev/null)
+  dd_c=${dd_r%% *}; dd_tt=${dd_r##* }
+  [ -z "$dd_c" ] && dd_c=000
+  DYND_T=$dd_tt
+  case "$dd_c" in 2*|3*|4*) dd_ok=1; DYND_CODE=$dd_c ;; *) dd_ok=0; DYND_CODE=000 ;; esac
+  # v3.0.9：拿到状态码不等于能用。实测内容段被封时段，状态码正好卡在 -m 4 的超时边界上
+  # （4.002s），响应体根本走不完——这种「半截成功」如果算直连可用，就会把 /32 撤掉、
+  # 让用户直接吃超时。所以加一道耗时门槛，超过 ST_DIRECT_MAX 一律按不可用处理。
+  if [ "$dd_ok" = "1" ] && ! awk -v t="${dd_tt:-9}" -v m="${ST_DIRECT_MAX:-2.5}" 'BEGIN{exit !(t+0 <= m+0)}'; then
+    dd_ok=0; DYND_CODE=000
+  fi
+  # v3.1.0：临时文件按进程号隔离。doreprobe / 哨兵会并发调本函数（默认 6 路），
+  # 旧实现共用 "$DYN_DIRECT_CACHE.t"，两个写者互相截断，实测把两条记录拼成一行
+  # （`… 1 200185.199.109.133 … 1 404`），坏行还会被后续写入一直带着走。
+  # 顺带在重写时丢掉非 4 字段的坏行，缓存自动收敛，不用手工删文件。
+  dd_tf="$DYN_DIRECT_CACHE.$$"
+  {
+    awk -v ip="$dd_ip" 'NF==4 && $1 != ip' "$DYN_DIRECT_CACHE" 2>/dev/null
+    echo "$dd_ip $dd_now $dd_ok $DYND_CODE"
+  } > "$dd_tf" 2>/dev/null && mv -f "$dd_tf" "$DYN_DIRECT_CACHE" 2>/dev/null
+  rm -f "$dd_tf" 2>/dev/null
+  [ "$dd_ok" = "1" ] && return 0
+  return 1
+}
+
+# v3.4.0：直连 / 代理双路测速，谁快走谁。
+# 为什么不做「逐连接同时试两条」：那样流量翻倍，且连接会在两条路之间来回抖。
+# 所以按 IP 抽样各测一次（同一 IP、同一 URL、同一个 curl），选完粘住 ST_RACE_TTL 秒，
+# 只有对方快出 ST_RACE_RATIO 以上才换边（迟滞），避免两边耗时相近时反复切。
+RACE_CACHE=${RACE_CACHE:-/data/adb/ghsni-race}
+
+# 清掉所有测速临时规则。测速时会在 uid0 放行之前临时插一条 REDIRECT 把 root 也送进代理，
+# 进程被 kill -9 时来不及删，残留会让 root 出站被拽进代理、直连探测全废，
+# 所以启动与每轮 dyn_apply 开头都要清一遍（按 comment 精确匹配，不碰别的规则）。
+race_cleanup() {
+  iptables -t nat -S OUTPUT 2>/dev/null | grep -- 'ghsni-race' | while read -r _rl; do
+    set -- $_rl
+    shift
+    iptables -t nat -D "$@" 2>/dev/null
+  done >/dev/null 2>&1
+}
+
+# 取 uid0 放行规则所在行号：在它「之前」插入，root 才会被重定向进代理
+race_pos() {
+  iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '/owner UID match 0/ {print $1; exit}'
+}
+
+# 测同一 IP 经代理的耗时（秒）。失败输出空串。
+proxy_time() { # ip domain
+  _pt_pos=$(race_pos)
+  [ -z "$_pt_pos" ] && return 1
+  iptables -t nat -I OUTPUT "$_pt_pos" -p tcp -m owner ! --uid-owner 0 -d "$1" --dport 443 -m comment --comment ghsni-race -j REDIRECT --to-ports "${CIPORT:-1081}" 2>/dev/null || return 1
+  _pt_t=$(curl -sS -o /dev/null -m 8 -w '%{time_total}' --resolve "$2:443:$1" "https://$2/" 2>/dev/null)
+  iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$1" --dport 443 -m comment --comment ghsni-race -j REDIRECT --to-ports "${CIPORT:-1081}" 2>/dev/null
+  case "$_pt_t" in ''|*[!0-9.]*) return 1 ;; esac
+  echo "$_pt_t"
+}
+
+# 选路：直连已实测可用（dt 为直连耗时）。输出 direct / proxy
+race_choose() { # ip domain dt
+  _rc_ip=$1; _rc_dn=$2; _rc_dt=$3
+  _rc_ttl=${ST_RACE_TTL:-600}
+  _rc_ratio=${ST_RACE_RATIO:-0.8}
+  _rc_now=$(date +%s)
+  # 缓存命中且未过期：直接返回上次结论（5 字段：ip ts choice dt pt）
+  _rc_c=$(awk -v ip="$_rc_ip" 'NF==5 && $1==ip {print $2, $3; exit}' "$RACE_CACHE" 2>/dev/null)
+  if [ -n "$_rc_c" ]; then
+    _rc_ts=${_rc_c%% *}; _rc_ch=${_rc_c##* }
+    if [ $((_rc_now - _rc_ts)) -lt "$_rc_ttl" ] && [ -n "$_rc_ch" ]; then
+      echo "$_rc_ch"
+      return 0
+    fi
+  fi
+  _rc_pt=$(proxy_time "$_rc_ip" "$_rc_dn" 2>/dev/null)
+  if [ -z "$_rc_pt" ]; then
+    _rc_ch=direct          # 代理不通，直连能用就是最好的结果
+  elif awk -v p="$_rc_pt" -v d="$_rc_dt" -v r="$_rc_ratio" 'BEGIN{exit !(p+0 < d*r)}'; then
+    _rc_ch=proxy           # 代理快出迟滞阈值，才值得放弃直连的带宽
+  else
+    _rc_ch=direct
+  fi
+  _rc_tf="$RACE_CACHE.$$"
+  {
+    awk -v ip="$_rc_ip" 'NF==5 && $1!=ip' "$RACE_CACHE" 2>/dev/null
+    echo "$_rc_ip $_rc_now $_rc_ch $_rc_dt ${_rc_pt:-0}"
+  } > "$_rc_tf" 2>/dev/null && mv -f "$_rc_tf" "$RACE_CACHE" 2>/dev/null
+  rm -f "$_rc_tf" 2>/dev/null
+  echo "$_rc_ch"
+}
+
+dyn_apply() { # v3.2.0：加锁包装，与钉定表用同一把锁串行化
+  if [ "${PINLOCK_HELD:-0}" = "1" ]; then _dyn_apply_core; return $?; fi
+  pin_lock || { log_h "取钉定锁失败，跳过动态网段同步"; return 1; }
+  _dyn_apply_core
+  _da_rc=$?
+  pin_unlock
+  return $_da_rc
+}
+
+_dyn_apply_core() {
+  # v3.4.0：先清测速残留。异常中断留下的 ghsni-race 规则会排在 uid0 之前，
+  # 把 root 出站拽进代理，直连探测全部失真。
+  race_cleanup
   # v1.4.5：关掉开关要顺手把已经加进去的规则撤掉，不能只是「以后不再加」
-  if [ "${DYN_RULES:-1}" != "1" ]; then dyn_purge; return 0; fi
+  if [ "${DYN_RULES:-1}" != "1" ]; then dyn_purge; : > "$DYN_DIRECT_SET" 2>/dev/null; dyn_direct_sync; return 0; fi
   port=${CIPORT:-1081}
   # v1.4.4：want 必须是空格分隔，否则下面 case 里的 " ip " 匹配不到换行边界，
   # 每条都被判成「不在新集合里」，结果是每轮 tick 把 9 条规则全删再全补。
@@ -305,24 +569,75 @@ dyn_apply() {
     log_h "动态网段：表里共有 $(head -n 1 "$DYN_WARN") 个不在 GH_CIDRS 的 GitHub IP，超过上限 ${DYN_MAX:-24}，多出的未加规则"
     rm -f "$DYN_WARN"
   fi
+  # v3.0.8：内容段直连优先——先把「直连能通」的 IP 从 want 里剔除（它们会被顺带删掉旧规则）
+  if [ "${ST_DIRECT_FIRST:-1}" = "1" ] && [ -f "$STATE" ]; then
+    _eff=""
+    : > "$DYN_DIRECT_SET.new"
+    for _ip in $want; do
+      _dn=""
+      for _dd in raw.githubusercontent.com avatars.githubusercontent.com objects.githubusercontent.com media.githubusercontent.com release-assets.githubusercontent.com; do
+        awk -v ip="$_ip" -v d="$_dd" '$1 == d && $2 == ip {f=1} END{exit !f}' "$STATE" 2>/dev/null && { _dn="$_dd"; break; }
+      done
+      if [ -n "$_dn" ] && dyn_direct_ok "$_ip" "$_dn"; then
+        # v3.4.0：直连能用不等于该用。代理若明显更快（快出 ST_RACE_RATIO），走代理；
+        # 否则保持直连（直连的带宽优势实测约 2 倍，见吞吐对比）。
+        if [ "${ST_RACE:-0}" = "1" ] && [ "$(race_choose "$_ip" "$_dn" "$DYND_T")" = "proxy" ]; then
+          log_h "动态网段：$_ip（$_dn）代理更快（直连 ${DYND_T}s），仍走代理"
+          _eff="$_eff $_ip"
+          continue
+        fi
+        log_h "动态网段：$_ip（$_dn）直连可用，不接管 443"
+        # v3.2.8：直连可用的 IP 还要显式放行。这些 IP 落在 GH_CIDRS 静态网段里，
+        # 静态规则照样把 443 拽进代理，于是「直连探测 200、用户实际 000」——
+        # 实测 L03 raw：钉定 IP 直连 200，代理侧 5s 超时。这里给它们插一条带标记的
+        # RETURN（位置在 uid0 放行之后、所有 REDIRECT 之前），真正让这一段走直连。
+        _ds="$DYN_DIRECT_SET"
+        grep -qxF "$_ip" "$_ds.new" 2>/dev/null || echo "$_ip" >> "$_ds.new"
+        continue
+      fi
+      _eff="$_eff $_ip"
+    done
+    want=" $_eff "
+    mv -f "$DYN_DIRECT_SET.new" "$DYN_DIRECT_SET" 2>/dev/null
+  fi
+  dyn_direct_sync
   if [ -f "$DYNSTATE" ]; then
     for ip in $(cat "$DYNSTATE" 2>/dev/null); do
       case " $want " in
         *" $ip "*) ;;
-        *) while iptables -t nat -D OUTPUT -p tcp -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do :; done ;;
+        *) while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do :; done ;;
       esac
     done
   fi
   : > "$DYNSTATE.new"
   added=0
+  # v3.2.0：先清后加，保证结果恒为「一 IP 一条」。
+  # 旧实现是 -C 判重 + -I：两个并发的 dyn_apply（write_hosts 与哨兵/reprobe 各自触发）会同时
+  # 判「不存在」然后各插一条，实测 13.107.42.16 / 138.91.182.224 / 140.248.129.194 都出现双份，
+  # 重复规则本身不影响转发，但会掩盖真实规则数、也让「规则总量」这项判定失真。
+  _du=" $want $(cat "$DYNSTATE" 2>/dev/null | tr '\n' ' ') "
+  for _ip in $_du; do
+    while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$_ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do :; done
+  done
   for ip in $want; do
     echo "$ip" >> "$DYNSTATE.new"
-    if ! iptables -t nat -C OUTPUT -p tcp -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; then
-      iptables -t nat -I OUTPUT 2 -p tcp -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null && added=$((added + 1))
+    # v3.2.5：每条插入前重新取锚点，不再用「起始位置 + 序号」推算。
+    # 推算版本在规则表被重建（service.sh 删放行、补规则）或别的模块在头部插链时会整体偏移，
+    # 一旦偏移就会把规则插到 uid0 放行之前。
+    _pos=$(dyn_ret_pos)
+    if [ "$_pos" = "0" ]; then
+      log_h "动态网段：未找到 uid0 放行规则，本轮跳过 ${ip}（等规则表重建完成）"
+      continue
     fi
+    iptables -t nat -I OUTPUT "$_pos" -p tcp -m owner ! --uid-owner 0 -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null \
+      && added=$((added + 1))
   done
   mv -f "$DYNSTATE.new" "$DYNSTATE" 2>/dev/null
   [ "$added" -gt 0 ] && log_h "动态网段：新增 $added 条 /32 规则（不在 GH_CIDRS 里的 GitHub IP）"
+  # v3.3.0：收口链序。并发补路由时每条 -I 都会把 uid 0 例外往下顶一格，实测顶到第 46 行
+  # （排在所有 REDIRECT 之后）→ root 探测被自己抓走成自环。每轮重建后校验一次。
+  ipt_uid0_ensure >/dev/null 2>&1
+  case $? in 1) log_h "规则链序：uid 0 例外被顶到重定向之后，已拉回链首" ;; esac
   return 0
 }
 
@@ -387,7 +702,15 @@ pr_cache_age() {
 # 2 个可用 185.199），把重复压在 avatars / objects 上，raw 保持独占。raw 是哨兵探测和模块
 # 下载的落点，跟别的域压在一起等于让它替别人先被打死。固定域（PIN_FIXED_DOMAINS）占掉的
 # IP 也算「已占」，不再重复分给别的域。
-hosts_set_spread() { # ip1 [ip2 ...]
+hosts_set_spread() { # ip1 [ip2 ...]    v3.2.0：整表重排也进同一把锁
+  pin_lock || { log_h "取钉定锁失败，放弃分散"; return 1; }
+  _hss_core "$@"
+  _hss_rc=$?
+  pin_unlock
+  return $_hss_rc
+}
+
+_hss_core() {
   [ -z "$1" ] && return 1
   # v2.2.7：分散候选只许 GitHub 内容段（185.199.*）。实测把 api 的 20.205.243.168 当"可用节点"
   # 铺给 objects，objects 直接 000 全断（该 IP 只服 api）；主站 20.233.x / 140.82.x 同理。
@@ -506,31 +829,52 @@ pinwin_clear() { # 域名
 }
 
 hosts_set_one() { # 域名 ip
-  [ -z "$1" ] || [ -z "$2" ] && return 1
+  [ -n "$1" ] && [ -n "$2" ] || return 1
+  # v3.2.0：唯一写入口 + 事务。取锁后读旧值、整表改写、写 hosts 全在一次锁内完成，
+  # 并发写者只能排队，不会互相用旧快照覆盖。
+  pin_lock || { log_h "取钉定锁失败，放弃改写 $1"; return 1; }
   state_init
-  awk -v d="$1" '$1 != d' "$STATE" > "$STATE.new"
-  echo "$1 $2" >> "$STATE.new"
-  mv "$STATE.new" "$STATE"
+  _pso_old=$(pin_get "$1")
+  awk -v d="$1" '$1 != d' "$STATE" > "$STATE.new.$$"
+  echo "$1 $2" >> "$STATE.new.$$"
+  mv "$STATE.new.$$" "$STATE"
   write_hosts
   pinwin_clear "$1"
+  # v3.2.4：留痕必须在锁内。原来放在释放锁之后，两个写者并发 tail+append 会丢记录；
+  # 这也是「pinlog 里看不到某次切换」的原因。
+  [ "$_pso_old" = "$2" ] || pin_log "$1" "$_pso_old" "$2"
+  rm -rf "$PINS_LOCK" 2>/dev/null
+  PINLOCK_HELD=0
+  return 0
 }
 
 # ---- 日志轮转（v1.4.5，v1.6.1 改为轮转保留一份）----
-# 哨兵每小时一轮、每 15 分钟一个 tick，日志只增不减。以前超过上限直接截到最近 400 行，
-# 限速窗口出问题时上一轮证据已经没了；现在改成把整份日志转成 ghsni.log.1（只保留一份），
-# 再开新文件继续写，排查时能回看上一整份。
-LOGF=$LOG
-log_rotate() {
-  [ -f "$LOGF" ] || return 0
-  sz=$(wc -c < "$LOGF" 2>/dev/null) || return 0
-  max=${LOG_MAX:-204800}
-  [ "$sz" -le "$max" ] 2>/dev/null && return 0
-  if mv -f "$LOGF" "$LOGF.1" 2>/dev/null; then
-    echo "$(date '+%F %T') [log] 上一份日志超过 $max 字节，已轮转为 ghsni.log.1（只留最近两份，旧的不再备份）" >> "$LOGF"
+# v3.3.1：日志容量守卫的唯一实现。
+# 缺陷：容量上限以前只挂在 log_rotate 上，而 log_rotate 只在哨兵 tick 首尾和 service 启动时被调用；
+# 中间几十处直接 >> "$LOG" 的重定向、以及 log_h / pb_logf / desync 的 log 各自实现，全都不看上限。
+# 实测灌到 484109B（上限 204800B）后日志继续原样增长，收尾写入也不触发轮转——上限形同虚设。
+# 现在只有这一个函数负责容量：所有写日志路径写入前调用它，超限就地轮转（只留 .1 一份）。
+pb_log_cap() {
+  _lf="${LOG:-/data/adb/ghsni.log}"
+  [ -f "$_lf" ] || return 0
+  _max=${LOG_MAX:-204800}
+  _sz=$(wc -c < "$_lf" 2>/dev/null || echo 0)
+  [ "${_sz:-0}" -le "$_max" ] 2>/dev/null && return 0
+  if [ -f "$_lf.1" ] && [ "$(wc -c < "$_lf.1" 2>/dev/null || echo 0)" -gt "$_max" ] 2>/dev/null; then
+    tail -c "$_max" "$_lf.1" > "$_lf.1.t" 2>/dev/null && mv -f "$_lf.1.t" "$_lf.1"
+  fi
+  if mv -f "$_lf" "$_lf.1" 2>/dev/null; then
+    if [ "$(wc -c < "$_lf.1" 2>/dev/null || echo 0)" -gt "$_max" ] 2>/dev/null; then
+      tail -c "$_max" "$_lf.1" > "$_lf.1.t" 2>/dev/null && mv -f "$_lf.1.t" "$_lf.1"
+    fi
+    echo "$(date '+%F %T') [log] 日志超过 $_max 字节，已轮转为 ghsni.log.1（只留最近两份）" >> "$_lf"
   else
-    # 轮转失败（比如只读或占用）就退回原来的截断，保证日志不会无限长
-    tail -n 400 "$LOGF" > "$LOGF.t" 2>/dev/null && mv "$LOGF.t" "$LOGF"
-    echo "$(date '+%F %T') [log] 日志超过 $max 字节 且轮转失败，已截断到最近 400 行" >> "$LOGF"
+    tail -n 400 "$_lf" > "$_lf.t" 2>/dev/null && mv "$_lf.t" "$_lf"
+    echo "$(date '+%F %T') [log] 日志超过 $_max 字节 且轮转失败，已截断到最近 400 行" >> "$_lf"
   fi
   return 0
 }
+
+# 兼容既有调用点（哨兵/服务里的 log_rotate 都并到同一实现）
+log_rotate() { pb_log_cap; }
+

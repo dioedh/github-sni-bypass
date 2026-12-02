@@ -70,9 +70,11 @@
     <div class="item"><span>表年龄</span><b id="upage">—</b></div>
     <div class="item"><span>IPv6 备用</span><b id="v6">—</b></div>
     <div class="item"><span>分流模式</span><b id="fb">—</b></div>
+    <div class="item"><span>域名分组 A/B/C/X</span><b id="gdom">—</b></div>
+    <div class="item"><span>C 组失败</span><b id="gcs">—</b></div>
   </div>
 
-  <div class="sec">四域连通（uid 2000，走模块代理）</div>
+  <div class="sec">四域连通（A 核心 / B 资产 / C 静态，uid 2000 走模块代理）</div>
   <div class="probe" id="probe"></div>
 
   <div class="sec">状态表条目（18 张，单位：条）</div>
@@ -95,6 +97,8 @@ var PRE = 'export PATH=/system/bin:/system/xbin:/system/sbin:/sbin:/data/adb/mag
 // 实测：exec(cmd) 同步返回的字符串只有输出的最后一行，所以必须把结果压成单行、用 ; 分隔
 var CMD_STATE = PRE + [
   'MOD=/data/adb/modules/github-sni-bypass',
+  '. "$MOD/config.conf" 2>/dev/null',
+  'gc=$(echo "$DOM_CORE" | wc -w); ga=$(echo "$DOM_ASSET" | wc -w); gs=$(echo "$DOM_STATIC" | wc -w); gt=$(echo "$DOM_TRACK" | wc -w)',
   'v=$(sed -n "s/^version=//p" "$MOD/module.prop" 2>/dev/null | head -n1)',
   'c=$(sed -n "s/^versionCode=//p" "$MOD/module.prop" 2>/dev/null | head -n1)',
   'p=$(pidof ciadpi 2>/dev/null)',
@@ -110,7 +114,7 @@ var CMD_STATE = PRE + [
   'if [ -n "$a" ]; then ua=$(( ( $(date +%s) - a ) / 60 )); fi',
   'v6=$(awk \'$2 ~ /:/\' /data/adb/ghsni-pins 2>/dev/null | wc -l | tr -d " ")',
   'fb=$(cat /data/adb/ghsni-fb 2>/dev/null); [ -z "$fb" ] && fb=proxy',
-  'echo "VER=$v;CODE=$c;PID=$p;ST=$s;RULES=$r;HOSTS=$h;POOL=$po;POOLN=$pn;UPSRC=$us;UPAGE=$ua;V6=$v6;FB=$fb"'
+  'echo "VER=$v;CODE=$c;PID=$p;ST=$s;RULES=$r;HOSTS=$h;POOL=$po;POOLN=$pn;UPSRC=$us;UPAGE=$ua;V6=$v6;FB=$fb;GC=$gc;GA=$ga;GS=$gs;GT=$gt"'
 ].join('\n');
 
 // 状态表清点：18 张表逐项统计行数。单次 exec 同步返回只取最后一行，所以全部压成 "名=N;" 一串
@@ -155,10 +159,10 @@ var CMD_PROBE = PRE + [
 ].join('\n');
 
 var LABEL = {
-  'github.com': 'github.com（主站）',
-  'raw.githubusercontent.com': 'raw（文件）',
-  'api.github.com': 'api',
-  'avatars.githubusercontent.com': 'avatars（头像）'
+  'github.com': 'github.com（A 核心）',
+  'raw.githubusercontent.com': 'raw（B 资产）',
+  'api.github.com': 'api（A 核心）',
+  'avatars.githubusercontent.com': 'avatars（C 静态）'
 };
 
 function normalize(r) {
@@ -338,6 +342,15 @@ async function loadState() {
   var FBI = { proxy: ['proxy 主路径', 'ok'], direct: ['direct 纯直连兜底', 'bad'], off: ['off 已净空', ''] };
   var fb = FBI[o.FB] || [o.FB || 'proxy', ''];
   setText('fb', fb[0], fb[1]);
+  // 域名分组（v3.0.2）：A 核心 / B 资产 / C 静态 / X 遥测 各多少个域
+  var gc = o.GC, ga = o.GA, gs = o.GS, gt = o.GT;
+  if (gc || ga || gs) {
+    setText('gdom', [gc || 0, ga || 0, gs || 0, gt || 0].join(' / '));
+    setText('gcs', '仅记录不换 IP', 'ok');
+  } else {
+    setText('gdom', '未配置');
+    setText('gcs', '—');
+  }
   if (!o.UPAGE || o.UPAGE === '-') {
     setText('upage', '未同步', 'bad');
   } else {

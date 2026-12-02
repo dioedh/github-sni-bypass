@@ -27,6 +27,22 @@ VIAFB_MAX=${ST_VIAFB_MAX:-3}
 log() { pb_logf st "$*"; }
 
 # 单实例：pid 文件里的进程还活着、且确实是 sentinel.sh 才退出
+# v3.1.1：先用 mkdir 锁收口。原来的单实例完全依赖 pidfile，只要 pidfile 被删/被旧值覆盖（热加载、
+# 手动重启、并发安装），就可能同时起两个哨兵：一个持有 pidfile、另一个在跑，停止/卸载只杀掉前者。
+# 实测 v3.1.1 装机瞬间 pidfile=31857、实际=645 就是这么来的。
+STLOCK=/data/local/tmp/ghsni-st.lock
+if ! mkdir "$STLOCK" 2>/dev/null; then
+  _lp=$(cat "$STLOCK/pid" 2>/dev/null)
+  if [ -n "$_lp" ] && kill -0 "$_lp" 2>/dev/null \
+     && tr '\0' ' ' < "/proc/$_lp/cmdline" 2>/dev/null | grep -q 'sentinel'; then
+    log "哨兵已在运行 pid=$_lp（启动锁），本次退出"
+    exit 0
+  fi
+  rm -rf "$STLOCK" 2>/dev/null
+  mkdir "$STLOCK" 2>/dev/null || { log "启动锁不可用，本次退出"; exit 0; }
+fi
+echo $$ > "$STLOCK/pid"
+trap 'rm -rf "$STLOCK" 2>/dev/null' EXIT INT TERM
 # v1.3.5：只靠 kill -0 会被「重启后 pid 被别的进程重新占用」骗到（例如微信占了旧 pid），
 #         结果开机时哨兵误判「已在运行」直接退出，自检永远不启动。这里加命令行校验。
 if [ -f "$STPID" ]; then
@@ -74,7 +90,7 @@ kbps() { # size time
 # （静态规则被清掉、只剩动态 /32 时，旧判据依然返回「有」，自愈就失效了）
 rules_ok() {
   for c in $GH_CIDRS; do
-    iptables -t nat -C OUTPUT -p tcp -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null \
+    iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null \
       || { log "重定向规则缺失：$c"; return 1; }
   done
   return 0
@@ -216,19 +232,14 @@ desync_auto() { # 原因
 # 两处不各写一套回切逻辑，避免互相覆盖。
 V6_NEXT=0
 v6_try_pool() { # 域名 候选串 -> 0 = 切成功
-  # v2.2.4：v6 候选扩到每域 4 段、共 11 域，若沿用默认 20s 超时，最坏 4×20=80s/域，
-  # 多域串行会把哨兵 tick 卡住十几分钟。IPv6 直连实测 0.55~6.2s，给 10s 足够且失败快退。
-  _vd=$1; _vp=$2; _vto=${ST_V6_TO:-10}
-  for _va in $_vp; do
-    set -- $(pb_one "$_vd" "$_va" "$_vto")
-    if pb_alive "$_vd" "$1" "$2" "$3"; then
-      hosts_set_one "$_vd" "$_va" && log "IPv6：$_vd 切到 $_va（http=$1 ${3}s）"
-      return 0
-    fi
-    log "IPv6：$_vd 的 $_va 不可用（http=$1 ${3}s），试下一个"
-  done
-  log "IPv6：$_vd 候选全部不可用，保持 IPv4 钉定不动"
-  return 1
+  # v3.2.0：决策权收到 rotate.sh。哨兵只负责「判定这个域该换了」，换成哪个由 reprobe 统一决定
+  # （它内部已是「当前钉定不通/过慢 → 先试同域 IPv6 → 再试 v4 候选」）。两处不再各选一套、互相覆盖。
+  _vd=$1
+  [ -f "$MODDIR/rotate.sh" ] || return 1
+  sh "$MODDIR/rotate.sh" reprobe "$_vd" >>"$LOG" 2>&1
+  _vrc=$?
+  [ "$_vrc" -eq 0 ] && log "IPv6：$_vd 已由统一决策入口完成重选"
+  return $_vrc
 }
 
 # v2.2.6：已在 IPv6 的域做段内自愈。
@@ -240,22 +251,18 @@ v6_selfheal() { # 域名 当前IPv6 候选串
   _hd=$1; _hcur=$2; _hp=$3; _hto=${ST_V6_TO:-10}
   set -- $(pb_one "$_hd" "$_hcur" "$_hto")
   if pb_alive "$_hd" "$1" "$2" "$3"; then return 0; fi
-  log "IPv6：$_hd 当前段 $_hcur 不可用（http=$1 ${3}s），在同域其它段里自愈"
-  for _ha in $_hp; do
-    [ "$_ha" = "$_hcur" ] && continue
-    set -- $(pb_one "$_hd" "$_ha" "$_hto")
-    if pb_alive "$_hd" "$1" "$2" "$3"; then
-      hosts_set_one "$_hd" "$_ha" && log "IPv6：$_hd 自愈切到 $_ha（http=$1 ${3}s）"
-      return 0
-    fi
-  done
-  # 全部不通：删掉该域钉定，回落加速表/系统默认 IPv4（新增域不一定在 PIN_LIST 里，
-  # 回落默认解析比写死某个 IPv4 更稳）。同时清掉该域窗口记录，避免下一轮立即又切回来震荡。
-  awk -v d="$_hd" '$1 != d' "$STATE" > "$STATE.new" 2>/dev/null && mv "$STATE.new" "$STATE"
+  log "IPv6：$_hd 当前段 $_hcur 不可用（http=$1 ${3}s），交给统一决策入口重选"
+  # v3.2.0：重选交给 rotate.sh（同一套候选顺序与判活口径），哨兵不再自己挑段。
+  if sh "$MODDIR/rotate.sh" reprobe "$_hd" >>"$LOG" 2>&1; then
+    log "IPv6：$_hd 已由统一决策入口完成重选"
+    return 0
+  fi
+  # 统一入口也选不出来：删掉该域钉定，回落加速表/系统默认 IPv4。删除走 pin_del（同一把锁），
+  # 不再自己 awk 重写状态表——那条裸写路径正是「并发覆盖」的来源之一。
+  pin_del "$_hd" && log "IPv6：$_hd 所有段均不可用，已回切 IPv4 默认解析"
   if [ -f "${PINWIN:-/data/adb/ghsni-pinwin}" ]; then
     awk -v d="$_hd" '$1 != d' "$PINWIN" > "$PINWIN.new" 2>/dev/null && mv "$PINWIN.new" "$PINWIN"
   fi
-  write_hosts && log "IPv6：$_hd 所有段均不可用，已回切 IPv4 默认解析"
   return 1
 }
 
@@ -295,9 +302,8 @@ prio_guard() {
   case "$_first" in
     *'! --dport 53'*'--uid-owner 0'*) ;;
     *)
-      while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
-      iptables -t nat -I OUTPUT 1 -p tcp ! --dport 53 -m owner --uid-owner 0 -j RETURN 2>/dev/null \
-        && log "优先级：uid 0 例外已重建为带 DNS(53) 放行的版本，置于第 1 行"
+      # v3.0.5：改为调用公共实现（清光再插一条，带锁），不再自带一份删不掉的旧规格。
+      ipt_uid0_sync && log "优先级：uid 0 例外已重建为带 DNS(53) 放行的版本，置于第 1 行"
       ;;
   esac
   _r443=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -m1 -- '--dport 443')
@@ -307,9 +313,14 @@ prio_guard() {
   esac
   log "优先级：本模块 443 规则被别的模块插队（当前链首 443 指向别处），重新插回链首"
   for c in $GH_CIDRS; do
-    while iptables -t nat -D OUTPUT -p tcp -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null; do :; done
-    iptables -t nat -I OUTPUT 2 -p tcp -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null
+    while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null; do :; done
+    _p0=$(dyn_ret_pos 2>/dev/null)
+    [ -z "$_p0" ] && _p0=0
+    [ "$_p0" = "0" ] && _p0=2
+    iptables -t nat -I OUTPUT "$_p0" -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null
   done
+  # v3.2.9：上面这一轮插完，再把链序收口一次（uid0 RETURN 必须仍在所有 REDIRECT 之前）
+  ipt_uid0_ensure >/dev/null 2>&1 && : || log "优先级：uid 0 例外被顶到重定向之后，已拉回链首"
 }
 
 tick() {
@@ -318,6 +329,10 @@ tick() {
   # 只有把兜底层整体关掉（ST_FB=0）时，才由哨兵自己承担这项巡检，避免两处重复判断。
   if [ "${ST_FB:-1}" = "1" ]; then :; else revive_guard; fi
   # v1.6.3：优先级维护——本模块要让位给别的模块时自动抢回链首
+  # v3.3.0：先校验一遍链序（uid0 例外必须在所有 REDIRECT 之前），被顶下去就拉回来。
+  # 这一步很便宜（两次 iptables -L），但能挡住「规则越插越多把放行顶到链尾」这类渐进性自环。
+  ipt_uid0_ensure >/dev/null 2>&1
+  [ $? = 1 ] && log "规则链序：uid 0 例外被顶到重定向之后，已拉回链首"
   prio_guard
   # v1.6.1：候选池坏名单自动维护——攒到上限就整体清空，下次发现会重新试这些地址，
   # 避免坏名单长期压死候选池（以前只能手动删文件）
@@ -398,6 +413,11 @@ tick() {
 }
 
 while true; do
+  # v3.1.0：每轮重写 pidfile。原来是「启动时写一次」，热加载/手动重启后如果旧 pidfile 还留在
+  # /data/local/tmp（杀掉旧进程不会清它），新哨兵虽然写了新 pid，但只要有别的入口把文件盖回旧值，
+  # 或旧文件在竞态里被保留，就会出现「pidfile=旧 pid、实际=新 pid」，卸载/停止按旧 pid 杀不掉。
+  # 每轮重写一次，最迟一个循环就自愈，成本一次小文件写。
+  echo $$ > "$STPID" 2>/dev/null
   # v1.4.8：日志轮转挪到循环开头。原来只在 tick 里跑，PIN_EVERY=0 时 tick 直接返回，
   # 日志会无限长
   log_rotate
@@ -558,7 +578,16 @@ while true; do
       fi
       restarted=1
       fails=0
-      sleep 5
+      # v3.0.6：固定睡 5s 改成等代理真就绪（进程在 + 端口在听），最多 5s。
+      # 没有 netstat 的机型退化为只判进程，仍然最多等 5s，不比旧行为差。
+      _i=0
+      while [ $_i -lt 25 ]; do
+        if [ -n "$(pidof ciadpi)" ]; then
+          command -v netstat >/dev/null 2>&1 || break
+          netstat -tln 2>/dev/null | grep -q ":$(( ${CIPORT:-1081} )) " && break
+        fi
+        sleep 0.2; _i=$((_i+1))
+      done
       pr_set cooldown_until $(( $(date +%s) + 30 ))
       continue
     fi

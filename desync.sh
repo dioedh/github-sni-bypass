@@ -37,7 +37,10 @@ s1|-s 1+s
 sf|-s 1+s -f 1+s -t 8"
 LIST=${ST_DESYNC_LIST:-$DEF_LIST}
 
-log() { echo "$(date '+%F %T') [ds] $*" >> "$LOG"; }
+# v3.3.1：日志统一走容量守卫（唯一实现在 hosts-conf.sh 的 pb_log_cap）
+[ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh" 2>/dev/null
+[ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh" 2>/dev/null
+log() { type pb_log_cap >/dev/null 2>&1 && pb_log_cap; echo "$(date '+%F %T') [ds] $*" >> "$LOG"; }
 
 # 预设表按行解析：名字|参数
 preset_names() {
@@ -236,3 +239,4 @@ case "$1" in
   *)
     echo "用法：sh desync.sh show | tail | set <名字> | next | auto [<原因>] | test" ;;
 esac
+

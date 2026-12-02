@@ -33,7 +33,7 @@ sentinel.sh 定时看住上面所有环节
 
 状态文件都在 `/data/adb/`：`ghsni-pins`（钉定）、`ghsni-hosts`（工作副本）、`ghsni-acc-bad`（坏 IP）、`ghsni-probe`（探测缓存）、`ghsni.log`（日志）。
 
-## 分层结构（v3.0.1）
+## 分层结构（v3.1.0）
 
 模块按六层组织，每层只有一个负责人，其它脚本只能调用、不各写一份：
 
@@ -49,6 +49,17 @@ sentinel.sh 定时看住上面所有环节
 **核心与兜底**：真正不可替代的只有五件事——TLS 分片代理（`ciadpi`）、15 网段定点重定向、hosts 钉定、加速表同步、哨兵自愈。其余（IPv6 备用通道、Fastly 后备、MSS clamp、fallback 三态、启动失败摘规则等）全部是兜底，主路正常时它们不动作。
 
 两条收敛规则：**健康判定**只有 `fallback.sh guard` 一个入口（`ST_FB=0` 时才由哨兵接管）；**分片自适应**只有 `desync.sh` 一套（`ST_ARG_AUTO` 默认关）。
+
+**域名分级（v3.0.2）**：失败要不要当回事，由 `config.conf` 的 `DOM_CORE` / `DOM_ASSET` / `DOM_STATIC` / `DOM_TRACK` 决定，查询只有 `probe.sh` 的 `pb_group()` 一份实现。
+
+| 组 | 域名 | 失败处理 |
+| --- | --- | --- |
+| A 核心 | `api`、主站、`gist`、`codeload`、`uploads` | 必须处理 |
+| B 资产 | `raw`、`objects`、`release-assets`、`media` | 计入窗口失败率，达阈值换 |
+| C 静态 | `avatars`、`user-images`、`camo`、`githubassets` | 只记 `ghsni-static`，不换 IP |
+| X 遥测 | `collector`、`alive` | 不关注 |
+
+以前头像与 raw 同权，最近 6 轮挂 3 次就全局换节点——等于为一张图把还能用的 raw 钉定换掉。现在 C 组不进窗口、不进坏名单，WebUI 里单独显示为「仅记录不换 IP」。
 ## 安装
 
 ```sh
@@ -58,6 +69,17 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-<版�
 ```
 
 装完重启一次生效。**卸载就在 Magisk App 里删模块**，别 `rm -rf` 模块目录（那样 `uninstall.sh` 不执行，进程和规则会留下）。
+
+## 包校验
+
+本模块不在运行包里内置校验逻辑。每个版本的 zip 附 sha256 值，发布时写在 README 与 Release 说明里；下载后比对一致再装即可。
+
+```sh
+# Windows
+certutil -hashfile github-sni-bypass-vX.Y.Z.zip SHA256
+# Android / Linux
+sha256sum github-sni-bypass-vX.Y.Z.zip
+```
 
 ## 更新
 

@@ -15,7 +15,13 @@ PIDF=/data/local/tmp/ghsni-st.pid
 CIPORT=1081
 [ -f /data/adb/modules/github-sni-bypass/config.conf ] && . /data/adb/modules/github-sni-bypass/config.conf && CIPORT=${CIPORT:-1081}
 
-log() { echo "[clean] $*"; echo "$(date '+%Y-%m-%d %H:%M:%S') [clean] $*" >>"$LOG" 2>/dev/null; }
+# v3.3.1：clean.sh 必须在模块目录被删后仍能跑，所以不 source 共享库，这里是唯一一份内联容量守卫
+log() {
+  echo "[clean] $*"
+  _cmax=${LOG_MAX:-204800}
+  [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt "$_cmax" ] 2>/dev/null && mv -f "$LOG" "$LOG.1" 2>/dev/null
+  echo "$(date '+%Y-%m-%d %H:%M:%S') [clean] $*" >>"$LOG" 2>/dev/null
+}
 
 # 1. 停哨兵（先停，否则它会立刻把 ciadpi 和规则拉回来）
 if [ -f "$PIDF" ]; then
@@ -27,7 +33,19 @@ if [ -f "$PIDF" ]; then
   rm -f "$PIDF"
 fi
 # 兜底：按命令行特征找残留哨兵（v1.6.1：原来匹配 ghsni-st.pid，哨兵命令行里没有这个串，永远找不到）
-for p in $(pgrep -f "sentinel.sh" 2>/dev/null); do
+# v3.1.0：只认本模块目录。原来裸匹配 sentinel.sh，实测会把隔壁 /data/adb/agh-coexist 的同名哨兵
+# 一起杀掉（它也叫 sentinel.sh），属于跨模块误伤；历史版本用 `sh ./sentinel.sh` 启动的，
+# 用 /proc/<pid>/cwd 是否指向本模块目录来收口。
+for p in $(pgrep -f "sentinel" 2>/dev/null); do
+  case "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)" in
+    *"/data/adb/modules/github-sni-bypass/sentinel.sh"*) ;;
+    *)
+      _cwd=$(readlink "/proc/$p/cwd" 2>/dev/null)
+      case "$_cwd" in
+        /data/adb/modules/github-sni-bypass*) ;;
+        *) continue ;;
+      esac ;;
+  esac
   kill "$p" 2>/dev/null
   log "哨兵残留已清理 pid=$p"
 done
@@ -74,7 +92,9 @@ if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
 else
   log "hosts 挂的不是本模块文件（或是系统自带挂载点），不动它"
 fi
-rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-acc /data/adb/ghsni-acc-stamp /data/adb/ghsni-acc-bad /data/adb/ghsni-acc-src /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-520-src /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new
+rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-acc /data/adb/ghsni-acc-stamp /data/adb/ghsni-acc-bad /data/adb/ghsni-acc-src /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-520-src /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new /data/adb/ghsni-directset /data/adb/ghsni-race
 
 echo
 log "清理完成，建议 adb reboot。"
+
+

@@ -10,7 +10,9 @@ if [ -f /data/local/tmp/ghsni-st.pid ]; then
   kill -9 "$(cat /data/local/tmp/ghsni-st.pid)" 2>/dev/null
   rm -f /data/local/tmp/ghsni-st.pid
 fi
-for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/sentinel.sh/ && !/awk/ {print $1}'); do
+# v3.1.0：只杀本模块的哨兵。裸匹配 sentinel.sh 会把 /data/adb/agh-coexist 的同名哨兵一起杀掉，
+# 卸载本模块却让隔壁模块失去自愈，属于跨模块误伤。
+for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/github-sni-bypass\/sentinel\.sh/ && !/awk/ {print $1}'); do
   kill -9 "$p" 2>/dev/null
 done
 
@@ -50,7 +52,7 @@ b=$(stat -c '%d:%i' /data/adb/ghsni-hosts 2>/dev/null)
 if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
   umount /system/etc/hosts 2>/dev/null
 fi
-rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-acc /data/adb/ghsni-acc-stamp /data/adb/ghsni-acc-bad /data/adb/ghsni-acc-src /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-520-src /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new
+rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-acc /data/adb/ghsni-acc-stamp /data/adb/ghsni-acc-bad /data/adb/ghsni-acc-src /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-520-src /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new /data/adb/ghsni-directset /data/adb/ghsni-race
 # v1.6.5：切法状态与 MSS 值也要清——留着会让重装后沿用旧 cur / 旧坏名单
 rm -f /data/adb/ghsni-desync /data/adb/ghsni-mss-val
 
@@ -58,3 +60,4 @@ rm -f /data/local/tmp/ghsni-svc.lock
 rm -rf /data/local/tmp/ghsni-svc.lock.d
 
 rm -f /data/adb/ghsni.log
+

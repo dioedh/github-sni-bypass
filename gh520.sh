@@ -68,31 +68,45 @@ gh_lock() {
 gh_unlock() { rm -f "$PG_LOCK"; rmdir "$PG_LOCKD" 2>/dev/null; }
 
 # 拉取：必须用 uid 2000（root 命中 uid0 RETURN 绕开重定向，直连会被 SNI 阻断）
-# v2.0.3：单源拉取抽成 fetch_one，外面套候选池轮询
-fetch_one() { # url -> 0 = 拿到可解析的表（内容已写入 $RAW）
-  su 2000 -c "curl -s -m 25 -L '$1'" 2>/dev/null > "$RAW"
-  [ -s "$RAW" ] || return 1
+# v3.0.6：fetch_one 改成「URL + 输出文件」两个参数，供并发拉取用。
+# 原来写死 $RAW，多个源并发时会互相踩写。
+fetch_one() { # url outfile -> 0 = 拿到可解析的表（内容已写入 $2）
+  su 2000 -c "curl -s -m 25 -L '$1'" 2>/dev/null > "$2"
+  [ -s "$2" ] || return 1
   # 至少 3 条「IP + github 域名」才认。旧写法只 grep -c 且忽略返回值，403 页/半截响应也能过
-  n=$(awk 'NF >= 2 && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && tolower($0) ~ /github/ {c++} END {print c + 0}' "$RAW" 2>/dev/null)
+  n=$(awk 'NF >= 2 && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && tolower($0) ~ /github/ {c++} END {print c + 0}' "$2" 2>/dev/null)
   [ "${n:-0}" -ge 3 ] || return 1
   return 0
 }
 
-# v2.1.5：三源全拉合并。原来第一个成功就 return，其余源根本不拉，只有别源才有的域名就补不上。
+# v2.1.5：多源全拉合并。原来第一个成功就 return，其余源根本不拉，只有别源才有的域名就补不上。
 # 现在每个源都拉、按行堆到一起，随后 parse 再按域名去重（先到先得，源顺序即优先级）。
+# v3.0.6：改成并发拉取。原来逐源串行、每源 -m 25，主力源超时要空等满 25s 才轮到下一个，
+# 冷启动/刷新时多源就白等几十秒。现在同时拉、一起等，总耗时 = 最慢的那个源（≤25s）。
+# 合并顺序仍按 URLS 里的源顺序拼接，去重优先级不变。
 fetch() {
+  _fd=${GHSNI_TMP:-/data/local/tmp}/.ghsni-520f.$$
+  rm -rf "$_fd"; mkdir -p "$_fd" 2>/dev/null
   _tried=0; _ok=0
-  rm -f "$RAWALL"
+  i=0
   for _u in $URLS; do
-    _tried=$((_tried + 1))
-    if fetch_one "$_u"; then
+    i=$((i+1)); _tried=$((_tried + 1))
+    ( fetch_one "$_u" "$_fd/$i.raw" && : > "$_fd/$i.ok" ) &
+  done
+  wait
+  rm -f "$RAWALL"
+  i=0
+  for _u in $URLS; do
+    i=$((i+1))
+    if [ -f "$_fd/$i.ok" ]; then
       _ok=$((_ok + 1))
-      cat "$RAW" >> "$RAWALL" 2>/dev/null
-      log "拉取成功：$_u（$(wc -l < "$RAW") 行）"
+      cat "$_fd/$i.raw" >> "$RAWALL" 2>/dev/null
+      log "拉取成功：$_u（$(wc -l < "$_fd/$i.raw") 行）"
     else
       log "拉取失败（空响应或解析不出条目）：$_u"
     fi
   done
+  rm -rf "$_fd"
   if [ "$_ok" -eq 0 ]; then
     log "候选池 $_tried 个源全部失败，保留旧表"
     rm -f "$RAWALL"
@@ -309,7 +323,30 @@ do_check_locked() {
   # 唯一活着的 20.27.177.113 恰在 GHACC_GH_AVOID 里、其余候选都在坏名单，逐个硬跳过之后
   # 只剩「候选全不通，暂不改动」，主站就一直挂在已被 RST 的 IP 上，表现成「间歇不通」。
   tested=""
+  # v3.1.0：快速通道——直接取并发测速（pb_batch，走 uid2000 代理口径）里当下最快的一个，
+  # 单次 HEAD 且在 2.5s 内通过就写入。
+  # 旧实现每个候选都走 pb_stable（两次探测 + 间隔 3 秒，串行），实测封锁窗口里整轮要 50~60 秒，
+  # 而主站候选 IP 现在每 1~2 分钟就被 RST，等这一轮跑完新 IP 也死了，表现为「一直在换、一直 000」。
+  # 单次确认足够：60 秒后还会再检一次，误选也会被下一轮纠正。
+  first=""
+  for ip in $best; do gh_main_ip "$ip" || continue; first=$ip; break; done
+  if [ -n "$first" ] && [ "$first" != "$cur" ]; then
+    _h=$(pb_head github.com "$first" 2>/dev/null); _hc=${_h%% *}; _ht=${_h##* }
+    case "$_hc" in
+      200|301|302)
+        if awk -v t="${_ht:-9}" 'BEGIN{exit !(t + 0 < 2.5)}'; then
+          if set_gh_ip "$STATE_ACC" "$first"; then
+            write_hosts
+            pr_set gh_stall 0
+            gh_win reset >/dev/null
+            log "github.com 已切到 $(awk '$1 == "github.com" {print $2; exit}' "$STATE_ACC")（并发测速首选，HEAD ${_hc}@${_ht}s）"
+            return 0
+          fi
+        fi ;;
+    esac
+  fi
   cands="$best $FB"
+  _tried=0
   for mode in normal avoid bad; do
     for ip in $cands; do
       gh_main_ip "$ip" || continue
@@ -321,6 +358,8 @@ do_check_locked() {
         bad)    ;;
       esac
       tested="$tested $ip"
+      _tried=$((_tried + 1))
+      [ "$_tried" -gt 3 ] && break
       if probe_gh_stable "$ip"; then
         set_gh_ip "$STATE_ACC" "$ip" || continue
         write_hosts
@@ -344,6 +383,52 @@ do_check_locked() {
 # 现场证据：每 120 秒一条撞锁日志，撞锁者 pid 与持锁者 pid 完全相同、启动时刻也相同。
 do_check() {
   do_check_locked
+  do_check_res
+}
+
+# v3.0.7：资源域（raw / avatars / objects）也做 120s 级快速自愈，不再只等 1 小时 tick 的
+# 3 次窗口。实测运营商会对 185.199 内容段整段轮换封锁：raw 钉在 185.199 时会 000 一小时以上，
+# 而同一时刻 151.101.48.133 是 301/0.6s。这里单域短探 + 对照域交叉判定：
+# 该域不通、但链路正常（对照域通）= 单段故障 → 只重选这一个域，不动其它域、不触发全局换节点。
+do_check_res() {
+  [ "${ST_RES_FASTCHECK:-1}" = "1" ] || return 0
+  [ -f "$STATE" ] || return 0
+  _fixed=0
+  while read -r _d _ip; do
+    case "$_d" in \#*) continue ;; esac
+    [ -z "$_d" ] && continue
+    [ -z "$_ip" ] && continue
+    case "$_d" in
+      raw.githubusercontent.com|avatars.githubusercontent.com|objects.githubusercontent.com) ;;
+      *) continue ;;
+    esac
+    pb_fatal "$_d" || continue
+    # 资源域 IP 多半不在 GH_CIDRS，必须走 pb_batch（它会补 /32），pb_one 会退回直连被 SNI 阻断。
+    _o=$(pb_batch "$_d" "$_ip" 2>/dev/null | awk -F'|' -v x="$_ip" '$1 == x')
+    _a=$(printf '%s' "$_o" | cut -d'|' -f2)
+    _c=$(printf '%s' "$_o" | cut -d'|' -f3)
+    _ar=$(printf '%s' "$_o" | cut -d'|' -f6)
+    [ "$_ar" = "0" ] && pb_drop_route "$_ip"
+    [ "$_a" = "1" ] && continue
+    [ "${_c:-000}" != "000" ] && continue
+    # 000 再给一次机会：并发补路由的竞态和瞬时抖动都会造出 000@0.0x 秒的假失败。
+    sleep 1
+    _o=$(pb_batch "$_d" "$_ip" 2>/dev/null | awk -F'|' -v x="$_ip" '$1 == x')
+    _a=$(printf '%s' "$_o" | cut -d'|' -f2)
+    _ar=$(printf '%s' "$_o" | cut -d'|' -f6)
+    [ "$_ar" = "0" ] && pb_drop_route "$_ip"
+    [ "$_a" = "1" ] && continue
+    if ! gh_cross_ok; then
+      log "资源域校验：$_d $_ip 不通，对照域也不通（整链限速），本轮不换"
+      continue
+    fi
+    _fixed=$((_fixed + 1))
+    _max=${ST_RES_FASTCHECK_MAX:-2}
+    [ "$_max" -gt 0 ] && [ "$_fixed" -gt "$_max" ] && break
+    log "资源域校验：$_d 钉定 $_ip 不通（对照域正常），单独重选该域"
+    sh "$MODDIR/rotate.sh" reprobe "$_d" >>"$LOG" 2>&1
+  done < "$STATE"
+  return 0
 }
 
 # v1.6.1：抽样实测。加速表是第三方给的，除 github.com 外其它条目从来没验证过。
@@ -415,26 +500,61 @@ full_check() { # 就地在 $RAW.pins 上剔除确认失败的条目
   rm -f "$CF" "$CF.doms"
   awk '$1 != "github.com" {print $1}' "$RAW.pins" | sort -u > "$CF.doms" 2>/dev/null
   [ -s "$CF.doms" ] || { rm -f "$CF" "$CF.doms"; return 0; }
+  # v3.0.6：首测由「逐域串行」改成「多域并行」。原来一个域一个域地 pb_batch，
+  # 27 个域光排队就要四十秒左右。现在同时探几个域，每个域内部仍是 pb_batch（域内并发 6 个 IP）。
+  # 关键：pb_batch 的中间目录是 "${PB_TMP}.$$"，同一个父 shell 派生的子 shell 里 $$ 相同，
+  # 多域并行会共用目录互相 rm -rf —— 所以每个域必须给独立的 PB_TMP 前缀（见下面的 p$_dn）。
+  # 判定口径不变：每个域仍走 pb_batch 的补路由/撤路由与响应码规则，只是域与域之间重叠等待。
+  FC="${GHSNI_TMP:-/data/local/tmp}/.gh520-fc.$$"
+  rm -rf "$FC"; mkdir -p "$FC" 2>/dev/null
+  _fconc=${GHACC_FCONC:-2}
+  case "$_fconc" in ''|*[!0-9]*) _fconc=2 ;; esac
+  [ "$_fconc" -ge 1 ] 2>/dev/null || _fconc=2
+  _dn=0; _fn=0
   while read -r d; do
     [ -z "$d" ] && continue
     ips=$(awk -v d="$d" '$1 == d {print $2}' "$RAW.pins")
     [ -z "$ips" ] && continue
-    pb_batch "$d" $ips 2>/dev/null | while IFS='|' read -r ip alive code rt spd added; do
-      [ -z "$ip" ] && continue
-      [ "$added" = "1" ] && pb_drop_route "$ip"
-      printf '%s|%s|%s|%s|%s\n' "$d" "$ip" "$alive" "$code" "$rt" >> "$CF"
-    done
+    _dn=$((_dn + 1))
+    (
+      PB_TMP="$FC/p$_dn" pb_batch "$d" $ips 2>/dev/null | while IFS='|' read -r ip alive code rt spd added; do
+        [ -z "$ip" ] && continue
+        [ "$added" = "1" ] && pb_drop_route "$ip"
+        printf '%s|%s|%s|%s|%s\n' "$d" "$ip" "$alive" "$code" "$rt" >> "$FC/res"
+      done
+    ) &
+    _fn=$((_fn + 1))
+    [ "$_fn" -ge "$_fconc" ] && { wait; _fn=0; }
   done < "$CF.doms"
+  wait
+  [ -f "$FC/res" ] && cat "$FC/res" >> "$CF"
+  rm -rf "$FC"
   [ -s "$CF" ] || { rm -f "$CF" "$CF.doms"; return 0; }
   n_retry=${GHACC_FCHECK_RETRY:-2}
   gap=${GHACC_FCHECK_GAP:-2}
   okn=0; failn=0
   : > "$CF.del"
+  # v3.0.6：失败条目复测改并发。原来逐条串行，每条 pb_stable 要跑 n_retry 次、每次之间还睡 gap，
+  # 限速期失败条目一多（实测 30 条量级）一轮就要上百秒。判定口径不变——每条仍走 pb_stable 的
+  # 重试次数与间隔，只是不同条目之间并行。并发度 GHACC_FCHECK_CONC 默认 3，别开太大：
+  # 复测本来就集中在疑似限速期，瞬时连接数拉高会放大误判（虽然整体失败率保护仍会挡住误删）。
+  RF="$CF.retry"; rm -f "$RF"
+  _conc=${GHACC_FCHECK_CONC:-3}
+  _rn=0
   while IFS='|' read -r d ip alive code rt; do
-    if [ "$alive" = "1" ]; then okn=$((okn + 1)); continue; fi
-    if pb_stable "$d" "$ip" "$n_retry" "$gap"; then
-      okn=$((okn + 1)); continue
-    fi
+    [ -z "$ip" ] && continue
+    if [ "$alive" = "1" ]; then printf '1|%s|%s\n' "$d" "$ip" >> "$RF"; continue; fi
+    (
+      if pb_stable "$d" "$ip" "$n_retry" "$gap"; then printf '1|%s|%s\n' "$d" "$ip"
+      else printf '0|%s|%s\n' "$d" "$ip"; fi
+    ) >> "$RF" &
+    _rn=$((_rn + 1))
+    [ "$_rn" -ge "$_conc" ] && { wait; _rn=0; }
+  done < "$CF"
+  wait
+  while IFS='|' read -r st d ip; do
+    [ -z "$ip" ] && continue
+    if [ "$st" = "1" ]; then okn=$((okn + 1)); continue; fi
     failn=$((failn + 1))
     if bad_has "$ip"; then
       # 24h 内已经失败过一次 → 这次仍失败，先列为「待删」，是否真删由下面的整体失败率决定
@@ -443,7 +563,8 @@ full_check() { # 就地在 $RAW.pins 上剔除确认失败的条目
       log "全量过滤：$d $ip 首测+复测均失败（首次，记坏观望，不删）"
     fi
     bad_put "$ip"
-  done < "$CF"
+  done < "$RF"
+  rm -f "$RF"
   ndel=$(wc -l < "$CF.del" 2>/dev/null); ndel=${ndel:-0}
   # v1.6.10：整体失败率保护。限速期里「测不通」和「IP 真死」长得一样，如果这一轮失败过半，
   # 一律只记坏名单、不删表——否则一次 2 小时的限速就能把整张表删空，页面反而更差。

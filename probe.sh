@@ -151,9 +151,53 @@ pb_head() { # 域名 ip [超时] -> "响应码 耗时"
   echo "$o"
 }
 
+# v3.2.0 判活单入口：一次给出「用户实际走的那条路能不能用」，顺带告诉调用方直连单独能不能用。
+# 为什么要它：全模块 25 处 curl，一部分用 su 2000（走代理=用户真实路径），一部分裸跑（root，
+# 被 uid0 RETURN 放行=直连）。同一个 IP「直连 200 / 代理 000」是两个结论，而用户走的是代理。
+# 实测 github.com 直连 200@0.2s、代理 000@6s，被直连结果盖住，判成"健康"。
+# 输出一行：ok | direct_only | dead，并设置 PB_CODE / PB_T / PB_BYTES / PB_DCODE。
+pb_judge() { # 域名 ip [超时]
+  _jd=$1; _ji=$2; _jt=${3:-8}
+  # v3.2.0：IPv6 按地址族分流。IPv6 通道在本模块里天生「只能直连」——内核没有 nat6、
+  # ciadpi 的透明模式读不到 IPv6 的 SO_ORIGINAL_DST，所以 v6 流量根本不进代理。
+  # 对 v6 钉定再拿「代理路径」去判，等于永远判死，会让同一个域在几个 v6 段之间来回换。
+  # v6 一律以直连为准，v4 才用「代理判定 + 直连对照」。
+  case "$_ji" in
+    *:*)
+      PB_DCODE=$(curl -6 -s -o /dev/null -m 5 --resolve "$_jd:443:[$_ji]" -w '%{http_code}' "$(pb_url "$_jd")" 2>/dev/null)
+      [ -z "$PB_DCODE" ] && PB_DCODE=000
+      PB_CODE=$PB_DCODE; PB_BYTES=0; PB_T=0; PB_PATH="v6-direct"
+      return 0 ;;
+  esac
+  PB_PATH="proxy"
+  set -- $(pb_one "$_jd" "$_ji" "$_jt")
+  PB_CODE=${1:-000}; PB_BYTES=${2:-0}; PB_T=${3:-0}
+  PB_DCODE=-
+  # 主判据：代理路径（用户实际走这条）通过才算可用
+  if pb_code_ok "$_jd" "$PB_CODE" && ! pb_slow "$PB_BYTES" "$PB_T"; then
+    return 0   # 打印由下面统一 echo，避免调用方误读
+  fi
+  # 代理不通时补一次直连对照，区分「模块/链路代理有问题」与「IP 彻底死」
+  case "$_ji" in
+    *:*) _jr="[$_ji]"; _jv6="-6" ;;
+    *)   _jr="$_ji";   _jv6="" ;;
+  esac
+  PB_DCODE=$(curl -s $_jv6 -o /dev/null -m 5 --resolve "$_jd:443:$_jr" -w '%{http_code}' "$(pb_url "$_jd")" 2>/dev/null)
+  [ -z "$PB_DCODE" ] && PB_DCODE=000
+  return 0
+}
+
+# 同上但直接输出结论字符串，供日志/WebUI 用
+pb_judge_state() { # 域名 ip [超时] -> ok|direct_only|dead
+  pb_judge "$@"
+  if pb_code_ok "$1" "$PB_CODE"; then echo ok
+  elif [ "$PB_DCODE" != "000" ] && [ -n "$PB_DCODE" ] && [ "$PB_DCODE" != "-" ]; then echo direct_only
+  else echo dead
+  fi
+}
+
 # 一次探测 + 判定，输出 "可用(0/1) 响应码 耗时 字节"
-pb_check() { # 域名 ip [超时]
-  _d=$1; _ip=$2
+pb_check() { # 域名 ip [超时]  _d=$1; _ip=$2
   set -- $(pb_one "$_d" "$_ip" "${3:-$PB_TO}")
   if pb_alive "$_d" "$1" "$2" "$3"; then echo "1 $1 $2 $3"; else echo "0 $1 $2 $3"; fi
 }
@@ -215,14 +259,21 @@ pb_batch() { # 域名 ip...  （结果行写 stdout，中间文件放进程唯�
 
 pb_ensure_route() { # ip：0=本次补的 1=本来就有 2=补失败
   p=${CIPORT:-1081}
-  iptables -t nat -C OUTPUT -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$p" 2>/dev/null && return 1
-  iptables -t nat -I OUTPUT 2 -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$p" 2>/dev/null || return 2
+  # v3.0.6：加 -w 2（等 xtables 锁）。加速表首测现在是多域并行，同一时刻会有十几个
+  # 补/撤 /32 的路由操作，锁冲突不等待会直接失败，那个 IP 就退回直连探测、被 SNI 阻断
+  # 误判成死节点。老 iptables 不认识 -w 时会失败，行为与以前相同（不算倒退）。
+  iptables -w 2 -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$1" --dport 443 -j REDIRECT --to-ports "$p" 2>/dev/null && return 1
+  # v3.2.9：插在 uid0 RETURN 之后，不能写死 2。写死 2 会在并发补路由时把 RETURN 一路往下顶。
+  _p0=$(ipt_uid0_pos)
+  _p0=$(( ${_p0:-0} + 1 ))
+  [ "$_p0" -lt 1 ] && _p0=1
+  iptables -w 2 -t nat -I OUTPUT "$_p0" -p tcp -m owner ! --uid-owner 0 -d "$1" --dport 443 -j REDIRECT --to-ports "$p" 2>/dev/null || return 2
   return 0
 }
 
 pb_drop_route() { # ip
   p=${CIPORT:-1081}
-  while iptables -t nat -D OUTPUT -p tcp -d "$1" --dport 443 -j REDIRECT --to-ports "$p" 2>/dev/null; do :; done
+  while iptables -w 2 -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$1" --dport 443 -j REDIRECT --to-ports "$p" 2>/dev/null; do :; done
 }
 
 # ---- 公共小件（v2.1.7）----
@@ -232,19 +283,115 @@ pb_drop_route() { # ip
 # 日志。TAG 取代各脚本自带的 [st] / [acc] / [dns]
 pb_logf() { # tag msg...   只写日志文件
   _t=$1; shift
+  type pb_log_cap >/dev/null 2>&1 && pb_log_cap
   echo "$(date '+%F %T') [$_t] $*" >> "${LOG:-/data/adb/ghsni.log}"
 }
 pb_log() { # tag msg...    写日志文件并回显
   _t=$1; shift
+  type pb_log_cap >/dev/null 2>&1 && pb_log_cap
   _m="$(date '+%F %T') [$_t] $*"
   echo "$_m" >> "${LOG:-/data/adb/ghsni.log}"
   echo "$_m"
+}
+
+# ---- 规则维护 ----
+# 保证 nat OUTPUT 里 uid 0 例外「恰好一条、且在链首」。
+# 这条规则让 root 自己的上游连接绕过 443 重定向（否则自环），但 53 要放行留 DNS 过滤。
+# 以前 service.sh / sentinel.sh 各写一份：-D 的规格漏了「! --dport 53」永远删不掉，
+# 判据又只看链首，被别的模块挤下去就再插一条，实测会堆成多条。
+# 现在只留这一份实现：按 -S 全规格清光 → 插回链首；mkdir 锁防两个进程同时清插。
+ipt_uid0_sync() {
+  _lk="${GHSNI_TMP:-/data/local/tmp}/ghsni-ipt.lock.d"
+  if ! mkdir "$_lk" 2>/dev/null; then
+    sleep 0.2 2>/dev/null || sleep 1
+    mkdir "$_lk" 2>/dev/null || return 0   # 对方正在改，交给它
+  fi
+  while :; do
+    _l=$(iptables -w 2 -t nat -S OUTPUT 2>/dev/null | grep -- '--uid-owner 0' | grep 'RETURN' | head -n 1)
+    [ -z "$_l" ] && break
+    set -- $_l
+    shift
+    iptables -w 2 -t nat -D "$@" 2>/dev/null || break
+  done
+  # v3.4.0：必须 -w 且带重试。本机 gsnishaper / agh-coexist 也在改 nat 表，
+  # 不带 -w 时一旦撞上 xtables 锁，iptables 直接退出、插入静默失败，
+  # 而链上又确实存在一条旧的 uid0 RETURN（被压在 REDIRECT 之后），
+  # 判据以为「有就不用管」，结果 root 出站被拽进代理成自环（实测 uid0 在 37 行、34 条 REDIRECT 全在它上面）。
+  _ui=0
+  while [ $_ui -lt 3 ]; do
+    if iptables -w 2 -t nat -I OUTPUT 1 -p tcp ! --dport 53 -m owner --uid-owner 0 -j RETURN 2>/dev/null; then
+      break
+    fi
+    sleep 0.3 2>/dev/null || sleep 1
+    _ui=$((_ui + 1))
+  done
+  rmdir "$_lk" 2>/dev/null
+  ipt_uid0_pos >/dev/null 2>&1
+  return 0
+}
+
+# v3.2.9：uid 0 例外「位置」的唯一守卫。
+# 缺陷：所有规则插入都是往链首方向插（-I OUTPUT 1 / -I OUTPUT 2），每插一条就把 uid0 RETURN
+# 往下顶一格。并发重建时几十条 /32 轮番插入，实测把 RETURN 顶到第 46 行（在所有 REDIRECT 之后），
+# root 自己的探测连接于是被本模块抓走 → 自环 → 代理全 000，而直连对照正常。
+# 根因不是某一次插入的序号写错，而是「链序」这件事从来没人负责收口。这里补上：
+# 规则重建完必须校验一次，RETURN 不在任何 REDIRECT 之前就地把链序拉正。
+ipt_uid0_pos() { # 返回 uid0 RETURN 的行号，没有则空
+  iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '/owner UID match 0/{print $1; exit}'
+}
+
+ipt_uid0_ensure() { # 0=链序正确 1=已纠正 2=无需处理（没有本模块规则）
+  _r=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '$2=="REDIRECT"{print $1; exit}')
+  [ -z "$_r" ] && return 2
+  _u=$(ipt_uid0_pos)
+  if [ -n "$_u" ] && [ "$_u" -lt "$_r" ]; then return 0; fi
+  ipt_uid0_sync
+  return 1
 }
 
 # 空格分隔名单匹配（PIN_AVOID / GHACC_GH_AVOID 都走这里）
 pb_in_list() { # "名单串" 值 -> 0 = 命中
   case " ${1:-} " in *" $2 "*) return 0 ;; esac
   return 1
+}
+
+# ---- 域名分组（v3.0.2）----
+# 从 v3.0.2 起「失败要不要当致命」由一个显式分组决定，不再由调用方各自判断：
+#   core   api / 主站 / codeload / uploads —— 挂了等于模块没用，必须处理
+#   asset  raw / objects / release-assets / media —— 挂了内容拿不到，计入窗口失败率
+#   static avatars / user-images / camo / githubassets —— 只是图标样式，失败只记录
+#   track  遥测域，不关注
+# 分组表在 config.conf（DOM_CORE / DOM_ASSET / DOM_STATIC / DOM_TRACK），这里只做查询。
+# 没配 config 时用内置默认值，确保单独 source probe.sh 也能判。
+pb_group() { # 域名 -> core|asset|static|track|other
+  case " ${DOM_CORE:-api.github.com github.com gist.github.com codeload.github.com uploads.github.com api.githubcopilot.com} " in
+    *" $1 "*) echo core; return 0 ;; esac
+  case " ${DOM_ASSET:-raw.githubusercontent.com objects.githubusercontent.com release-assets.githubusercontent.com media.githubusercontent.com pkg-containers.githubusercontent.com github-registry-files.githubusercontent.com} " in
+    *" $1 "*) echo asset; return 0 ;; esac
+  case " ${DOM_STATIC:-avatars.githubusercontent.com user-images.githubusercontent.com camo.githubusercontent.com github.githubassets.com private-user-images.githubusercontent.com} " in
+    *" $1 "*) echo static; return 0 ;; esac
+  case " ${DOM_TRACK:-collector.github.com alive.github.com} " in
+    *" $1 "*) echo track; return 0 ;; esac
+  # v3.0.3：后缀族兜底。显式表没列到的 GitHub 子域按族归属，避免落到 other——
+  # other 在 pb_fatal 里一律算致命，unknown 子域一抖就会触发换 IP。
+  # 判断顺序在显式表之后，所以 raw/objects（asset）、avatars（static）仍按表走。
+  # 未知的 *.github.com 子域归 asset 而不是 core：core 是「单次失败即换 IP」，
+  # docs / help / 新开的 API 子域抖一次就换掉能用节点，代价不对等；
+  # asset 进窗口失败率，异常持续才会处理。github.com 本身与 api/codeload 等在显式表里仍是 core。
+  case "$1" in
+    *.githubassets.com|*.github.io) echo static; return 0 ;;
+    *.githubusercontent.com|github.com|*.github.com) echo asset; return 0 ;;
+  esac
+  echo other
+}
+
+# 该域的失败是否算「致命」（需要换 IP）。
+# static / track 的失败不算：为一张头像换掉能用的钉定，是拿好节点换坏结果。
+pb_fatal() { # 域名 -> 0 = 失败要处理
+  case "$(pb_group "$1")" in
+    static|track) return 1 ;;
+    *) return 0 ;;
+  esac
 }
 
 # 窗口失败率：保留最近 N 次结果（1 通 / 0 失败），返回窗口内失败个数。
@@ -288,3 +435,4 @@ pb_atomic() { # 目标文件 命令...   （命令里读原文件、写到 stdou
   _f=$1; shift
   "$@" > "$_f.t" 2>/dev/null && mv "$_f.t" "$_f" 2>/dev/null || { rm -f "$_f.t"; return 1; }
 }
+

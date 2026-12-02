@@ -16,7 +16,10 @@ SVCLOCK=${GHSNI_TMP:-/data/local/tmp}/ghsni-svc.lock.d
 FBLOCK=${GHSNI_TMP:-/data/local/tmp}/ghsni-fb.lock.d
 LOG=/data/adb/ghsni.log
 
-logf() { echo "$(date '+%F %T') [fb] $*" >> "$LOG"; }
+# v3.3.1：日志统一走容量守卫（唯一实现在 hosts-conf.sh 的 pb_log_cap）
+[ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh" 2>/dev/null
+[ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh" 2>/dev/null
+logf() { type pb_log_cap >/dev/null 2>&1 && pb_log_cap; echo "$(date '+%F %T') [fb] $*" >> "$LOG"; }
 
 fb_rules() {
   iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "--to-ports $CIPORT"
@@ -156,3 +159,4 @@ case "$1" in
     echo "用法：sh fallback.sh on | off | purge | status | guard"
     ;;
 esac
+
