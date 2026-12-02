@@ -1,6 +1,6 @@
 {
-  "version": "v3.3.5",
-  "versionCode": 105,
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v3.3.5/github-sni-bypass-v3.3.5.zip",
-  "changelog": "v3.3.5（多模块共存下不再自环）：443 重定向规则全部加 -m owner ! --uid-owner 0，root 出站永不匹配本模块规则，链序被别的模块重排也不会自环（实测 googledirect 升级后每约 30 秒把 uid0 顶到 30 行之后，旧版会整段失效、20 域只剩 6 个通）；检测侧 C04 判据由顺序改为 root 免疫。v3.3.4（检测侧判定收敛）：复查通过后要把新值写回采集文件，否则 L07/L08 仍用旧的 000/慢值判缺陷；W06/W07 复查时连页面状态一起重取（之前只重取实际值，页面侧的瞬时半份数据仍会误报）；L07 对「代理 000 而直连通」的域增加一次 2 秒复查。模块脚本无功能变更。"
+  "version": "v3.4.4",
+  "versionCode": 114,
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v3.4.4/github-sni-bypass-v3.4.4.zip",
+  "changelog": "v3.4.4（动态 IP 的 QUIC 拦截补齐）：新增 dyn_quic_sync，运行期新出现的动态 IP 与 443 规则成对增删 udp/443 REJECT —— Fastly/S3/13.107/57.155 等此前只有 443 转发、没有 QUIC 拦截，浏览器打 QUIC 即绕过模块；动态规则改用独立标记 ghsni-dyn / ghsni-quic-dyn，修掉\"按 /32 判动态\"把静态单 IP 误删（15 条被打成 5 条）；service.sh 增加孤儿动态规则清理，按网段包含判定，避免误删落在静态 /22 内的 githubassets 优选 IP。同时修 gh520 锁路径被同名目录占位导致多实例并发重建规则表。\nv3.4.3：pinwatch 增加 trap，收到 INT/TERM 先 cleanup 再退出，避免残留子进程。\nv3.4.2：net_up 改用 ip route get 探测默认路由（Android 默认路由在 per-network 表，旧判据恒假）；整链不通时不换 IP。\nv3.4.1：看门狗改为 7 域并行走真实代理链路取响应码，2xx/3xx/4xx 算通，仅 000 判失败。\nv3.4.0：新增钉定看门狗 pinwatch，确认失败的 IP 记入全局坏名单，一次失败全域名受益；冷却期内连续 4 次不通强制再换；单域 000 而其余正常判单点故障立即换。"
 }

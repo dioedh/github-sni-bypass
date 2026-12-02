@@ -154,13 +154,68 @@ for c in $GH_CIDRS; do
 done
 log "iptables: GitHub $n 个网段 443 -> $CIPORT ready（插在 uid0 放行之后）"
 
+# v3.3.8：堵 QUIC 旁路（根因之一）。
+# GitHub 的 Fastly 段通过 Alt-Svc 通告 h3，Chrome / Firefox 会先用 UDP/443 打 QUIC。
+# 本模块只接管 TCP 443，QUIC 包既不 REDIRECT 也不被策略路由，等于走裸链；
+# 碰上按 SNI 的封锁就是「几百毫秒到几秒空等 → 回落 TCP」，叠加 TCP 侧的概率性 RST，
+# 表现就是「有时候发布页/资源就是加载不开」。
+# 这里对 GitHub 网段的 UDP/443 直接 REJECT（带 icmp-port-unreachable，浏览器立即回落 TCP），
+# 让所有 GitHub 流量都回到模块的分片路径。只作用于 GitHub 网段，不动其它网站的 QUIC。
+# 清旧再建（改过网段/关掉开关都不会留残规则），comment 便于精确清理。
+iptables -S OUTPUT 2>/dev/null | grep -- 'ghsni-quic' | while read -r line; do
+  set -- $line
+  shift
+  iptables -D "$@" 2>/dev/null
+done >/dev/null 2>&1
+if [ "${ST_QUIC_REJECT:-1}" = "1" ]; then
+  n_q=0
+  for c in $GH_CIDRS; do
+    iptables -I OUTPUT 1 -p udp -d "$c" --dport 443 -m comment --comment ghsni-quic \
+      -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && n_q=$((n_q + 1))
+  done
+  log "iptables: QUIC(UDP/443) 已拒 $n_q 个网段，浏览器回落 TCP"
+fi
+
 # v1.4.3：补上 hosts 里不在 GH_CIDRS 的 GitHub IP（/32 动态规则）
 if [ -f "$MODDIR/hosts-conf.sh" ]; then
   . "$MODDIR/hosts-conf.sh"
-  # v3.4.0：先清测速残留规则，再同步动态网段——残留会排在 uid0 之前，root 出站被拽进代理
+  # v3.3.6：先清测速残留规则，再同步动态网段——残留会排在 uid0 之前，root 出站被拽进代理
   race_cleanup
   dyn_apply
   log "iptables: 动态 /32 规则 $(cat /data/adb/ghsni-dyn 2>/dev/null | wc -l) 条"
+  # v3.4.4：清孤儿——旧格式（无 comment）遗留、状态文件里又不认识的 /32 443 规则。
+  # 重启/异常中断时 kernel 规则会跨进程存活，旧逻辑只按 DYNSTATE 删，孤儿会一直堆（实测 33 条 vs 应有 24 条）。
+  _keep=$(printf '%s\n' $GH_CIDRS; cat /data/adb/ghsni-dyn 2>/dev/null)
+  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -v -- '--comment ghsni-dyn' | grep -v -- '--comment ghsni-race' | while read -r _ol; do
+    _od=$(printf '%s\n' "$_ol" | sed -n 's/.*-d \([0-9][0-9.]*\/[0-9]*\) .*/\1/p')
+    [ -n "$_od" ] || continue
+    printf '%s\n' "$_keep" | grep -qxF "$_od" && continue
+    # 落在 GH_CIDRS 网段内的一律保留（githubassets 优选会插 185.199.x.215/32，属静态 /22 覆盖范围，
+    # 精确字符串比对会把它们误判成孤儿）
+    _cont=$(awk -v ip="$_od" -v list="$GH_CIDRS" '
+      function i2n(s, a) { split(s, a, "."); return ((a[1]*256+a[2])*256+a[3])*256+a[4] }
+      BEGIN {
+        split(ip, q, "/"); ipn = i2n(q[1]); n = split(list, c, " "); r = 0
+        for (i = 1; i <= n; i++) {
+          if (c[i] == "") continue
+          split(c[i], p, "/"); b = (p[2] == "" ? 32 : p[2]); dv = 2 ^ (32 - b)
+          if (int(ipn / dv) == int(i2n(p[1]) / dv)) { r = 1; break }
+        }
+        print r
+      }')
+    [ "$_cont" = "1" ] && continue
+    set -- $_ol; shift
+    iptables -D "$@" 2>/dev/null && log "iptables: 清孤儿动态规则 $_od"
+  done
+  # v3.3.8：动态 /32（Fastly / S3 等不在 GH_CIDRS 的 GitHub IP）同样堵 UDP/443，
+  # 否则 release-assets 这类走 Fastly 的域，浏览器仍会先打 QUIC 再回落。
+  # v3.4.4：动态规则用 -dyn 标记，便于运行期 dyn_quic_sync 精确增删，不碰静态 /32
+  for _ip in $(cat /data/adb/ghsni-dyn 2>/dev/null); do
+    iptables -C OUTPUT -p udp -d "$_ip/32" --dport 443 -m comment --comment ghsni-quic-dyn \
+      -j REJECT --reject-with icmp-port-unreachable 2>/dev/null \
+      || iptables -I OUTPUT 1 -p udp -d "$_ip/32" --dport 443 -m comment --comment ghsni-quic-dyn \
+           -j REJECT --reject-with icmp-port-unreachable 2>/dev/null
+  done
 fi
 
 # v1.6.5：MSS clamp——把 GitHub 443 的 TCP MSS 压小，让 ClientHello 天生跨多个 TCP 段。
@@ -234,6 +289,42 @@ if [ -z "$GHSNI_NO_SENTINEL" ]; then
       pb_logf start "开机自愈：$_cd 钉定 $_ci 不通（${_cc:-000}），单域重选"
       sh "$MODDIR/rotate.sh" reprobe "$_cd" >> "$LOG" 2>&1
     done
+  ) &
+fi
+
+# v3.4.0：钉定看门狗。哨兵的钉定校验把主站按「旁路」跳过、520 定向校验又要等一次同步，
+# 实测出现「github.com 钉定 IP 已整段不可达、主机名全 000 却没人换」的长窗口。
+# 看门狗用 TCP 建连（最便宜）30 秒巡检一遍钉定域，连续 2 次建不上就立刻单域重选。
+if [ -z "$GHSNI_NO_SENTINEL" ] && [ "${ST_PINWATCH:-1}" = "1" ] && [ -f "$MODDIR/pinwatch.sh" ]; then
+  _oldpw=$(ps -A -o PID,ARGS 2>/dev/null | grep -F "$MODDIR/pinwatch.sh" | grep -v grep | awk -v me="$$" '$1 != me {print $1}')
+  if [ -n "$_oldpw" ]; then
+    for _p in $_oldpw; do kill -9 "$_p" 2>/dev/null; done
+    log "清理旧看门狗：$(echo $_oldpw | tr '\n' ' ')"
+  fi
+  sh "$MODDIR/pinwatch.sh" >> "$LOG" 2>&1 &
+  log "pinwatch spawned"
+fi
+
+# v3.3.9：启动预热。ciadpi 的 -A 结果按 IP 缓存（-u 3600），但缓存冷启动是空的：
+# 用户第一次访问某个钉定 IP 时，ciadpi 才现场试参，静默丢弃要等满 -T 秒，
+# 用户看到的就是「点开发布页先转半天」。这里在规则就绪后逐域打一发，
+# 把每个钉定 IP 的可用参数提前探出来写进缓存，之后用户点击直接命中。
+# 顺序执行（并发会让 ciadpi 同时试参，反而互相拖慢），全程后台，不影响启动。
+if [ "${ST_WARMUP:-1}" = "1" ] && [ -z "$GHSNI_NO_SENTINEL" ]; then
+  (
+    sleep 6
+    _wu_t=${ST_WARMUP_T:-8}
+    _wu_ok=0
+    _wu_bad=""
+    _wu_list="github.com api.github.com raw.githubusercontent.com avatars.githubusercontent.com objects.githubusercontent.com release-assets.githubusercontent.com codeload.github.com github.githubassets.com user-images.githubusercontent.com camo.githubusercontent.com media.githubusercontent.com pkg-containers.githubusercontent.com collector.github.com github.io githubstatus.com api.individual.githubcopilot.com"
+    for _wd in $_wu_list; do
+      _wc=$(su 2000 -c "curl -s -o /dev/null -m $_wu_t -w '%{http_code} %{time_total}' https://$_wd/" 2>/dev/null)
+      case "$_wc" in
+        2*|3*|4*) _wu_ok=$((_wu_ok + 1)) ;;
+        *) _wu_bad="$_wu_bad $_wd(${_wc%% *})" ;;
+      esac
+    done
+    log "预热：$_wu_ok 个域已把 -A 参数写进 IP 缓存${_wu_bad:+；仍不通：$_wu_bad}"
   ) &
 fi
 

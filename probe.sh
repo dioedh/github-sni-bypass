@@ -123,6 +123,10 @@ pb_curl() { # url [超时] -> "响应码 字节数 耗时"
 # 表现为一律 000，把可用的 IPv6 钉定误判成死节点。
 pb_one() { # 域名 ip [超时] -> "响应码 字节数 耗时"
   d=$1; ip=$2; to=${3:-$PB_TO}
+  # v3.3.7：blocked 组直接短路，不再打满超时。
+  # 这类域（网络侧按 SNI 精确拦截）换 IP、换分片都无解，实测每轮白等 8~10s，
+  # 全链校验、520 同步、面板巡检都被它拖慢；结论与「超时」完全等价，故直接返回 000。
+  if [ "$(pb_group "$d")" = "blocked" ]; then echo "000 0 0"; return 0; fi
   u=$(pb_url "$d")
   L=""
   [ "$d" = "release-assets.githubusercontent.com" ] && L="-L"
@@ -141,6 +145,8 @@ pb_one() { # 域名 ip [超时] -> "响应码 字节数 耗时"
 # 注意：HEAD 失败后调用方应当用 pb_one / pb_check 再确证一次，避免个别链路上 HEAD 被单独拦。
 pb_head() { # 域名 ip [超时] -> "响应码 耗时"
   _d=$1; _ip=$2; to=${3:-$PB_TO}
+  # v3.3.7：同 pb_one，blocked 组直接短路
+  if [ "$(pb_group "$_d")" = "blocked" ]; then echo "000 0"; return 0; fi
   u=$(pb_url "$_d")
   case "$_ip" in
     *:*) _r="[$_ip]"; _v6="-6" ;;
@@ -313,7 +319,7 @@ ipt_uid0_sync() {
     shift
     iptables -w 2 -t nat -D "$@" 2>/dev/null || break
   done
-  # v3.4.0：必须 -w 且带重试。本机 gsnishaper / agh-coexist 也在改 nat 表，
+  # v3.3.6：必须 -w 且带重试。本机 gsnishaper / agh-coexist 也在改 nat 表，
   # 不带 -w 时一旦撞上 xtables 锁，iptables 直接退出、插入静默失败，
   # 而链上又确实存在一条旧的 uid0 RETURN（被压在 REDIRECT 之后），
   # 判据以为「有就不用管」，结果 root 出站被拽进代理成自环（实测 uid0 在 37 行、34 条 REDIRECT 全在它上面）。
@@ -361,10 +367,17 @@ pb_in_list() { # "名单串" 值 -> 0 = 命中
 #   asset  raw / objects / release-assets / media —— 挂了内容拿不到，计入窗口失败率
 #   static avatars / user-images / camo / githubassets —— 只是图标样式，失败只记录
 #   track  遥测域，不关注
-# 分组表在 config.conf（DOM_CORE / DOM_ASSET / DOM_STATIC / DOM_TRACK），这里只做查询。
+#   blocked 网络侧按 SNI 精确拦截、客户端无解的域（v3.3.6）
+#         取证实测：同 IP 换 SNI=github.com 得 200、换 SNI=gist.github.com 得 000/0.12s RST，
+#         7 个候选 IP × 5 套分片（-s/-A/-d/-f/-o）全灭，root 直连同样 000 —— 不是模块的活。
+#         这类域不进核心组、不钉定、不算失败，只如实标注，内容走替代通路（api.github.com/gists、
+#         gist.githubusercontent.com）。第 141 行起的「gist 网页打不开」仍是这个结论。
+# 分组表在 config.conf（DOM_CORE / DOM_ASSET / DOM_STATIC / DOM_TRACK / DOM_BLOCKED），这里只做查询。
 # 没配 config 时用内置默认值，确保单独 source probe.sh 也能判。
-pb_group() { # 域名 -> core|asset|static|track|other
-  case " ${DOM_CORE:-api.github.com github.com gist.github.com codeload.github.com uploads.github.com api.githubcopilot.com} " in
+pb_group() { # 域名 -> core|asset|static|track|blocked|other
+  case " ${DOM_BLOCKED:-gist.github.com} " in
+    *" $1 "*) echo blocked; return 0 ;; esac
+  case " ${DOM_CORE:-api.github.com github.com codeload.github.com uploads.github.com api.githubcopilot.com} " in
     *" $1 "*) echo core; return 0 ;; esac
   case " ${DOM_ASSET:-raw.githubusercontent.com objects.githubusercontent.com release-assets.githubusercontent.com media.githubusercontent.com pkg-containers.githubusercontent.com github-registry-files.githubusercontent.com} " in
     *" $1 "*) echo asset; return 0 ;; esac
@@ -387,9 +400,10 @@ pb_group() { # 域名 -> core|asset|static|track|other
 
 # 该域的失败是否算「致命」（需要换 IP）。
 # static / track 的失败不算：为一张头像换掉能用的钉定，是拿好节点换坏结果。
+# blocked 的失败也不算（v3.3.6）：SNI 定向拦截换 IP 也躲不开，算致命只会让 520 表反复重选。
 pb_fatal() { # 域名 -> 0 = 失败要处理
   case "$(pb_group "$1")" in
-    static|track) return 1 ;;
+    static|track|blocked) return 1 ;;
     *) return 0 ;;
   esac
 }

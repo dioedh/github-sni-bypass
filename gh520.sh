@@ -20,6 +20,11 @@
 #
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
+
+# v3.4.4：锁路径被占成目录时自愈。实测锁文件路径上残留同名目录，会让 `echo $$ > $PG_LOCK`
+# 失败、所有实例都以为拿到了锁，4 个 `check` 同时重建规则表（443 涨到 35 条、与 QUIC 对不上）。
+[ -d /data/local/tmp/gh520.lock ] && rm -rf /data/local/tmp/gh520.lock 2>/dev/null
+
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 [ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh"
@@ -59,13 +64,13 @@ gh_lock() {
       fi
       return 1
     fi
-    rm -rf "$PG_LOCKD"; rm -f "$PG_LOCK"
+    rm -rf "$PG_LOCKD"; rm -rf "$PG_LOCK"
     mkdir "$PG_LOCKD" 2>/dev/null || return 1
   fi
   echo $$ > "$PG_LOCK"
   return 0
 }
-gh_unlock() { rm -f "$PG_LOCK"; rmdir "$PG_LOCKD" 2>/dev/null; }
+gh_unlock() { rm -rf "$PG_LOCK"; rmdir "$PG_LOCKD" 2>/dev/null; }
 
 # 拉取：必须用 uid 2000（root 命中 uid0 RETURN 绕开重定向，直连会被 SNI 阻断）
 # v3.0.6：fetch_one 改成「URL + 输出文件」两个参数，供并发拉取用。

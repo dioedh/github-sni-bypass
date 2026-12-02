@@ -381,10 +381,43 @@ dyn_purge() {
       while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do
         n=$((n + 1))
       done
+      while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$ip" --dport 443 -m comment --comment ghsni-dyn -j REDIRECT --to-ports "$port" 2>/dev/null; do
+        n=$((n + 1))
+      done
+      # v3.4.4：QUIC 拦截与 443 规则成对增删，关开关/卸载时不能留半套（动态那批带 -dyn 标记）
+      while iptables -D OUTPUT -p udp -d "$ip/32" --dport 443 -m comment --comment ghsni-quic-dyn -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do :; done
     done
   fi
   rm -f "$DYNSTATE" "$DYNSTATE.new" "$DYN_WARN"
   [ "$n" -gt 0 ] && log_h "动态网段：已清掉 $n 条动态 /32 规则（开关关闭）"
+  return 0
+}
+
+# v3.4.4：动态 /32 的 QUIC(UDP/443) 同步。
+# service.sh 只在开机给当时的动态 IP 补 REJECT；运行期 dyn_apply 新冒出来的 IP
+# （Fastly 185.199/151.101、S3 52.217/16.15、13.107 等）从来没有补过 —— 浏览器对这些域
+# 直接打 QUIC 就绕开了模块，TCP 侧在被分片、UDP 侧裸奔，表现为「资源/发布页偶发打不开」。
+# 实测：443 规则 30 条、ghsni-quic 只有 23 条，差的 7 条正是新动态 IP。
+dyn_quic_sync() { # $1 = 期望被 QUIC 拦截的 IP 列表（空格分隔，不带 /32）
+  [ "${ST_QUIC_REJECT:-1}" = "1" ] || return 0
+  _qw=" $* "
+  # 只认带 -dyn 标记的那批。/32 不能当判据：GH_CIDRS 里本来就有 20.201.28.151/32 这类
+  # 静态单 IP 规则，按「/32 即动态」删会把静态拦截一起删掉（实测 15 条静态只剩 5 条）。
+  iptables -S OUTPUT 2>/dev/null | grep -- 'ghsni-quic-dyn' | while read -r line; do
+    _qip=$(printf '%s\n' "$line" | sed -n 's/.*-d \([0-9][0-9.]*\)\/32 .*/\1/p')
+    [ -n "$_qip" ] || continue
+    case "$_qw" in *" $_qip "*) ;; *)
+      set -- $line; shift; iptables -D "$@" 2>/dev/null ;;
+    esac
+  done
+  _qn=0
+  for _qip in $*; do
+    iptables -C OUTPUT -p udp -d "$_qip/32" --dport 443 -m comment --comment ghsni-quic-dyn \
+      -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && continue
+    iptables -I OUTPUT 1 -p udp -d "$_qip/32" --dport 443 -m comment --comment ghsni-quic-dyn \
+      -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && _qn=$((_qn + 1))
+  done
+  [ "$_qn" -gt 0 ] && log_h "动态网段：补 $_qn 条 QUIC(UDP/443) 拦截"
   return 0
 }
 
@@ -480,7 +513,7 @@ dyn_direct_ok() { # ip 域名 [force] -> 0 = 直连可用
   return 1
 }
 
-# v3.4.0：直连 / 代理双路测速，谁快走谁。
+# v3.3.6：直连 / 代理双路测速，谁快走谁。
 # 为什么不做「逐连接同时试两条」：那样流量翻倍，且连接会在两条路之间来回抖。
 # 所以按 IP 抽样各测一次（同一 IP、同一 URL、同一个 curl），选完粘住 ST_RACE_TTL 秒，
 # 只有对方快出 ST_RACE_RATIO 以上才换边（迟滞），避免两边耗时相近时反复切。
@@ -555,7 +588,7 @@ dyn_apply() { # v3.2.0：加锁包装，与钉定表用同一把锁串行化
 }
 
 _dyn_apply_core() {
-  # v3.4.0：先清测速残留。异常中断留下的 ghsni-race 规则会排在 uid0 之前，
+  # v3.3.6：先清测速残留。异常中断留下的 ghsni-race 规则会排在 uid0 之前，
   # 把 root 出站拽进代理，直连探测全部失真。
   race_cleanup
   # v1.4.5：关掉开关要顺手把已经加进去的规则撤掉，不能只是「以后不再加」
@@ -575,11 +608,11 @@ _dyn_apply_core() {
     : > "$DYN_DIRECT_SET.new"
     for _ip in $want; do
       _dn=""
-      for _dd in raw.githubusercontent.com avatars.githubusercontent.com objects.githubusercontent.com media.githubusercontent.com release-assets.githubusercontent.com; do
+      for _dd in raw.githubusercontent.com avatars.githubusercontent.com objects.githubusercontent.com media.githubusercontent.com release-assets.githubusercontent.com github.com api.github.com codeload.github.com uploads.github.com api.githubcopilot.com; do
         awk -v ip="$_ip" -v d="$_dd" '$1 == d && $2 == ip {f=1} END{exit !f}' "$STATE" 2>/dev/null && { _dn="$_dd"; break; }
       done
       if [ -n "$_dn" ] && dyn_direct_ok "$_ip" "$_dn"; then
-        # v3.4.0：直连能用不等于该用。代理若明显更快（快出 ST_RACE_RATIO），走代理；
+        # v3.3.6：直连能用不等于该用。代理若明显更快（快出 ST_RACE_RATIO），走代理；
         # 否则保持直连（直连的带宽优势实测约 2 倍，见吞吐对比）。
         if [ "${ST_RACE:-0}" = "1" ] && [ "$(race_choose "$_ip" "$_dn" "$DYND_T")" = "proxy" ]; then
           log_h "动态网段：$_ip（$_dn）代理更快（直连 ${DYND_T}s），仍走代理"
@@ -618,6 +651,14 @@ _dyn_apply_core() {
   _du=" $want $(cat "$DYNSTATE" 2>/dev/null | tr '\n' ' ') "
   for _ip in $_du; do
     while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$_ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do :; done
+    while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$_ip" --dport 443 -m comment --comment ghsni-dyn -j REDIRECT --to-ports "$port" 2>/dev/null; do :; done
+  done
+  # v3.4.4：按标记兜底清孤儿。多次重启/异常中断会让 kernel 里留下状态文件不认识的动态规则，
+  # 旧写法只认 DYNSTATE 里的 IP，孤儿永远删不掉（实测 33 条 vs 应有 24 条）。
+  for _ip in $(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--comment ghsni-dyn' | sed -n 's/.*-d \([0-9][0-9.]*\)\/32 .*/\1/p'); do
+    case " $want " in *" $_ip "*) ;; *)
+      while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$_ip" --dport 443 -m comment --comment ghsni-dyn -j REDIRECT --to-ports "$port" 2>/dev/null; do :; done ;;
+    esac
   done
   for ip in $want; do
     echo "$ip" >> "$DYNSTATE.new"
@@ -629,11 +670,13 @@ _dyn_apply_core() {
       log_h "动态网段：未找到 uid0 放行规则，本轮跳过 ${ip}（等规则表重建完成）"
       continue
     fi
-    iptables -t nat -I OUTPUT "$_pos" -p tcp -m owner ! --uid-owner 0 -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null \
+    iptables -t nat -I OUTPUT "$_pos" -p tcp -m owner ! --uid-owner 0 -d "$ip" --dport 443 -m comment --comment ghsni-dyn -j REDIRECT --to-ports "$port" 2>/dev/null \
       && added=$((added + 1))
   done
   mv -f "$DYNSTATE.new" "$DYNSTATE" 2>/dev/null
   [ "$added" -gt 0 ] && log_h "动态网段：新增 $added 条 /32 规则（不在 GH_CIDRS 里的 GitHub IP）"
+  # v3.4.4：443 规则变了，UDP/443 拦截必须同步跟着变，否则新 IP 会从 QUIC 漏出去
+  dyn_quic_sync $want
   # v3.3.0：收口链序。并发补路由时每条 -I 都会把 uid 0 例外往下顶一格，实测顶到第 46 行
   # （排在所有 REDIRECT 之后）→ root 探测被自己抓走成自环。每轮重建后校验一次。
   ipt_uid0_ensure >/dev/null 2>&1

@@ -296,16 +296,17 @@ v6_guard() {
 # 别的模块若用 -I OUTPUT 1 插队，会把我们挤到后面 → 同一 IP 会被对方先劫走，这里拉回来。
 prio_guard() {
   case "${ST_PRIO:-1}" in 0|off|no) return 0 ;; esac
-  _first=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -m1 -- '-A OUTPUT')
-  # v2.2.1：判定条件从「有没有 uid 0」升级为「是不是带 ! --dport 53 的版本」。
-  # 只看 uid 0 会漏掉裸规则占链首的情况——那条同样匹配，却把 root 的 TCP DNS 一起 RETURN 了。
-  case "$_first" in
-    *'! --dport 53'*'--uid-owner 0'*) ;;
-    *)
-      # v3.0.5：改为调用公共实现（清光再插一条，带锁），不再自带一份删不掉的旧规格。
-      ipt_uid0_sync && log "优先级：uid 0 例外已重建为带 DNS(53) 放行的版本，置于第 1 行"
-      ;;
-  esac
+  # v3.3.6：判据由「首行是不是 uid 0」改为「规格对不对、条数是不是 1」。
+  # 旧判据取第一条 -A OUTPUT 比对，但 coexisting 模块（googledirect）常年把
+  # `-A OUTPUT -j GSNI_NAT` 插在第 1 行，首行永远不是我们的规则 → 每轮都判「需要重建」，
+  # 实测 63 秒一次、单日 76 次清插，白抢 xtables 锁（agh-coexist / gsnishaper 也在改 nat 表）并刷日志。
+  # 而 v3.3.5 起 443 重定向全部带「! --uid-owner 0」，root 出站已不匹配本模块，这条 RETURN 只是双保险，
+  # 位置无关紧要；真正要守的是「恰好一条 + 规格带 ! --dport 53」（否则 root 的 TCP DNS 会被一起 RETURN）。
+  _un=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--uid-owner 0' | grep -- '-j RETURN' | grep -c -- '! --dport 53')
+  if [ "${_un:-0}" != "1" ]; then
+    # v3.0.5：改为调用公共实现（清光再插一条，带锁），不再自带一份删不掉的旧规格。
+    ipt_uid0_sync && log "优先级：uid 0 例外已重建为带 DNS(53) 放行的版本（原 ${_un:-0} 条）"
+  fi
   _r443=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -m1 -- '--dport 443')
   [ -z "$_r443" ] && return 0
   case "$_r443" in

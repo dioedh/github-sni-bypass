@@ -45,6 +45,23 @@ iptables -t mangle -S OUTPUT 2>/dev/null | grep -- 'ghsni-mss' | while read -r l
   iptables -t mangle -D "$@" 2>/dev/null
 done
 
+# v3.3.8：撤掉 QUIC(UDP/443) 拦截规则，否则卸载后 GitHub 的 QUIC 仍被拒
+iptables -S OUTPUT 2>/dev/null | grep -- 'ghsni-quic' | while read -r line; do
+  set -- $line
+  shift
+  iptables -D "$@" 2>/dev/null
+done
+
+# v3.4.0：停钉定看门狗，并清掉它的失败计数/冷却状态，避免重装后沿用旧判定
+if [ -f /data/local/tmp/pinwatch.pid ]; then
+  kill -9 "$(cat /data/local/tmp/pinwatch.pid)" 2>/dev/null
+  rm -f /data/local/tmp/pinwatch.pid
+fi
+for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/github-sni-bypass\/pinwatch\.sh/ && !/awk/ {print $1}'); do
+  kill -9 "$p" 2>/dev/null
+done
+rm -f /data/adb/ghsni-pwfail-* /data/adb/ghsni-pwcool-*
+
 # hosts 钉定：先解除 bind，再清生成的文件（不清的话下次装会以旧状态为准）
 # 只卸「绑的是我们自己的文件」那一层，别误卸系统自带的 /system/etc/hosts 挂载点
 a=$(stat -c '%d:%i' /system/etc/hosts 2>/dev/null)
@@ -52,12 +69,13 @@ b=$(stat -c '%d:%i' /data/adb/ghsni-hosts 2>/dev/null)
 if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
   umount /system/etc/hosts 2>/dev/null
 fi
-rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-acc /data/adb/ghsni-acc-stamp /data/adb/ghsni-acc-bad /data/adb/ghsni-acc-src /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-520-src /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new /data/adb/ghsni-directset /data/adb/ghsni-race
+rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-acc /data/adb/ghsni-acc-stamp /data/adb/ghsni-acc-bad /data/adb/ghsni-acc-src /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-520-src /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new /data/adb/ghsni-directset /data/adb/ghsni-race /data/adb/ghsni-pool-bad
 # v1.6.5：切法状态与 MSS 值也要清——留着会让重装后沿用旧 cur / 旧坏名单
 rm -f /data/adb/ghsni-desync /data/adb/ghsni-mss-val
 
 rm -f /data/local/tmp/ghsni-svc.lock
 rm -rf /data/local/tmp/ghsni-svc.lock.d
 
-rm -f /data/adb/ghsni.log
+# v3.3.6：连轮转文件一起清。原来只删 ghsni.log，log.1 / log.t 会留 200 KB 以上在 /data/adb
+rm -f /data/adb/ghsni.log /data/adb/ghsni.log.1 /data/adb/ghsni.log.t /data/adb/ghsni.log.*
 
