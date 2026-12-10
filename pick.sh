@@ -23,8 +23,10 @@ MODDIR=${0%/*}
 [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 [ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh" 2>/dev/null
 
+[ -f "$MODDIR/lib/state.sh" ] && . "$MODDIR/lib/state.sh" && state_init
+
 QUIET=0; TABLE=0; CONF=${ST_PICK_CONFIRM:-0}
-TMPX=/data/local/tmp/.ghsni-pick-rows
+TMPX=/data/adb/ghsni/pick-rows
 
 fullname() { # 别名 -> 全名
   case "$1" in

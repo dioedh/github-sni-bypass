@@ -1,157 +1,60 @@
-# GitHub SNI Bypass — Magisk 模块
+# GitHub SNI Bypass (ciadpi)
 
-作者：Delete&
+在手机本地跑 [byedpi/ciadpi](https://github.com/hufrea/byedpi)，用 TLS 记录分片绕过针对 `github.com` 的 SNI 阻断；自带 hosts 解 DNS 污染、钉定轮换与哨兵自愈。全程不占 VPN 槽、不做 MITM、不装证书，只改内存不改系统分区，卸载即还原。
 
-在手机本地跑 [byedpi/ciadpi](https://github.com/hufrea/byedpi)，只接管 GitHub 的流量：
-把 ClientHello 切成多条 TLS 记录，让中间设备拼不出完整 SNI。
+## 它做什么
 
-- **只动 GitHub**：只把 15 个 GitHub 网段的出站 443 重定向到本地代理，其他网站不碰。
-- **hosts 解污染**：api、raw、头像各用独立候选，定时验证，失效自动换。
-- **自适应**：6 套分片切法轮换、MSS 可调，哨兵每分钟自检、失败自动换节点。
-- **干净**：不占 VPN 槽、不装证书、不改系统分区，卸载即还原。
-
-## 能力
-
-- **只接管 GitHub 的流量**：iptables 只把 15 个 GitHub 网段的出站 443 重定向到本地代理，其它网站不碰；表外的 GitHub IP 自动补 `/32` 规则。
-- **TLS 分片过阻断**：在 ClientHello 的 SNI 位置切出多条 TLS 记录，让中间设备拼不出完整 SNI；内置 6 套切法可轮换，切之前先试起一次，起不来就不切。
-- **hosts 自己写自己挂**：钉定写进 `/data/adb/ghsni-hosts`，bind 到 `/system/etc/hosts`，卸载即还原。
-- **IP 不盲信**：每 2 小时拉一次 GitHub 加速表（三个源按序回落，主源挂了自动换下一个）补齐 `api` / `codeload` / `assets` 等主域；每个 IP 采纳前两次校验，之后按节奏复检，坏的 24 小时内跳过。
-- **api 单独一套候选**：`api.github.com` 不能和图片域共用 IP——实测 185.199 段和 Fastly 段对它返 404，140.82 段里也有一半会 301 回主站。所以它有自己的候选表（`API_CANDS`），用 `/rate_limit` 只认 200，失败了单独重选，不牵动其他域。
-- **外发握手改写 MSS**：给 GitHub 网段的外发 SYN 改 MSS（默认 1024），让第一段更短；**别压到 256 以下**，实测会全线超时。
-- **IPv6 备用通道**：11 个有 AAAA 且实测可连通的域（raw / avatars / media / user-images / raw.github.com / pkg-containers / resources / docs / githubassets / pages / pipelines.actions）各存一组 IPv6 候选，IPv4 某域连续失败时才逐条实测并切过去，恢复后自动切回。IPv6 走直连、不经代理（内核无 `ip6tables nat`，ciadpi 也不认 IPv6 的 `SO_ORIGINAL_DST`），所以它只兜底、不分片。
-- **哨兵自愈**：进程或规则丢了自动拉起，探测连续失败自动换节点，全程无人工。
-- **兜底与一键回滚**：主路径是「定点重定向 → 本地代理」。代理死了但重定向还挂着时（443 全指到无人监听的端口、秒拒，比不通更糟），哨兵 60 秒内自动摘规则、回落到纯直连；`sh action.sh fb off|on|purge` 与 WebUI 三个按钮可随时净空/恢复/完全还原，不用卸载。
+- **只管 GitHub 的流量**。iptables 只把 GitHub 网段（由 `api.github.com/meta` 自动更新）的出站 TCP 443 重定向到本地代理，其他网站的 443 完全不碰。
+- **TLS 分片过阻断**。在 ClientHello 的 SNI 位置把记录切碎，让中间设备拼不出完整 SNI。
+- **hosts 自己写自己挂**。钉定写进状态目录再 bind mount 到 `/system/etc/hosts`，写后修正 SELinux 上下文。
+- **加速表自动更新**。定时拉公开 hosts 加速表，按 GitHub 域名合并进自己的表；三个源顺序回落，落表前逐条实测，不通过的 IP 进坏名单。
+- **主站 IP 不盲信**。采纳前做两次 TLS 建连，之后按自适应节奏复检（正常小时级、出现失败收紧到分钟级）；不通过就换下一个候选，失败过的 IP 在坏名单里直接跳过。
+- **表外的 GitHub IP 也管**。加速表里 release 附件、S3、Fastly 这类域名指向的 IP 往往不在云端网段内，光靠网段规则等于裸连；这些 IP 自动补成单 IP 规则，数量有上限，表一变就同步增删。
+- **切法轮换**。固定的段长与顺序本身就是稳定特征，链路侧按分片形态做指纹时换 IP 也没用，所以内置多套切法；切换前先在临时端口试起一次代理，起不来就拉黑该参数。
+- **QUIC 拦截**。浏览器走 UDP/443 时完全不经过本模块，被阻断后要空等回落；现在对 GitHub 网段与动态 IP 的 QUIC 直接拒绝，浏览器立刻回落 TCP。
+- **MSS clamp**。给 GitHub 网段的外发 SYN 改写 MSS，让第一段更短、握手跨段。
+- **线路级台账**。同一个域连续多轮重选都挑不出可用候选，说明这一段地址被线路封死，此时再换只是在死 IP 之间空转；台账生效后撤掉该域钉定交回 DNS，并在有效期内不再触发重选。
+- **直连放行**。分片不通但同一 IP 直连可用时，不换 IP，改为对该 IP 单独放行并定时复查；分片恢复就撤掉，避免长期降速。
+- **哨兵自愈**。代理进程或规则丢了自动重拉；钉定看门狗不在就补起；网段规则被外部清掉时按对账补齐，不出现「443 全裸」窗口。
+- **网页操作面板**。模块「操作」按钮直接打开本地页面，看状态、测速、换节点、看表、清缓存都在里面。
+- **附带工具**。`gist.sh` 走 API 读写 gist（网页被按 SNI 阻断打不开）；`clean.sh` 在模块目录被手动删掉后负责收尾。
 
 ## 原理
 
-```
-出站 443 → iptables nat 重定向到 127.0.0.1:1081（uid 0 提前 RETURN 防死循环）
-         → ciadpi 拆 TLS 记录后按原线路发出
-hosts 先于 DNS 生效 → 把 github.com / raw / api / codeload / avatars 等钉到实测可用 IP
-sentinel.sh 定时看住上面所有环节
-```
+1. `ciadpi` 监听本机回环端口（透明代理模式）；
+2. `iptables -t nat` 只把云端网段里的出站 TCP 443 重定向过来，`uid 0` 提前放行避免代理自身死循环，网段管不到的 GitHub IP 由动态单 IP 规则补齐；
+3. 代理拆 TLS 记录后走原线路发出；
+4. hosts 先于 DNS 生效，把主站与各资源域钉到实测可用的 IP；
+5. 加速表由同步脚本拉取、校验、合并；hosts 组装与挂载由独立脚本负责；
+6. 哨兵定时看住以上所有环节，丢了就补。
 
-状态文件都在 `/data/adb/`：`ghsni-pins`（钉定）、`ghsni-hosts`（工作副本）、`ghsni-acc-bad`（坏 IP）、`ghsni-probe`（探测缓存）、`ghsni.log`（日志）。
+## 状态与日志
 
-## 分层结构（v3.1.0）
+全部运行期状态收在 **`/data/adb/ghsni/` 一个目录**里，`/data/adb` 下只有模块目录和它：
 
-模块按六层组织，每层只有一个负责人，其它脚本只能调用、不各写一份：
+- `pins` 当前钉定、`hosts` / `hosts-base` hosts 工作副本与原始备份
+- `acc` / `acc-bad` / `acc-src` 加速表、坏 IP、表源
+- `pool` / `pool-bad` / `pool-idx` 候选池、坏名单、游标
+- `dyn` 动态单 IP 规则、`directset` 直连放行名单
+- `linedead` 线路级台账、`lfail.<域>` 连续失败计数
+- `log` / `log.1` 日志
 
-| 层 | 负责 | 文件 |
-| --- | --- | --- |
-| L1 寻址 | 写 hosts、动态 `/32`、分散对齐 | `hosts-conf.sh`、`dns-sync.sh` |
-| L2 接管 | 建立/拆除 443 重定向与 MSS | `service.sh`、`fallback.sh` |
-| L3 传输 | ciadpi 生命周期与切法轮换 | `service.sh`、`desync.sh` |
-| L4 决策 | 探测、判活、选路、换节点 | `probe.sh`、`rotate.sh` |
-| L5 守护 | 定时器与降级状态机 | `sentinel.sh`、`fallback.sh` |
-| L6 接口 | 操作按钮、WebUI、gist 工具 | `action.sh`、`webroot/` |
+卸载或手动清理只需删这一个目录；死进程留下的工作目录、过期的重测打点会被自动回收。
 
-**核心与兜底**：真正不可替代的只有五件事——TLS 分片代理（`ciadpi`）、15 网段定点重定向、hosts 钉定、加速表同步、哨兵自愈。其余（IPv6 备用通道、Fastly 后备、MSS clamp、fallback 三态、启动失败摘规则等）全部是兜底，主路正常时它们不动作。
-
-两条收敛规则：**健康判定**只有 `fallback.sh guard` 一个入口（`ST_FB=0` 时才由哨兵接管）；**分片自适应**只有 `desync.sh` 一套（`ST_ARG_AUTO` 默认关）。
-
-**域名分级（v3.0.2）**：失败要不要当回事，由 `config.conf` 的 `DOM_CORE` / `DOM_ASSET` / `DOM_STATIC` / `DOM_TRACK` 决定，查询只有 `probe.sh` 的 `pb_group()` 一份实现。
-
-| 组 | 域名 | 失败处理 |
-| --- | --- | --- |
-| A 核心 | `api`、主站、`gist`、`codeload`、`uploads` | 必须处理 |
-| B 资产 | `raw`、`objects`、`release-assets`、`media` | 计入窗口失败率，达阈值换 |
-| C 静态 | `avatars`、`user-images`、`camo`、`githubassets` | 只记 `ghsni-static`，不换 IP |
-| X 遥测 | `collector`、`alive` | 不关注 |
-
-以前头像与 raw 同权，最近 6 轮挂 3 次就全局换节点——等于为一张图把还能用的 raw 钉定换掉。现在 C 组不进窗口、不进坏名单，WebUI 里单独显示为「仅记录不换 IP」。
 ## 安装
 
-```sh
-adb push github-sni-bypass-<版本>.zip /data/local/tmp/
-adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass-<版本>.zip"
-# 或 Magisk App → 模块 → 从本地安装
-```
+Magisk / KernelSU / APatch 直接刷 zip，或用管理器「从本地安装」。仓库根有 `update.json`，支持在管理器里检查更新。
 
-装完重启一次生效。**卸载就在 Magisk App 里删模块**，别 `rm -rf` 模块目录（那样 `uninstall.sh` 不执行，进程和规则会留下）。
+## 配置
 
-## 包校验
+`config.conf` 里可调的项目集中在这些方向：初始钉定表、加速表源与同步周期、探测目标与超时、看门狗开关与阈值、QUIC 拦截、MSS 值、切法集合、直连放行与复查间隔、线路台账阈值与有效期、预热、日志上限。每一项都带注释说明默认值与影响，完整说明见 `README.txt`。
 
-本模块不在运行包里内置校验逻辑。每个版本的 zip 附 sha256 值，发布时写在 README 与 Release 说明里；下载后比对一致再装即可。
+## 已知边界
 
-```sh
-# Windows
-certutil -hashfile github-sni-bypass-vX.Y.Z.zip SHA256
-# Android / Linux
-sha256sum github-sni-bypass-vX.Y.Z.zip
-```
+- **只做分片，不做隧道**。整段地址被网络侧按 IP 黑洞（TCP 都到不了对端）时，分片改不了可达性——这种情况下模块会停手并交回 DNS，而不是反复重选空转。模块不内置任何代理方式。
+- **不接管非 GitHub 流量**，也不做系统级全局代理。
+- hosts 钉定是「按名称绑定到某个 IP」，目标 IP 全段不可达时仍会失败，此时靠加速表与重选兜底。
 
-## 更新
+## 许可
 
-本模块**不接** Magisk App 的在线检查更新，去项目主页自己取：
-
-```
-https://github.com/dioedh/github-sni-bypass/releases
-```
-
-下载 zip 在 Magisk App 里「从本地安装」覆盖，原有配置与状态都会保留。
-
-## 常用命令
-
-```sh
-M=/data/adb/modules/github-sni-bypass
-su -c "sh $M/action.sh"                 # 状态面板（= Magisk 模块「操作」按钮）
-su -c "sh $M/action.sh keys"            # 音量+ 跳作者仓库列表，音量- 只打印链接
-su -c "sh $M/rotate.sh auto"            # 被封时自动挑可用节点并重写钉定
-su -c "sh $M/rotate.sh verify"          # 校验当前钉定是否还活着
-su -c "sh $M/desync.sh show|next|set r2|test"   # 分片切法：看/切下一个/指定/逐套体检
-su -c "sh $M/gh520.sh sync|show|check"  # 加速表：立即拉/看内容/只校验 github.com
-su -c "sh $M/gist.sh get <id>"          # gist 网页被单独拦截，内容用这个拿
-```
-
-音量键快捷默认开（`ST_KEYS=1`），终端 / adb 这类非交互环境下自动跳过、不卡住。
-
-## 配置要点
-
-编辑 `config.conf`，改完重启模块或重启手机。最常动的几项：
-
-| 项 | 默认 | 说明 |
-|---|---|---|
-| `ST_MSS` / `ST_MSS_VAL` | 1 / 1024 | MSS 改写开关与值（别低于 536） |
-| `GHACC` / `GHACC_MAX_AGE` | 1 / 7200 | 加速表开关与刷新间隔 |
-| `GHACC_URLS` | 3 个源 | 加速表数据源候选池，按序回落（hellogithub → gitlab 镜像 → 第三方表） |
-| `HOSTS_PIN` | 1 | 0 = 不写 hosts，只靠分片 |
-| `DYN_RULES` / `DYN_MAX` | 1 / 24 | 表外 GitHub IP 的 `/32` 规则 |
-| `ST_INTERVAL` / `ST_MIN_KBPS` | 3600 / 10 | 探测间隔、速率下限 |
-| `ST_DESYNC` / `ST_DESYNC_LIST` | 1 / 6 套 | 切法轮换开关与预设表 |
-| `ST_V6` / `PIN_LIST6` | 1 / 11 域 | IPv6 备用通道开关与各域 AAAA 候选 |
-| `ST_FB` / `ST_FB_EVERY` | 1 / 60 | 兜底层开关与自检周期（秒） |
-| `ST_FB_TRY_EVERY` | 300 | direct 态下重新拉起代理的最小间隔（秒） |
-| `GH_CIDRS` | 15 段 | 需要重定向的网段 |
-
-全部参数的逐条说明见 [`README.full.md`](README.full.md)。
-
-## 排查
-
-```sh
-cat /data/adb/ghsni.log                        # 日志
-pidof ciadpi                                    # 代理在不在
-iptables -t nat -S OUTPUT | grep 443            # 规则在不在
-mount | grep /system/etc/hosts                  # hosts 挂没挂（标签须 system_file）
-ping -c 1 raw.githubusercontent.com             # 解析到哪个 IP
-su 2000 -c "curl -s -o /dev/null -w '%{http_code}\n' https://api.github.com/"
-```
-
-最后一条**必须以 uid 2000 测**——root 会命中 `uid 0 RETURN` 绕过代理，测出来的是直连，不代表模块生效。
-
-## 注意
-
-- **装了 AdGuardHome 的**：DNS 里的 **IPv6 解析** 和拦截 **强力模式** 千万别开，一开 GitHub 就不通，本模块救不了。
-- **别连续快速刷同一个 GitHub 链接几十次**，会触发链路层临时封锁，几分钟自愈。
-- `gist.github.com` 按 SNI 单独拦截，分片无效，页面打不开属正常。
-- 换网络（Wi-Fi ↔ 移动数据）后建议跑一次 `rotate.sh test`。
-- 只覆盖 TCP 443，QUIC 已被系统 REJECT，ssh 22 / git 9418 不管；全局生效，没法只对单个应用。
-- 探测用 `su 2000 -c`，是 Magisk 语法，KernelSU / APatch 下大概率失效。
-
-## 实测范围
-
-`github.com`、`api`、`raw`、`codeload`、`avatars`、`github.githubassets.com` 正常；`gist.github.com` 网页不通（用 `gist.sh` 走 API）。
-
-## 许可证
-
-GPL-3.0（见 `LICENSE`），二次分发需同样开源。
+见 `LICENSE`。

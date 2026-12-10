@@ -26,7 +26,7 @@ pb_url() { # 域名
   case "$1" in
     raw.githubusercontent.com) echo "${PB_URL_RAW:-${DISC_URL:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE}}" ;;
     avatars.githubusercontent.com) echo "https://avatars.githubusercontent.com/u/1?v=4" ;;
-    release-assets.githubusercontent.com) echo "${REL_URL:-https://objects.githubusercontent.com/}" ;;
+    release-assets.githubusercontent.com) echo "https://release-assets.githubusercontent.com/" ;;
     objects.githubusercontent.com) echo "https://objects.githubusercontent.com/" ;;
     github.com) echo "https://github.com/" ;;
     api.github.com) echo "${API_URL:-https://api.github.com/rate_limit}" ;;
@@ -35,13 +35,17 @@ pb_url() { # 域名
 }
 
 # 该域名「算活」的响应码。分三档：
-#   严格（必须有真内容）：raw / avatars / release-assets -> 只认 200
-#   宽松（对象存储没有稳定公开文件）：objects -> 200/301/302/404
+#   严格（必须有真内容）：raw / avatars -> 只认 200
+#   对象存储（没有稳定公开文件，404 也说明边缘在服务）：objects / release-assets -> 200/206/301/302/404
 #   尽力（第三方表里的域名五花八门，401/403 只代表要鉴权）：其它 -> 再加 401/403
+# v3.6.0：release-assets 不再依赖「某个版本的附件 URL」——那种 URL 会随版本下架而 404，
+# 从而把「URL 失效」误判成「IP 死亡」并白换钉定。现在探测目标固定为服务根路径，404 即视为活。
 pb_code_ok() { # 域名 响应码 -> 0 可接受
   case "$1" in
-    raw.githubusercontent.com|avatars.githubusercontent.com|release-assets.githubusercontent.com)
+    raw.githubusercontent.com|avatars.githubusercontent.com)
       [ "$2" = "200" ] ;;
+    release-assets.githubusercontent.com)
+      case "$2" in 200|206|301|302|404) return 0 ;; *) return 1 ;; esac ;;
     objects.githubusercontent.com)
       case "$2" in 200|301|302|404) return 0 ;; *) return 1 ;; esac ;;
     pkg-containers.githubusercontent.com)
@@ -119,8 +123,6 @@ pb_curl() { # url [超时] -> "响应码 字节数 耗时"
 }
 
 # 绑定指定 IP 探测（绕过 DNS）。release-assets 需要 -L 跟 302。
-# v2.2.3：IPv6 地址必须套方括号并强制 -6。裸地址（带冒号）会先被 curl 当域名解析失败，
-# 表现为一律 000，把可用的 IPv6 钉定误判成死节点。
 pb_one() { # 域名 ip [超时] -> "响应码 字节数 耗时"
   d=$1; ip=$2; to=${3:-$PB_TO}
   # v3.3.7：blocked 组直接短路，不再打满超时。
@@ -130,11 +132,7 @@ pb_one() { # 域名 ip [超时] -> "响应码 字节数 耗时"
   u=$(pb_url "$d")
   L=""
   [ "$d" = "release-assets.githubusercontent.com" ] && L="-L"
-  case "$ip" in
-    *:*) R="[$ip]"; V6="-6" ;;
-    *)   R="$ip";   V6="" ;;
-  esac
-  o=$(su 2000 -c "curl -s $L $V6 -o /dev/null -m $to --max-filesize 400000 --resolve $d:443:$R -w '%{http_code} %{size_download} %{time_total}' '$u'" 2>/dev/null)
+  o=$(su 2000 -c "curl -s $L -o /dev/null -m $to --max-filesize 400000 --resolve $d:443:$ip -w '%{http_code} %{size_download} %{time_total}' '$u'" 2>/dev/null)
   [ -z "$o" ] && o="000 0 0"
   echo "$o"
 }
@@ -148,11 +146,7 @@ pb_head() { # 域名 ip [超时] -> "响应码 耗时"
   # v3.3.7：同 pb_one，blocked 组直接短路
   if [ "$(pb_group "$_d")" = "blocked" ]; then echo "000 0"; return 0; fi
   u=$(pb_url "$_d")
-  case "$_ip" in
-    *:*) _r="[$_ip]"; _v6="-6" ;;
-    *)   _r="$_ip";   _v6="" ;;
-  esac
-  o=$(su 2000 -c "curl -s -I $_v6 -o /dev/null -m $to --resolve $_d:443:$_r -w '%{http_code} %{time_total}' '$u'" 2>/dev/null)
+  o=$(su 2000 -c "curl -s -I -o /dev/null -m $to --resolve $_d:443:$_ip -w '%{http_code} %{time_total}' '$u'" 2>/dev/null)
   [ -z "$o" ] && o="000 0"
   echo "$o"
 }
@@ -164,17 +158,6 @@ pb_head() { # 域名 ip [超时] -> "响应码 耗时"
 # 输出一行：ok | direct_only | dead，并设置 PB_CODE / PB_T / PB_BYTES / PB_DCODE。
 pb_judge() { # 域名 ip [超时]
   _jd=$1; _ji=$2; _jt=${3:-8}
-  # v3.2.0：IPv6 按地址族分流。IPv6 通道在本模块里天生「只能直连」——内核没有 nat6、
-  # ciadpi 的透明模式读不到 IPv6 的 SO_ORIGINAL_DST，所以 v6 流量根本不进代理。
-  # 对 v6 钉定再拿「代理路径」去判，等于永远判死，会让同一个域在几个 v6 段之间来回换。
-  # v6 一律以直连为准，v4 才用「代理判定 + 直连对照」。
-  case "$_ji" in
-    *:*)
-      PB_DCODE=$(curl -6 -s -o /dev/null -m 5 --resolve "$_jd:443:[$_ji]" -w '%{http_code}' "$(pb_url "$_jd")" 2>/dev/null)
-      [ -z "$PB_DCODE" ] && PB_DCODE=000
-      PB_CODE=$PB_DCODE; PB_BYTES=0; PB_T=0; PB_PATH="v6-direct"
-      return 0 ;;
-  esac
   PB_PATH="proxy"
   set -- $(pb_one "$_jd" "$_ji" "$_jt")
   PB_CODE=${1:-000}; PB_BYTES=${2:-0}; PB_T=${3:-0}
@@ -184,11 +167,7 @@ pb_judge() { # 域名 ip [超时]
     return 0   # 打印由下面统一 echo，避免调用方误读
   fi
   # 代理不通时补一次直连对照，区分「模块/链路代理有问题」与「IP 彻底死」
-  case "$_ji" in
-    *:*) _jr="[$_ji]"; _jv6="-6" ;;
-    *)   _jr="$_ji";   _jv6="" ;;
-  esac
-  PB_DCODE=$(curl -s $_jv6 -o /dev/null -m 5 --resolve "$_jd:443:$_jr" -w '%{http_code}' "$(pb_url "$_jd")" 2>/dev/null)
+  PB_DCODE=$(curl -s -o /dev/null -m 5 --resolve "$_jd:443:$_ji" -w '%{http_code}' "$(pb_url "$_jd")" 2>/dev/null)
   [ -z "$PB_DCODE" ] && PB_DCODE=000
   return 0
 }
@@ -230,7 +209,7 @@ pb_batch() { # 域名 ip...  （结果行写 stdout，中间文件放进程唯�
   # v1.6.9：临时目录必须按进程隔离。pick.sh（rotate 调用）和 gh520.sh（哨兵/校验调用）
   # 会并发跑 pb_batch，共用一个固定目录时互相 rm -rf、读串对方的中间结果，
   # 实测把 dyn 里的 Fastly IP（146.75.45.194）当成 github.com 候选写了进去。
-  _pbdir="${PB_TMP:-/data/local/tmp/.ghsni-pb}.$$"
+  _pbdir="${PB_TMP:-/data/adb/ghsni/pb}.$$"
   rm -rf "$_pbdir"; mkdir -p "$_pbdir"
   n=0; i=0
   for ip in "$@"; do
@@ -263,23 +242,169 @@ pb_batch() { # 域名 ip...  （结果行写 stdout，中间文件放进程唯�
   rm -rf "$_pbdir"
 }
 
+# v3.4.8：443 重定向的**唯一**插入锚点。
+# 约束（首条命中生效，顺序即语义）：uid0 放行 → 所有 ghsni-direct 直连放行 → 443 REDIRECT。
+# 只按 uid0+1 插，会把先前的直连条一路往下顶，顶过 REDIRECT 后那条 RETURN 永远命中不到
+# （C14 实测越位=1，直连兜底静默失效）；按「最后一条 443 之后」插，在 443 被整批删掉重建的
+# 瞬间又会跑到直连条前面。所以锚点取 max(uid0 行, 最后一条 ghsni-direct 行) + 1，
+# 行号一律用 -L --line-numbers（-S 输出含 -P 行，编号偏 1）。
+redir_anchor() {
+  _ra=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '
+    /owner UID match 0/ && /RETURN/ { if ($1+0 > u) u = $1+0 }
+    /ghsni-direct/                  { if ($1+0 > d) d = $1+0 }
+    END { m = (d > u ? d : u); if (m == 0) m = 2; print m + 1 }')
+  case "$_ra" in ''|*[!0-9]*) _ra=2 ;; esac
+  echo "$_ra"
+}
+
+# v3.5.7：nat 表改动的互斥锁（mkdir 原子性）。拿不到就等，最多 2 秒，超时放行不阻塞。
+# 与 ipt_uid0_sync 共用同一把锁目录，避免「清光重插」和「补 /32」互相插队。
+pb_ipt_lock() {
+  _lk="${GHSNI_TMP:-/data/local/tmp}/ghsni-ipt.lock.d"
+  _i=0
+  while ! mkdir "$_lk" 2>/dev/null; do
+    _i=$((_i + 1))
+    [ "$_i" -ge 40 ] && return 1
+    sleep 0.05 2>/dev/null || sleep 1
+  done
+  return 0
+}
+pb_ipt_unlock() { rmdir "${GHSNI_TMP:-/data/local/tmp}/ghsni-ipt.lock.d" 2>/dev/null; }
+
 pb_ensure_route() { # ip：0=本次补的 1=本来就有 2=补失败
   p=${CIPORT:-1081}
-  # v3.0.6：加 -w 2（等 xtables 锁）。加速表首测现在是多域并行，同一时刻会有十几个
-  # 补/撤 /32 的路由操作，锁冲突不等待会直接失败，那个 IP 就退回直连探测、被 SNI 阻断
-  # 误判成死节点。老 iptables 不认识 -w 时会失败，行为与以前相同（不算倒退）。
-  iptables -w 2 -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$1" --dport 443 -j REDIRECT --to-ports "$p" 2>/dev/null && return 1
-  # v3.2.9：插在 uid0 RETURN 之后，不能写死 2。写死 2 会在并发补路由时把 RETURN 一路往下顶。
-  _p0=$(ipt_uid0_pos)
-  _p0=$(( ${_p0:-0} + 1 ))
-  [ "$_p0" -lt 1 ] && _p0=1
-  iptables -w 2 -t nat -I OUTPUT "$_p0" -p tcp -m owner ! --uid-owner 0 -d "$1" --dport 443 -j REDIRECT --to-ports "$p" 2>/dev/null || return 2
+  # v3.5.7：-C 判定与 -I 插入之间有窗口，两个并发调用（pinwatch 与 probe 并行）会各插一条，
+  # 实测就是 C08「443 规则短命重复」的来源。这里用 mkdir 锁把判定+插入做成一步，
+  # 插完再按全规格去重兜底一次（锁在别家/xtables 争用时拿不到就直接放行，不阻塞主流程）。
+  pb_ipt_lock
+  if iptables -w 2 -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$1" --dport 443 -j REDIRECT --to-ports "$p" 2>/dev/null; then
+    pb_ipt_unlock
+    return 1
+  fi
+  # v3.4.8：插入位置统一走 redir_anchor()——落在 uid0 与所有 ghsni-direct 之后。
+  _p0=$(redir_anchor)
+  if ! iptables -w 2 -t nat -I OUTPUT "$_p0" -p tcp -m owner ! --uid-owner 0 -d "$1" --dport 443 -j REDIRECT --to-ports "$p" 2>/dev/null; then
+    pb_ipt_unlock
+    return 2
+  fi
+  _d=$(iptables -w 2 -t nat -S OUTPUT 2>/dev/null | grep -cF -- "-d $1 --dport 443 -j REDIRECT --to-ports $p")
+  while [ "${_d:-0}" -gt 1 ]; do
+    iptables -w 2 -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$1" --dport 443 -j REDIRECT --to-ports "$p" 2>/dev/null || break
+    _d=$((_d - 1))
+  done
+  pb_ipt_unlock
+  pb_quic_pair_add "$1"
   return 0
 }
 
 pb_drop_route() { # ip
   p=${CIPORT:-1081}
   while iptables -w 2 -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$1" --dport 443 -j REDIRECT --to-ports "$p" 2>/dev/null; do :; done
+  pb_quic_pair_del "$1"
+}
+
+# v3.5.4：443 /32 与 QUIC(UDP/443) 拦截必须成对维护。
+# 实测缺陷（C05 未覆盖 1 条）：钉定 151.101.112.133（Fastly）后 nat 里有了 443 REDIRECT，
+# filter 里却没有对应的 UDP 拒绝——因为 QUIC 那套只认 GH_COVER 云端网段 + /data/adb/ghsni/dyn
+# 动态名单，而运行期新钉的 /32 走的是 pb_ensure_route 这条无注释路径，两处都不认。
+# 现在插入/撤销 443 时同步维护同 IP 的 QUIC 拒绝；落在 GH_COVER 网段内的不重复补（静态已按网段拒过）。
+pb_quic_covered() { # ip → 1 表示落在 GH_COVER 网段内
+  printf '%s\n' "${GH_COVER:-}" | tr '\n' ' ' | tr -s ' ' | awk -v ip="$1" '
+    function i2n(s, a) { split(s, a, "."); return ((a[1]*256+a[2])*256+a[3])*256+a[4] }
+    BEGIN {
+      ipn = i2n(ip); r = 0
+      while ((getline line) > 0) {
+        n = split(line, c, " ")
+        for (i = 1; i <= n; i++) {
+          if (c[i] == "") continue
+          split(c[i], p, "/"); b = (p[2] == "" ? 32 : p[2]); dv = 2 ^ (32 - b)
+          if (int(ipn / dv) == int(i2n(p[1]) / dv)) { r = 1 }
+        }
+      }
+      print r
+    }'
+}
+
+pb_quic_pair_add() { # ip
+  [ "${ST_QUIC_REJECT:-1}" = "1" ] || return 0
+  case "$1" in ''|0) return 0 ;; esac
+  [ "$(pb_quic_covered "$1" 2>/dev/null)" = "1" ] && return 0
+  iptables -w 2 -C OUTPUT -p udp -d "$1/32" --dport 443 -m comment --comment ghsni-quic-dyn \
+    -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && return 0
+  iptables -w 2 -I OUTPUT 1 -p udp -d "$1/32" --dport 443 -m comment --comment ghsni-quic-dyn \
+    -j REJECT --reject-with icmp-port-unreachable 2>/dev/null
+}
+
+pb_quic_pair_del() { # ip
+  while iptables -w 2 -D OUTPUT -p udp -d "$1/32" --dport 443 -m comment --comment ghsni-quic-dyn \
+      -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do :; done
+}
+
+# 开机/自检对账：给所有「网段外但已有 443 重定向」的 /32 补齐 QUIC 拒绝，
+# 并清掉目标已经从 nat 里消失的 QUIC 孤儿（避免 pb_drop_route 之外的路径留下半套）。输出新补条数。
+# v3.5.8：云端网段的 QUIC 拦截必须能自愈。
+# 实测缺陷：filter 表会被外部周期性清空——同一时刻带 -dyn 标记的那批 30 秒内自动补回，
+# 而 GH_COVER 的 15 条静态一条不剩、且全模块没有任何地方再补（只有开机 service.sh 建一次）。
+# 后果是 C05/C06/E03 三项同时失败：浏览器对 GitHub 打 QUIC 一路裸奔，
+# 碰到按 SNI 的拦截就变成「等几百毫秒到几秒才回落 TCP」。
+# 这里以 config 的 GH_COVER 为唯一来源，按 -C 判重后补缺；ST_QUIC_REJECT=0 时不介入。
+pb_quic_cover_ensure() {
+  [ "${ST_QUIC_REJECT:-1}" = "1" ] || { echo 0; return 0; }
+  _qn_s=0
+  for _c in ${GH_COVER:-}; do
+    [ -n "$_c" ] || continue
+    iptables -w 2 -C OUTPUT -p udp -d "$_c" --dport 443 -m comment --comment ghsni-quic \
+      -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && continue
+    iptables -w 2 -I OUTPUT 1 -p udp -d "$_c" --dport 443 -m comment --comment ghsni-quic \
+      -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && _qn_s=$((_qn_s + 1))
+  done
+  echo "$_qn_s"
+}
+
+# v3.5.9：兜底也要对账。
+# 实测缺陷：filter 与 nat 会被外部同一时刻整批清掉。nat 的 443 还没重建时，
+# pb_quic_reconcile 从 nat 里取不到任何 /32，动态那批 QUIC 只能等下一轮（≈60s 空窗）。
+# 动态名单的权威来源本来就是 /data/adb/ghsni/dyn，不该反过来依赖 nat。
+pb_quic_dyn_ensure() {
+  [ "${ST_QUIC_REJECT:-1}" = "1" ] || { echo 0; return 0; }
+  _qn_dy=0
+  for _di in $(cat "${DYN_STATE:-/data/adb/ghsni/dyn}" 2>/dev/null); do
+    case "$_di" in ''|*[!0-9.]*) continue ;; esac
+    iptables -w 2 -C OUTPUT -p udp -d "$_di/32" --dport 443 -m comment --comment ghsni-quic-dyn \
+      -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && continue
+    [ "$(pb_quic_covered "$_di" 2>/dev/null)" = "1" ] && continue
+    iptables -w 2 -I OUTPUT 1 -p udp -d "$_di/32" --dport 443 -m comment --comment ghsni-quic-dyn \
+      -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && _qn_dy=$((_qn_dy + 1))
+  done
+  echo "$_qn_dy"
+}
+
+pb_quic_reconcile() {
+  [ "${ST_QUIC_REJECT:-1}" = "1" ] || { echo 0; return 0; }
+  _qn_static=$(pb_quic_cover_ensure 2>/dev/null)
+  _qn_dyn=$(pb_quic_dyn_ensure 2>/dev/null)
+  case "$_qn_dyn" in ''|*[!0-9]*) _qn_dyn=0 ;; esac
+  case "$_qn_static" in ''|*[!0-9]*) _qn_static=0 ;; esac
+  _rq=0
+  _rw=$(iptables -w 2 -t nat -S OUTPUT 2>/dev/null | grep -F -- '--dport 443' | grep -F -- 'REDIRECT' | grep -v -F -- 'ghsni-race' | sed -n 's/.*-d \([0-9][0-9.]*\)\/32 .*/\1/p' | sort -u)
+  for _ri in $_rw; do
+    iptables -w 2 -C OUTPUT -p udp -d "$_ri/32" --dport 443 -m comment --comment ghsni-quic-dyn \
+      -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && continue
+    [ "$(pb_quic_covered "$_ri" 2>/dev/null)" = "1" ] && continue
+    iptables -w 2 -I OUTPUT 1 -p udp -d "$_ri/32" --dport 443 -m comment --comment ghsni-quic-dyn \
+      -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && _rq=$((_rq + 1))
+  done
+  # 清理孤儿的前提是 nat 还活着：nat 被整批清空时按「孤儿」删会误杀刚补回的规则。
+  _nat_n=$(iptables -w 2 -t nat -S OUTPUT 2>/dev/null | grep -c -- '--dport 443')
+  if [ "${_nat_n:-0}" -gt 0 ]; then
+    iptables -S OUTPUT 2>/dev/null | grep -- 'ghsni-quic-dyn' | while read -r _rl; do
+      _rp=$(printf '%s\n' "$_rl" | sed -n 's/.*-d \([0-9][0-9.]*\)\/32 .*/\1/p')
+      [ -n "$_rp" ] || continue
+      iptables -w 2 -t nat -S OUTPUT 2>/dev/null | grep -q -- "-d $_rp/32 " && continue
+      set -- $_rl; shift; iptables -w 2 -D "$@" 2>/dev/null
+    done
+  fi
+  echo $((_rq + _qn_static + _qn_dyn))
 }
 
 # ---- 公共小件（v2.1.7）----
@@ -290,13 +415,13 @@ pb_drop_route() { # ip
 pb_logf() { # tag msg...   只写日志文件
   _t=$1; shift
   type pb_log_cap >/dev/null 2>&1 && pb_log_cap
-  echo "$(date '+%F %T') [$_t] $*" >> "${LOG:-/data/adb/ghsni.log}"
+  echo "$(date '+%F %T') [$_t] $*" >> "${LOG:-/data/adb/ghsni/log}"
 }
 pb_log() { # tag msg...    写日志文件并回显
   _t=$1; shift
   type pb_log_cap >/dev/null 2>&1 && pb_log_cap
   _m="$(date '+%F %T') [$_t] $*"
-  echo "$_m" >> "${LOG:-/data/adb/ghsni.log}"
+  echo "$_m" >> "${LOG:-/data/adb/ghsni/log}"
   echo "$_m"
 }
 

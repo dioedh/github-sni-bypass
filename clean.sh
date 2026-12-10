@@ -10,8 +10,8 @@
 #   adb shell su -c "sh /data/local/tmp/clean.sh"
 #   然后 adb reboot
 
-LOG=/data/adb/ghsni.log
-PIDF=/data/local/tmp/ghsni-st.pid
+LOG=/data/adb/ghsni/log
+PIDF=/data/adb/ghsni/st.pid
 CIPORT=1081
 [ -f /data/adb/modules/github-sni-bypass/config.conf ] && . /data/adb/modules/github-sni-bypass/config.conf && CIPORT=${CIPORT:-1081}
 
@@ -58,8 +58,8 @@ if pidof ciadpi >/dev/null 2>&1; then
   done
 fi
 rm -f /data/local/tmp/ciadpi.pid
-rm -f /data/local/tmp/ghsni-svc.lock
-rm -rf /data/local/tmp/ghsni-svc.lock.d
+rm -f /data/adb/ghsni/svc.lock
+rm -rf /data/adb/ghsni/svc.lock.d
 
 # 3. 删本模块的 443 重定向规则（v1.6.1：只删指到本端口的，不碰用户别的代理模块）
 del=0
@@ -86,13 +86,18 @@ done
 # v1.6.1：以前只要有挂载就 umount。本机 /system/etc/hosts 本身是 dm-NN 的文件挂载点，
 # 无条件 umount 会把系统自己的 hosts 卸掉（重启前解析全乱）。改成比 inode。
 a=$(stat -c '%d:%i' /system/etc/hosts 2>/dev/null)
-b=$(stat -c '%d:%i' /data/adb/ghsni-hosts 2>/dev/null)
+b=$(stat -c '%d:%i' /data/adb/ghsni/hosts 2>/dev/null)
 if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
   umount /system/etc/hosts 2>/dev/null && log "hosts bind 已解除"
 else
   log "hosts 挂的不是本模块文件（或是系统自带挂载点），不动它"
 fi
-rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-acc /data/adb/ghsni-acc-stamp /data/adb/ghsni-acc-bad /data/adb/ghsni-acc-src /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-520-src /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new /data/adb/ghsni-directset /data/adb/ghsni-race
+# v3.7.0：状态全部收在 /data/adb/ghsni/ 一个目录里，整目录删掉即可，不再逐个列文件名
+# （逐个列的历史代价：v3.6.8 加 linedead / lfail.* 时差点又漏）。
+# 后面两行只清「从旧版升级上来」的残留，新装设备没有这些路径，rm 会静默跳过。
+rm -rf /data/adb/ghsni
+rm -f /data/adb/ghsni-* /data/adb/ghsni.log /data/adb/ghsni.log.[0-9]*
+rm -rf /data/local/tmp/ghsni-* /data/local/tmp/.ghsni-*
 
 echo
 log "清理完成，建议 adb reboot。"

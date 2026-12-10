@@ -14,7 +14,7 @@
 #   sh desync.sh auto [<原因>]        受冷却/次数限制的自动切换（哨兵调这个）
 #   sh desync.sh test                 逐个校验预设参数能不能被 ciadpi 接受
 #
-# 状态文件：/data/adb/ghsni-desync
+# 状态文件：/data/adb/ghsni/desync
 #   cur <名字>            当前生效
 #   since <时间戳>        本次切换时间
 #   sw <t1> <t2> ...      最近切换时间（用于限频，最多留 6 个）
@@ -22,9 +22,10 @@
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 
-LOG=${GHSNI_LOG:-/data/adb/ghsni.log}
-STATE=${GHSNI_DESYNC_STATE:-/data/adb/ghsni-desync}
+LOG=${GHSNI_LOG:-/data/adb/ghsni/log}
+STATE=${GHSNI_DESYNC_STATE:-/data/adb/ghsni/desync}
 CIPORT=${CIPORT:-1081}
 ARGS_BASE=${ARGS_BASE:-"-E -i 127.0.0.1"}
 # 两次切换最短间隔（秒），默认 600；6 小时内最多切 ST_DESYNC_MAX 次，默认 3
@@ -125,7 +126,7 @@ d_switch() { # 名字 [原因]
   if ! d_validate "$a"; then
     mark_bad "$n"
     log "切法 $n 参数校验失败（ciadpi 不接受 $a），已记进坏名单，保持当前切法"
-    echo "切法 $n 校验失败：ciadpi 不接受这组参数，已跳过（详见 /data/local/tmp/.ghsni-dvt.log）"
+    echo "切法 $n 校验失败：ciadpi 不接受这组参数，已跳过（详见 /data/adb/ghsni/dvt.log）"
     return 2
   fi
   old=$(cur_name)

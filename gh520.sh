@@ -3,7 +3,7 @@
 #
 # 数据源 https://raw.hellogithub.com/hosts —— GitHub520 项目对外发布的自动更新表，
 # 每十几分钟刷新一次（头部有 "Update time"），所以模块里不再内置任何固定快照。
-# 拉到后转成「域名 IP」格式写进 /data/adb/ghsni-acc，再重写 hosts。
+# 拉到后转成「域名 IP」格式写进 /data/adb/ghsni/acc，再重写 hosts。
 #
 # 为什么以前不行：hosts 文件在 /data/adb 下，SELinux 标签是 adb_data_file，
 # 普通进程读不到，写了等于没写。v1.4.0 起 write_hosts 会把标签改成 system_file，
@@ -26,6 +26,7 @@ MODDIR=${0%/*}
 [ -d /data/local/tmp/gh520.lock ] && rm -rf /data/local/tmp/gh520.lock 2>/dev/null
 
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 [ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh"
 
@@ -40,7 +41,7 @@ MAXAGE=${GHACC_MAX_AGE:-7200}
 FB=${GHACC_GH_FALLBACK:-"20.205.243.166 20.27.177.113 20.233.83.145 4.237.22.38 20.26.156.215 140.82.112.3 140.82.114.3"}
 RAW=/data/local/tmp/.gh520.raw
 RAWALL="$RAW.all"
-LOG=${LOG:-/data/adb/ghsni.log}
+LOG=${LOG:-/data/adb/ghsni/log}
 
 log() { pb_log acc "$*"; }
 
@@ -250,12 +251,15 @@ fix_gh() {
 # （都是 000@3s），但处置完全相反：单点死要立刻换 IP，整链限速换谁都一样、换了还会把好 IP
 # 写进 24h 坏名单。所以失败时拿另一个 GitHub 域做对照：它通 = 单点故障（可以换），
 # 它也不通 = 链路问题（只冷却，不换）。
-gh_cross_ok() { # -> 0 = 对照域可用（判为单点故障）
+# v3.5.10：对照域必须与被判定域不同。
+# 实测缺陷：判 raw 不通时，对照回退到 raw 自己，取的是同一个死 IP，必然也 000，
+# 于是判成「整链限速·本轮不换」，死 IP 被长期钉住（raw/objects 连续 000 十秒超时，
+# 模型侧 000 而模块自己重选从未发生）。现在把待判域排除掉，并补 github.com 作末位对照
+# （它有独立轮换，链路正常时几乎总可用）。
+gh_cross_ok() { # [$1=被判定域，跳过它] -> 0 = 对照域可用（判为单点故障）
   [ "${ST_GH_CROSS:-1}" = "1" ] || return 1
-  # 对照域不能只认配置那一个：加速表里未必有 api.github.com（实测表里就没有），
-  # 拿不到 IP 就等于这条判定永远失效。所以按「配置域 → raw」顺次回退，
-  # raw 的钉定一定在 $STATE 里，且链路被限速时它同样会挂——正好符合对照用途。
-  for _cd in ${ST_GH_CROSS_DOMAIN:-api.github.com} raw.githubusercontent.com; do
+  for _cd in ${ST_GH_CROSS_DOMAIN:-api.github.com} raw.githubusercontent.com github.com; do
+    [ -n "$1" ] && [ "$_cd" = "$1" ] && continue
     _ci=$(awk -v d="$_cd" '$1 == d {print $2; exit}' "$STATE_ACC" 2>/dev/null)
     [ -z "$_ci" ] && _ci=$(awk -v d="$_cd" '$1 == d {print $2; exit}' "$STATE" 2>/dev/null)
     [ -z "$_ci" ] && continue
@@ -408,7 +412,7 @@ do_check_res() {
       *) continue ;;
     esac
     pb_fatal "$_d" || continue
-    # 资源域 IP 多半不在 GH_CIDRS，必须走 pb_batch（它会补 /32），pb_one 会退回直连被 SNI 阻断。
+    # 资源域 IP 多半不在 GH_COVER，必须走 pb_batch（它会补 /32），pb_one 会退回直连被 SNI 阻断。
     _o=$(pb_batch "$_d" "$_ip" 2>/dev/null | awk -F'|' -v x="$_ip" '$1 == x')
     _a=$(printf '%s' "$_o" | cut -d'|' -f2)
     _c=$(printf '%s' "$_o" | cut -d'|' -f3)
@@ -423,7 +427,7 @@ do_check_res() {
     _ar=$(printf '%s' "$_o" | cut -d'|' -f6)
     [ "$_ar" = "0" ] && pb_drop_route "$_ip"
     [ "$_a" = "1" ] && continue
-    if ! gh_cross_ok; then
+    if ! gh_cross_ok "$_d"; then
       log "资源域校验：$_d $_ip 不通，对照域也不通（整链限速），本轮不换"
       continue
     fi

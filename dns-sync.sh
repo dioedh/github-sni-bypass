@@ -4,6 +4,7 @@
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 [ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh"
 
 # v1.4.8：开机也把钉定分散一次。原来只有换节点时才分散，重启后就退回「几个域压同一个 IP」，

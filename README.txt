@@ -8,12 +8,12 @@
 
 ## 它现在做什么
 
-- **只管 GitHub 的流量**。iptables 只把 15 个 GitHub 网段（`config.conf` 的 `GH_CIDRS`）的出站 TCP 443 重定向到本地代理，其他网站的 443 完全不碰。
+- **只管 GitHub 的流量**。iptables 只把 GitHub 网段（由 `api.github.com/meta` 自动更新）的出站 TCP 443 重定向到本地代理，其他网站的 443 完全不碰。
 - **TLS 分片过阻断**。策略 `-r 1+s:4`，在 ClientHello 的 SNI 位置切出 4 个 TLS 记录，让中间设备拼不出完整 SNI。
-- **hosts 自己写自己挂**。开机把钉定写进 `/data/adb/ghsni-hosts`，bind mount 到 `/system/etc/hosts`，写后 `chcon u:object_r:system_file:s0`。
+- **hosts 自己写自己挂**。开机把钉定写进 `/data/adb/ghsni/hosts`，bind mount 到 `/system/etc/hosts`，写后 `chcon u:object_r:system_file:s0`。
 - **hosts 表自动更新**。每 2 小时拉一次加速表，补齐 `api` / `codeload` / `*.githubassets.com` 等主域；自己的钉定优先，同域名不重复写入。数据源是候选池（`GHACC_URLS`）：主源 `raw.hellogithub.com/hosts`（GitHub 加速表），拉不到或内容无效就顺序回落到 `gitlab.com/ineo6/hosts` 的 `next-hosts`（同一项目的 GitLab 镜像），再不行用 `godfather1103/github-hosts` 的第三方表，全挂才保留旧表。后两个的表结构都与主源相同，落表前照样走全量实测过滤。
-- **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），之后按自适应节奏复检：正常 1 小时一次，出现失败就收紧到 5 分钟；不通过就按 `GHACC_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni-acc-bad`，24 小时内直接跳过。
-- **表外的 GitHub IP 也管**。加速表里 release 附件（S3）、`github.blog`、pipelines、fastly CDN 这些域名指向的 IP 不在那 15 个网段里，光靠静态规则等于裸连。`sync` 时把 hosts 里出现、但不在 `GH_CIDRS` 里的 GitHub 域名 IP 自动补成 `/32` 重定向规则（上限 `DYN_MAX=24` 条），hosts 一变就同步，下次重写时按新表增删。
+- **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），之后按自适应节奏复检：正常 1 小时一次，出现失败就收紧到 5 分钟；不通过就按 `GHACC_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni/acc-bad`，24 小时内直接跳过。
+- **表外的 GitHub IP 也管**。加速表里 release 附件（S3）、`github.blog`、pipelines、fastly CDN 这些域名指向的 IP 往往不在云端网段里，光靠网段规则等于裸连。`sync` 时把 hosts 里出现、但不在云端网段里的 GitHub 域名 IP 自动补成 `/32` 重定向规则（上限 `DYN_MAX=24` 条），hosts 一变就同步，下次重写时按新表增删。
 - **切法不是焊死的**。固定的段长和顺序本身就是稳定特征，链路侧按「分片形态」做指纹时换 IP 也没用，所以内置多套切法可轮换，切换前先在临时端口试起一次 ciadpi，起不来就把这条参数拉黑（见「分片切法轮换」）。
 - **外发握手改写 MSS**。mangle 表给 GitHub 各网段的外发 SYN 改写 MSS，让第一段更短、握手跨段，值和开关都在配置里（见「MSS clamp」）。
 - **哨兵自愈**。进程或规则丢了自动拉起；探测连续失败自动换节点（见下一节）。
@@ -22,13 +22,13 @@
 ## 原理
 
 1. `ciadpi` 监听 `127.0.0.1:1081`（透明代理模式 `-E`）；
-2. `iptables -t nat` 只把 `GH_CIDRS` 里的出站 TCP 443 重定向过来（15 条静态规则），`uid 0` 提前 RETURN，防止代理自己的上游连接死循环；静态网段管不到的 GitHub IP 由动态 `/32` 规则补齐；
+2. `iptables -t nat` 只把云端网段里的出站 TCP 443 重定向过来（网段条数随 `/meta` 更新），`uid 0` 提前 RETURN，防止代理自己的上游连接死循环；网段管不到的 GitHub IP 由动态 `/32` 规则补齐；
 3. ciadpi 拆 TLS 记录，走原本线路发出去；
 4. hosts 先于 DNS 生效，把 `github.com` / `raw` / `api` / `codeload` / `avatars` / `objects` 等钉到实测可用的 IP；
 5. `dns-sync.sh` 负责组装 hosts 并挂载，`gh520.sh` 负责拉取与校验加速表；
 6. `sentinel.sh` 定时看住上面所有环节。
 
-关键路径：`/data/adb/ghsni-hosts-base`（原始 hosts 备份）、`/data/adb/ghsni-hosts`（工作副本）、`/data/adb/ghsni-pins`（运行时钉定）、`/data/adb/ghsni-acc`（加速表条目）、`/data/adb/ghsni-acc-bad`（坏 IP 记录）、`/data/adb/ghsni-probe`（探测缓存与退避）、`/data/adb/ghsni.log`（日志）。
+关键路径：运行期状态全部在 `/data/adb/ghsni/` 一个目录里（`/data/adb` 下只有模块目录和它），目录内 `hosts-base`（原始 hosts 备份）、`hosts`（工作副本）、`pins`（运行时钉定）、`acc`（加速表条目）、`acc-bad`（坏 IP 记录）、`probe`（探测缓存与退避）、`linedead`（线路台账）、`log`（日志）。删目录即清空状态，卸载时自动删。
 
 ## 哨兵
 
@@ -45,7 +45,7 @@
 - 整轮结束前再核对一次代理与规则（和上面的巡检同一套检查，防漏）；
 - 以 `uid 2000` 请求 35KB 的 `LICENSE`，算 KB/s；响应码异常**或**速率低于 `ST_MIN_KBPS`（默认 10）都记一次失败；主目标不通时用 `ST_URL2`（默认 `https://api.github.com/`）兜一层，该轮跳过速率判定；
 - **失败按类型分开处置（v1.5.5）**：`000` + ≤1.2 秒判「握手秒断」（按名字精确阻断的特征，换节点治不好，首次只排 60 秒补偿测、连续两次才进 300 秒冷却）；2.5~7.4 秒判「链路限速/慢死」（120 秒冷却，连续 `ST_DESYNC_RST` 次还会顺手换一套切法）；≥7.5 秒判「超时/黑洞」（300 秒冷却）；其余 `000` 才按普通失败累计。以前这三类混在一起，攒够 3 次就去换节点，白换还多打一轮请求。**v1.6.5 把上界从 4.2 秒放宽到 7.4 秒**：实测限速期会出现 6 秒左右的慢死，落在 4.2~7.5 之间时原来两头都不判，这类失败既不计入限速计数、也不触发切法轮换；
-- 连续两轮 `rotate.sh auto` 都失败、或距上次候选发现超过 `ST_DISCOVER_AGE`（默认 6 小时），会跑一次 `rotate.sh discover`：按 `ST_POOL_SEEDS` 逐个低密度探测（间隔 `ST_DISCOVER_GAP` 默认 3 秒），可用 IP 落进 `/data/adb/ghsni-pool`，下次启动自动并进候选；种子不在 `GH_CIDRS` 里时先补一条 `/32` 再测、测完撤掉，保证测到的是「过代理」的结果而不是裸连（v1.5.6）；探测目标是真实文件 `ST_URL`、**只认 200**（根路径 301 不算可用）；坏名单只收「≤1.5 秒的干净秒断」，限速 / 超时只是这一轮不行，不会永久拉黑；跑完自己写 `/data/adb/ghsni-disc-at`，避免哨兵紧接着再跑一遍；
+- 连续两轮 `rotate.sh auto` 都失败、或距上次候选发现超过 `ST_DISCOVER_AGE`（默认 6 小时），会跑一次 `rotate.sh discover`：按 `ST_POOL_SEEDS` 逐个低密度探测（间隔 `ST_DISCOVER_GAP` 默认 3 秒），可用 IP 落进 `/data/adb/ghsni/pool`，下次启动自动并进候选；种子不在云端网段里时先补一条 `/32` 再测、测完撤掉，保证测到的是「过代理」的结果而不是裸连（v1.5.6）；探测目标是真实文件 `ST_URL`、**只认 200**（根路径 301 不算可用）；坏名单只收「≤1.5 秒的干净秒断」，限速 / 超时只是这一轮不行，不会永久拉黑；跑完自己写 `/data/adb/ghsni/disc-at`，避免哨兵紧接着再跑一遍；
 - 兜底连续 `ST_VIAFB_MAX` 轮（默认 3）都是 api 撑着 → 单独给 `raw` 重选钉定（`rotate.sh reprobe`），不让 api 的假象把死掉的 raw 盖住；
 - 连续 `ST_FAILS` 次（默认 3）失败 → **先重拉一次代理**（`GHSNI_FAST=1 sh service.sh`），专治进程在、规则在、转发卡死；重拉后还失败才 `rotate.sh auto` 换节点，10 秒后复测；未到阈值才做 30/120 秒退避；
 - 成功时顺带跑一次 `gh520.sh maybe`，判断加速表要不要刷新。
@@ -60,7 +60,7 @@
 
 把 `ST_PINCHECK_EVERY_OK` 和 `ST_PINCHECK_EVERY` 都设 0 就退回旧行为（两项校验跟着探测走）。
 
-单实例，pid 在 `/data/local/tmp/ghsni-st.pid`，日志带 `[st]` 前缀。想快速验证就把 `ST_INTERVAL` 改 300。
+单实例，pid 在 `/data/adb/ghsni/st.pid`，日志带 `[st]` 前缀。想快速验证就把 `ST_INTERVAL` 改 300。
 
 ## 分片切法轮换
 
@@ -92,7 +92,7 @@ sh desync.sh test        # 逐套起一次 ciadpi，报告哪套可用
 
 切换前先用临时端口（`CIPORT+100`，即 1181）按新参数起一次 ciadpi，**起得来且撑过 2 秒**才算接受。不接受就把这个名字记进坏名单、保持原切法、返回码 2。所以「参数写错导致服务起不来」这件事在切换阶段就被挡住了，不会等到 `service.sh` 重拉才发现。
 
-- 坏名单：`/data/adb/ghsni-desync` 里的 `bad <名字> <时间戳>`，TTL `ST_DESYNC_BAD_TTL`（默认 86400 秒 = 24 小时）
+- 坏名单：`/data/adb/ghsni/desync` 里的 `bad <名字> <时间戳>`，TTL `ST_DESYNC_BAD_TTL`（默认 86400 秒 = 24 小时）
 - 限频：两次自动切换至少隔 `ST_DESYNC_GAP`（默认 600 秒），6 小时内最多切 `ST_DESYNC_MAX`（默认 3 次）。手动 `set` / `next` 不受限频（自己负责）
 - 重拉失败会回滚到原切法
 - 状态文件：`cur`（当前）、`since`（上次切换）、`sw`（切换时间戳列表，用于限频）、`bad`（坏名单）
@@ -105,7 +105,7 @@ sh desync.sh test        # 逐套起一次 ciadpi，报告哪套可用
 
 ## MSS clamp
 
-`service.sh` 在 `iptables -t mangle` 里给 `GH_CIDRS` 的 15 个网段加规则，把**外发 SYN** 的 MSS 改成 `ST_MSS_VAL`（默认 1024）：
+`service.sh` 在 `iptables -t mangle` 里给云端网段加规则，把**外发 SYN** 的 MSS 改成 `ST_MSS_VAL`（默认 1024）：
 
 ```
 iptables -t mangle -A OUTPUT -d <网段> -p tcp --dport 443 \
@@ -123,7 +123,7 @@ iptables -t mangle -A OUTPUT -d <网段> -p tcp --dport 443 \
 开关与值：
 
 - `ST_MSS=1` 打开（默认开），`0` 关掉并**撤掉全部规则**（清理逻辑在开关判断之外，改 0 再热加载就立刻归零）；
-- `ST_MSS_VAL` 改值（默认 1024，别低于 536），生效后记在 `/data/adb/ghsni-mss-val`；
+- `ST_MSS_VAL` 改值（默认 1024，别低于 536），生效后记在 `/data/adb/ghsni/mss-val`；
 - `uninstall.sh` 卸载时按规则注释撤干净，`action.sh` 面板会显示「已挂 N 个网段，mss=X」。
 
 **怎么确认真的生效**：`tcpdump -i any -n 'tcp[tcpflags] & tcp-syn != 0' -v` 抓外发 SYN，看 `options [mss 1024,...]`。本机实测 15 条规则全部挂上、抓包确认第一段 SYN 的 MSS 被改写。
@@ -184,8 +184,8 @@ https://github.com/dioedh/github-sni-bypass/releases
 - `ST_DESYNC` / `ST_DESYNC_LIST` / `ST_DESYNC_GAP` / `ST_DESYNC_MAX` / `ST_DESYNC_RST` / `ST_DESYNC_BAD_TTL`：切法轮换开关（默认 1）、预设表、自动切换最短间隔（默认 600 秒）、6 小时上限（默认 3 次）、连续几次限速触发轮换（默认 2）、坏名单 TTL（默认 86400 秒）。
 - `ST_MSS` / `ST_MSS_VAL`：MSS clamp 开关（默认 1）、改写成的值（默认 1024，别低于 536）。
 - `ST_ARG_AUTO` / `ST_ARG_AUTO_SPEC` / `ST_ARG_AUTO_MODE` / `ST_ARG_AUTO_T` / `ST_ARG_AUTO_CACHE`：握手参数自适应（v1.5.10）。打开后 `service.sh` 会给 `ARGS` 追加 ciadpi 自带的 `-A t,r,s,n -L 2 -T 5 -u 3600`：检测到 torst / redirect / ssl_err 时就地换 desync 参数（`-s` / `-f` / `-o` 轮着试），试出来的参数按 IP 缓存 1 小时。默认打开；自动试参会多发几个探测请求，不确定时改 `0`。
-- `GH_CIDRS`：需要重定向的网段，默认 15 段。加速表里若出现不属于这 15 段的 IP，那条域名就用不上模块的分片。
-- `PIN_LIST`：初始钉定表。首次启动生成 `/data/adb/ghsni-pins` 后以状态文件为准；改了想生效先删状态文件。
+- 网段：不再内置，由 `api.github.com/meta` 自动更新（`ST_META_AGE` 默认 6 小时，`ST_META_SEG_KEYS` 决定取哪几段）。拿不到时只按钉定 IP 逐条 `/32` 覆盖，模块仍可用，只是覆盖窄。
+- `PIN_LIST`：初始钉定表。首次启动生成 `/data/adb/ghsni/pins` 后以状态文件为准；改了想生效先删状态文件。
 - `HOSTS_PIN`：1 = 接管 hosts；0 = 不写 hosts，只靠分片。
 - `GHACC` / `GHACC_URLS` / `GHACC_URL` / `GHACC_MAX_AGE` / `GHACC_GH_FALLBACK`：加速表开关、数据源候选池（空格分隔，按序回落）、单源兼容项、刷新间隔（默认 7200 秒）、`github.com` 兜底候选。`GHACC=0` 关掉加速表，不影响 `PIN_LIST`。
 - `DYN_RULES` / `DYN_MAX` / `DYN_SUFFIX`：动态 `/32` 规则开关（默认 1）、条数上限（默认 24）、只对这些域名后缀生效（默认 `github githubusercontent githubassets ghcr.io`）。关掉就只保留 15 条静态网段。
@@ -234,10 +234,10 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 
 ## 排查
 
-- 日志：`/data/adb/ghsni.log`
+- 日志：`/data/adb/ghsni/log`
 - 代理在不在：`pidof ciadpi`
-- 哨兵在不在：`cat /data/local/tmp/ghsni-st.pid`，再 `kill -0 <pid>`
-- 规则在不在：`iptables -t nat -S OUTPUT | grep 443`（15 条静态，可能再加几条动态 `/32`；`/data/adb/ghsni-dyn` 就是动态那批）
+- 哨兵在不在：`cat /data/adb/ghsni/st.pid`，再 `kill -0 <pid>`
+- 规则在不在：`iptables -t nat -S OUTPUT | grep 443`（15 条静态，可能再加几条动态 `/32`；`/data/adb/ghsni/dyn` 就是动态那批）
 - hosts 生效没：`mount | grep /system/etc/hosts`；`ls -lZ /system/etc/hosts` 标签必须是 `system_file`；`cat /system/etc/hosts` 看条目
 - 解析到哪：`adb shell ping -c 1 raw.githubusercontent.com`（第一行括号里就是 IP）
 - 测内容必须以非 root 身份（root 会绕过重定向）：
@@ -245,7 +245,7 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 
 ## 注意
 
-- **装了 AdGuardHome 模块的，这两项千万别开**：①DNS 设置里的 **IPv6 解析**（本模组的 hosts 只有 IPv4 条目，一开 v6 解析，请求就从 IPv6 路径出去，既不走 GH_CIDRS 也没被钉定，GitHub 直接不通）；②拦截模式的 **强力模式**。两个一开都会造成 GitHub 打不开，不是本模组能修的。
+- **装了 AdGuardHome 模块的，这两项千万别开**：①DNS 设置里的 **IPv6 解析**（本模组的 hosts 只有 IPv4 条目，一开 v6 解析，请求就从 IPv6 路径出去，既不走云端网段也没被钉定，GitHub 直接不通）；②拦截模式的 **强力模式**。两个一开都会造成 GitHub 打不开，不是本模组能修的。
 - **别连续快速刷同一个 GitHub 链接几十次**，会触发链路层临时封锁，几分钟自愈。
 - GitHub 的前端 IP（20.205.243.166 / 57.155.223.240）会轮流被临时封锁，哨兵会自动换，也可手动 `rotate.sh auto`。
 - 模块只接管 TCP 443，QUIC（UDP 443）已被系统 REJECT，无需处理；ssh（22）/ git 协议（9418）不覆盖。
@@ -254,7 +254,7 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 - 候选地址 `185.199.109 / 110 / 111 / 108` 四个（按本机实测的稳定性排序），外加 `151.101.16.133`（Fastly 段）作为第五候选兜底，只在前面四个都不健康时才会轮到。**Fastly 段只钉 `raw`**：实测它对 `avatars` 一轮 200 一轮 000、`objects` 404/000，所以不参与三域分散，`avatars` / `objects` 只用 `185.199` 段。`185.199.112.133` 实测一触即断，已去掉。
 - 改完 `config.conf`（含哨兵参数）需重启模块或重启手机才生效。
 - **别用 `rm -rf /data/adb/modules/github-sni-bypass` 卸载**：那样 `uninstall.sh` 不执行，进程和 iptables 规则会留下。真发生了就跑 `clean.sh`，再重启。
-- **别手动改 `/system/etc/hosts`**：它是 bind mount，文件级覆盖，重启后被重写。要加条目写进 `/data/adb/ghsni-hosts-base`，或把 `HOSTS_PIN` 设 0。
+- **别手动改 `/system/etc/hosts`**：它是 bind mount，文件级覆盖，重启后被重写。要加条目写进 `/data/adb/ghsni/hosts-base`，或把 `HOSTS_PIN` 设 0。
 - 切法轮换和 MSS clamp 都只改「本机发出去的流量形态」。如果链路侧是按 IP + 端口丢包（实测 `github.com` 四 IP 全 8 秒超时、ICMP 通 443 不通），这两项都救不了，只能等封锁自己退。
 - 探测用的是 `su 2000 -c`，这是 Magisk 的语法；KernelSU / APatch 下大概率失效。
 - 没有 IPv6 处理，也没法排除单个应用（全局生效）。
@@ -267,7 +267,7 @@ adb push clean.sh /data/local/tmp/ && adb shell su -c "sh /data/local/tmp/clean.
 & "C:\Users\83845\ghsni-hotload\hotload.ps1"
 ```
 
-无参时按顺序做：选源（源码优先，没有再退到目录里最新的 zip）→ 推 16 个文件到 `/data/local/tmp/modsrc` → 停哨兵、按需停代理、`cmp` 只替换变化的文件 → 跑 `service.sh` → 体检 → 网络 sweep。中途失败会自动回滚到 `/data/local/tmp/ghsni-backup-*` 并把代理恢复起来。
+无参时按顺序做：选源（源码优先，没有再退到目录里最新的 zip）→ 推 16 个文件到 `/data/local/tmp/modsrc` → 停哨兵、按需停代理、`cmp` 只替换变化的文件 → 跑 `service.sh` → 体检 → 网络 sweep。中途失败会自动回滚到 `/data/adb/ghsni/backup-*` 并把代理恢复起来。
 
 常用参数：
 
@@ -296,7 +296,38 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 
 ## 版本
 
-当前版本 **v3.4.4**（versionCode 114）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+当前版本 **v3.7.0**（versionCode 140）。历史版本说明见 [Releases](https://github.com/dioedh/github-sni-bypass/releases)。
+
+- v3.7.0：**运行期状态收进一个目录**。以前 53 个状态文件散在 `/data/adb` 根（`ghsni-pins` / `ghsni-hosts` / `ghsni-meta.*` / `ghsni-pw.<pid>` / `ghsni-dretest-<ip>` …），另有 5 个散在 `/data/local/tmp`；用户侧看着像「模块把垃圾释放得到处都是」，清理也只能靠一长串 `rm` 列表（v3.6.8 新增 linedead / lfail.* 时就差点漏写）。现在统一收进 `/data/adb/ghsni/`，文件名去掉冗余前缀（`pins` / `hosts` / `dyn` / `log` / `lfail.<域>` …），`/data/adb` 下只有模块目录与这一个状态目录，卸载与 `clean.sh` 只删这一个目录，不再有需要同步维护的列表。老设备首次启动由 `lib/state.sh` 的 `state_migrate` 一次性搬入，钉定、加速表、线路台账全部保留，不重新探测。同时补上两处历史垃圾源：`pinwatch` 的 `pw.<pid>` 工作目录在进程被 `SIGKILL` 强杀后无人回收（trap 挂不到 SIGKILL，单日实测留下 33 个），`direct_recheck` 的 `dretest-<ip>` 按 IP 无上限累积（实测 15 个）；现在由 `state_gc` 回收——进程不在即删、打点超 24 小时或该 IP 已不在直连放行名单即删，`service.sh` 启动与看门狗每 20 分钟各跑一次。
+
+- v3.6.8：**修「死 IP 之间空转」**。raw 的 CDN 段（185.199.108~111 / 151.101.x）在这条线路上是 IP 层黑洞：root 直连 `Connection timed out`、PC 侧无模块同样不通，任何候选都打不通，而看门狗仍按「连续不通 → 重选」的规则每 20 分钟切一次（实测 6 次），每次都要打一轮候选，收益为零还有撞限速的风险。现在新增 `lib/line.sh` 线路级台账：同一域连续 3 轮重选都挑不出可用候选，就判线路级封锁，撤掉该域钉定交回 DNS，并在 `LINE_TTL`（默认 3600 秒）内不再触发重选；看门狗 `repin` 与 `doreprobe` 都在入口查台账，选到可用候选则自动清零。判封锁后仍不通，是线路本身到不了对端，模块只做分片不做隧道，这一点不再尝试绕过。
+- v3.6.7：**修「网段更新后规则不跟随」**。三族规则（nat 443 / QUIC / MSS）原先只在 service.sh 启动时按当时的 GH_COVER 建一次，而 GH_COVER 是自更新的：任何短命令脚本启动时发现缓存过期都会 meta_refresh 把新网段写进缓存。实测缓存涨到 43 段，nat 仍 37 段、MSS 38 条，新段既不接管 443 也不做 MSS（等于裸连），C01/C07 因此失败。现在把三族规则收进 `lib/cover.sh` 唯一实现 `cover_rules_sync`，语义由「清空重建」改成「对账」：只补缺、只删失效，对账期间不会出现 443 全裸窗口；service.sh 启动调一次（动态 /32 并入后再 force 一次），`meta_load` 每次算出覆盖后也调一次，所以网段刷新当场生效。代理处于 direct 兜底态时自动跳过，避免把 443 指回死端口。另给启动预热加持久戳 `ghsni-warm.stamp`：日志按大小轮转会切走「预热已跑」的唯一证据，检测侧会误判成没预热。
+- v3.6.6：**修「错钉 IP」两个根因**。① 看门狗重选 `reprobe api.github.com` 落到了通用 `doreprobe`，用图片段候选（185.199/151.101）给 api 选 IP；② `dyn_direct_ok` 直接探测 `https://域名/` 并把任何 2xx/3xx/4xx 都算「直连可用」。两者叠加：185.199.111.133 是 GitHub Pages，`*.github.com` 通配证书能过握手、Pages 又返回 404 的 HTML，于是被判「直连可用 0.47s」钉进 hosts，用户侧 api 全 404 而看门狗一直报正常。现在 reprobe 对 api 分流到 `api_repin`（独立候选表、只认 200），`dyn_direct_ok` 改用 `pb_url` 的真实判定 URL 并套 `pb_code_ok` 的域名语义闸，缓存命中同样复核，旧版缓存的坏结论自动失效。
+- v3.6.5：**页面 CGI 改名 run.cgi + 强制补回 shebang**。MMT Extended 的 `common/functions.sh:263-265` 在装机时对 `*.sh`/`*.prop`/`*.rule` 一律执行 `sed -i "/^#/d"`，把 `page/cgi-bin/run.sh` 的 `#!/system/bin/sh` 也删了；busybox httpd 执行 CGI 靠内核 shebang，缺了就直接 404（实测带 shebang 200 / 不带 404）。现改名为 `run.cgi`（不在被处理名单里），shebang 完整保留，页面通道恢复。
+- v3.6.4：**本地派生不再放大共享 CDN 段**。v3.6.3 的派生把「在用 IP 折算 /24」一刀切，实测把 `151.101.96.0/24`、`13.107.42.0/24` 也并进了覆盖——这两段是 Fastly 与 Microsoft 的共享边缘，同一个 /24 里还有大量非 GitHub 站点，放大等于把别人的 443 也劫进代理。现在对 151.101 / 199.232 / 13.107 / 4.237 / 23.215 / 152.199 六个共享段只保留逐 IP `/32`，不折算 /24。GitHub 自有段（20.x / 140.82 / 143.55 / 192.30 / 185.199）照常放大。
+- v3.6.3：**补 ASN 前缀的覆盖缺口**。RIPE 的 AS36459 只广播 140.82 / 143.55 / 192.30 三段，实测缺 20.x 与 185.199.x（这两块由 Microsoft 与 Fastly 承载，不在 GitHub 自有 ASN 里），所以只靠 RIPE 会漏掉 github.com 主锚点与 githubassets 段。现在无论远端哪一级成功，都把「本地派生」的 /24 并进去：这些 /24 由正在使用的钉定 IP、hosts、动态表折算而来，纯本地、零联网，正好填在 ASN 覆盖不到的缺口上。同时把 `/meta` 超时从 10 秒放到 20 秒——200KB 响应经 ciadpi 下载 10 秒偏紧。
+- v3.6.2：**修 `/meta` 解析把设备打满 CPU**。v3.6.1 装机后 `meta_status` 卡死不返回，实测是 `sed -n 's/.*"web":\[\([^]]*\)\].*/\1/p'` 在 200KB 单行 JSON 上回溯爆炸：三个 sed 进程各占 100% CPU、十几分钟不退出，设备平均负载被推到 7.0。现在改成先把 `]` 切成换行（每行只含一个数组）再取段，同一份 200KB 响应解析耗时 0 秒、得到 89 个 IPv4 段。顺带确认 `/meta` 本身是 200（不是限流），此前判断的 403 只是偶发。
+- v3.6.1：**网段自更新改为多源 + 本地兜底**。实机装机首次暴露：`api.github.com/meta` 在本机出口稳定返回 `403 rate limit exceeded`——未认证配额是 60 次/小时/**出口 IP**，而运营商把整片用户放在同一个 CGNAT 出口上，配额长期被共享耗尽，所以「只认 /meta」等于永远拿不到网段（GH_COVER 恒空，网段 QUIC 与 MSS 全为 0 条）。现在按三级取：① `/meta`（最准，失败后冷却 `ST_META_COOL`=1800 秒，不再每轮白等 10 秒超时）；② RIPE Stat 的 `AS36459` 广播前缀（免认证、不受 GitHub 限流，缺点是只覆盖 140.82 / 143.55 / 192.30，缺 20.x 与 185.199.x）；③ 本地派生，把在用的钉定 IP / hosts / 动态表 IP 折算成 `/24`，完全离线。落盘改为**并集**（旧覆盖不缩水，避免某次拿到不完整列表就把覆盖砍掉）。页面「网段来源」新增 `ASN 前缀` 与 `本地派生` 两态。同时修 MSS：clamp 的目标从「网段」改为「实际被重定向的地址」，网段为空时也能压 MSS，不至于让 ClientHello 不拆段。
+- v3.6.0（底层重构）：网段不再内置。GH_COVER 改由 `api.github.com/meta` 每 6 小时自动更新（新增 lib/meta.sh，三级降级：远端缓存 → 上次成功缓存 → 无网段仅按钉定 IP 逐条覆盖），配置里的 GH_CIDRS 已彻底删除；release-assets 的探测目标从「某个版本的附件 URL」改为服务根路径（404 计为活），REL_URL 及其 404 特判逻辑一并删除；所有入口脚本的路径/配置/自更新引导收敛到 lib/env.sh 单点；页面新增「网段来源」，直接显示云端条数与新鲜度，自更新失败不再静默。
+- v3.5.10：修「资源域死 IP 永远不换」——gh_cross_ok 的对照域会回退到正在判定的那个域本身，取的是同一个死 IP，必然也不通，于是恒判「整链限速·本轮不换」（实测 raw 钉 185.199.110.154 / 151.101.16.133 模块侧 000 十秒超时，而模块自己从不重选）。现在对照跳过待判域，并补 github.com 作末位对照。
+- v3.5.9：修「外部整批清空后动态 QUIC 空窗约 60 秒」——实测 filter 与 nat 会被外部同一时刻清掉，nat 的 443 尚未重建时 pb_quic_reconcile 从 nat 取不到任何 /32，动态那批 QUIC 只能等下一轮。现在动态 QUIC 以 `/data/adb/ghsni/dyn` 为权威来源对账（新增 pb_quic_dyn_ensure），并在 nat 无 443 时跳过孤儿清理，避免误删刚补回的规则。
+- v3.5.8：修「静态 QUIC 拦截丢失后无人补」——实测 filter 表被外部周期性清空时，带 -dyn 的动态规则 30 秒内自愈，而 GH_CIDRS 的 15 条静态 QUIC 只在开机建一次，丢了就永久丢（C05/C06/E03 三项同时失败，浏览器对 GitHub 打 QUIC 一路裸奔）。现在把静态补齐并入 pb_quic_reconcile（新增 pb_quic_static_ensure，以 GH_CIDRS 为唯一来源、-C 判重），由 pinwatch 每轮对账调用，补了才记日志。
+- v3.5.7：修 C08「443 规则短命重复」——pb_ensure_route 里 `-C` 判定与 `-I` 插入之间有窗口，pinwatch 与 probe 并发补同一 IP 时各插一条，规则瞬时重复（实测 60s 采样已归零，属竞态而非稳态）。改为 mkdir 互斥锁把判定+插入做成一步，插完按全规格去重兜底；锁与 ipt_uid0_sync 共用同一目录，2 秒拿不到即放行不阻塞。
+- v3.5.6：修「点操作后页面打不开」——httpd 与 TTL 监视器原来用裸 `&` 挂起，KSU 点完「操作」/adb 那条 shell 一退出，子进程随进程组被回收，浏览器打开只剩“无法连接 127.0.0.1:8765”。改为 `nohup + setsid` 完全脱离（实测 PPID=1 存活、首页 200、CGI 正常）；另加 `GHSNI_NO_BROWSER=1` 只起服务不开浏览器，供自检用。
+- v3.5.5：修 C14「直连放行越位」——direct_pos() 把 `iptables -S` 的行号（首行是 -P，比链内序号大 1）直接当插入位置，新插的 ghsni-direct RETURN 落在首条 443 之后，首条命中原则下永远不生效，raw 这类只能走直连的域随即 000。改为按链内序号（443 的序号 = 行号 - 1）插入，恒在 uid0 与 443 之间。
+- v3.5.4：修 C05「QUIC 覆盖不全」——钉定在 GH_CIDRS 网段外的 /32（Fastly 151.101.x 这类）由 pb_ensure_route 插 443 重定向时只建了 TCP 一侧，UDP/443 没拒，浏览器照样先打 QUIC 空等再回落。现在 pb_ensure_route / pb_drop_route 把 443 与 QUIC 拦截成对增删，开机再由 pb_quic_reconcile 以 nat 实际目标为唯一来源对账一次（补缺 + 清孤儿）。
+- v3.5.3：**入口整体搬到「操作」按钮，点开直接进浏览器页面**。原 KSU WebUI 整套挪进 `page/`，由 action.sh 起一个只监听 127.0.0.1:8765 的 busybox httpd 托管；页面不再依赖 ksu.exec 桥，改走 /cgi-bin/run.cgi 白名单通道，只认 state / probe / tables / fb(on|off|purge|status) 四类，其它一律拒绝，不给本机任意应用留 root 执行面。页面每 30 秒打心跳，关掉浏览器后 10 分钟内服务自毁并清 pid，不留常驻；`sh action.sh status` 仍输出原纯文本状态。webroot 已从包内删除，KSU 不再显示 WebUI 入口。
+- v3.5.2：**动态 /32 的插入位置从「相对最后一条 443」改回绝对锚点**。v3.4.6 把动态 `/32` 改成插在「最后一条 443 + 1」，那是相对位置：`dyn_direct_sync` 每次先把直连条全删再重建，只要这条插入落在「直连条已删、未补回」的窗口里，它就会占到直连条将来的位置上方；直连条补回来就排在 REDIRECT 之后，C14 实测越位=1（v3.5.1 装机后第 4 轮复现，`-S` 即时快照里直连条仍在第 4 条、首条 443 在第 5 条，正好卡在窗口上）。现在动态 `/32` 也统一用 `dyn_ret_pos()`（= `max(uid0 RETURN, 最后一条 ghsni-direct) + 1`），443 规则永远落在所有直连条下方，C14 由构造保证，不再依赖调用顺序。同时修检测侧 `G07` 的误报：它把源码注释里那句 `awk -v list="$GH_CIDRS"` 当成真代码，改成跳过 `#` 开头的行。
+- v3.5.1：**修 `GH_CIDRS` 多行串直传 awk 导致 CIDR 归属判定全废**。日志里 378 条 `awk: newline in string 140.82.112.0/20`——`config.conf` 的 `GH_CIDRS` 是跨行字符串，`awk -v list="$GH_CIDRS"` 把裸换行塞进 `-v` 赋值，one-true-awk 直接拒绝执行，`_cont`/`_qc` 恒为空，两个后果都实测到了：① `service.sh` 清孤儿时「落在静态网段内就保留」这一步永远不成立，`185.199.x.215` 这类落在 `/22` 里的钉定 /32 被当孤儿删掉（静态条数掉到 14，C01 因此报缺 1 条）；② `quic_pin_ips` 把每个 /32 都判成「网段外」，对已经在静态网段里的 IP 重复补 UDP/443 REJECT（443 规则 34 条、QUIC 拦截跟着虚高）。根治：新增 `cidr_flat()`（换行 → 空格、压缩重复空白），两处 awk 统一 `-v list="$(cidr_flat)"`；新增静态断言 `G07`，源码里再出现 `-v list="$GH_CIDRS"` 直接判失败。
+- v3.5.0：**修兜底锚点漏判 `RETURN` 导致直连条被插到链尾**。v3.4.9 的兜底 `awk` 只按 `owner UID match 0` 取最大行号，可 443 的 REDIRECT 规则在 `-L` 列表里显示的是 `! owner UID match 0`（取反形式），于是「最后一条 443」被当成了锚点，三条直连放行条被插到第 39/40/41 条（链尾），C14 越位=3、直连兜底仍然失效。根治：兜底分支补上 `/RETURN/` 约束并改成与 `redir_anchor()` 逐字同语义的 `max(uid0 RETURN 行, 最后一条 ghsni-direct 行) + 1`，无锚点时返回 0 让调用方跳过。G06 断言同步升级为「兜底分支必须同时含 `owner UID match 0/ && /RETURN/` 与 `/ghsni-direct/`」，只按 owner 匹配会被直接判失败。② `C01` 判据从「静态恒等于 15 条」改成「配置里 15 个 443 目标逐个必须有规则」（`NETMISS`）：原恒等式在 rotate/pinwatch 撤旧补新的瞬间会少一条，且钉定 IP 被 `dyn_apply` 接管后静态/动态会互相转移，恒等式本身不成立。
+- v3.4.9：**修动态 /32 插到直连放行条上面**。v3.4.8 装机后复测 C14 又报「直连放行排在 443 之后」，抓到罪魁是一条动态 `/32` REDIRECT（`20.233.83.145`）被插到了第 4 条、把 `ghsni-direct` 的 RETURN 压到第 5 条。根因是 `hosts-conf.sh` 的 `dyn_ret_pos()` 在「本文件被单独 source、`redir_anchor()` 不存在」的兜底分支里仍取「uid0 行 + 1」：`gh520.sh` / `rotate.sh` / `sentinel.sh` / `dns-sync.sh` 都只 source 本文件，所以这条兜底才是**常走的主路**，v3.4.8 只改了委托分支等于没修到。现在兜底改成与 `redir_anchor()` 同语义的 `max(uid0 行, 最后一条 ghsni-direct 行) + 1`（单次 `-L --line-numbers` 快照内取 max），G06 断言同步升级为「委托分支 + 兜底分支都必须避让直连条」。② 检测口径两处：`C14` 的行号改成同一次 `iptables -S` 快照内取（原来分子分母两次独立采样，规则重建瞬间会假报越位）；`B07` 实例计数只认 argv 恰好是 `sh <脚本>` 且 cwd 属于模块的进程（原来 `ps|grep -F` 会把执行采集脚本的 `sh -c "…"` 自己数进去，稳态单实例被报成 2）。③ 装机一致性口径：`A06/A07` 不再比对 `README.md`——Magisk 装机过程会把它剥掉（包内 9046 B 在、`modules_update` 里没有，两次复现），运行期只需要 `README.txt`，包内全量仍由 `G04` 按 21 条校验。
+- v3.4.8：**修直连放行被规则重建顶成死规则**。C14 实测抓到「直连放行条排在 443 之后」：`prio_guard` 整批删掉 443 再重建时，插入锚点取「最后一条 443 + 1」，443 全没了就退回 uid0+1，正好落在直连条之前，把 `ghsni-direct` 的 RETURN 顶到 REDIRECT 下面——iptables 首条命中，这条 RETURN 就永远命中不到，直连兜底静默失效（窗口最长 30 秒，等到下一轮 `direct_align` 才自愈）。根治：新增 `redir_anchor()` 作为 443 的唯一插入锚点，取 `max(uid0 行, 最后一条 ghsni-direct 行) + 1`，`pb_ensure_route` / `service.sh` 静态重建 / `sentinel.sh prio_guard` / `dyn_ret_pos` 四处全部改成调它，并加静态断言 G06 防再自算行号。② 看门狗重复拉起：旧实例识别只匹配绝对路径，而历史实例 argv 是 `sh ./pinwatch.sh`，识别不到就每次启动多拉一份；改为按「同名脚本 + 工作目录在本模块」识别，并用绝对路径 `exec` 拉起。
+
+- v3.4.7：**彻底移除 IPv6 通道，全模块只走 IPv4**。起因：本机没有全局 IPv6（只有 `fe80::`），`objects.githubusercontent.com` 等域被钉到 `2606:50c0:8000::154` 后，应用先走 AAAA、等 Happy Eyeballs 超时才回落，表现为「GitHub 打不开/转圈」。做法是删干净而不是加开关：`config.conf` 删掉 `ST_V6` / `PIN_LIST6` / `ST_V6_EVERY` 整段；`sentinel.sh` 删掉 `v6_guard` / `v6_try_pool` / `v6_selfheal` 与巡检调用；`rotate.sh` 删掉 `v6_failover` 与两处调用；`probe.sh` 删掉 `pb_one` / `pb_head` / `pb_judge` 里的方括号 `-6` 分支与「v6 以直连为准」分流；`hosts-conf.sh` 删掉 `PIN_LIST6` 白名单合并、avatars 走 v6 时暂停对齐、raw/分散保留 v6 钉定三段，并在写 hosts 前无条件剔除状态表里所有含 `:` 的钉定（含历史遗留）。效果：任何域都只会拿到 IPv4，不再有死 v6 路径可用。
+
+- v3.4.6：**修直连放行的两条真缺陷**。① 规则重建会把 `ghsni-direct` 放行条挤到 443 重定向之后——iptables 是首条命中生效，挤到后面就是死规则，直连兜底等于没生效。现在 `direct_apply` 每次校验位置，掉到 443 之后就地删掉重插回最前。② 撤放行时若被规则重建打断，会留下「名单已空、规则还在」的孤儿条，长期挂在链上。新增 `direct_prune`，看门狗启动时把所有不在名单里的 `ghsni-direct` 规则回收。
+
+- v3.4.5：**补上更新提示的最后一环，并给看门狗加直连兜底**。① `module.prop` 里从来没有 `updateJson` 字段——仓库里的 `update.json` 一直在维护，但没有任何地方读它，装机的 Magisk / KSU 永远不会提示新版本。现在加上 `updateJson=https://cdn.jsdelivr.net/gh/dioedh/github-sni-bypass@main/update.json`，直接用 jsDelivr 拉取：实测同一时刻 `raw.githubusercontent.com` 连续 5 次 10 秒超时全 000，jsDelivr 两次都 200（0.5–1.0 秒），不走 raw 这条抖动的链路。② 看门狗原来只有「换 IP」一条路，实测 `release-assets` 钉在 `185.199.110.154` 时走模块 000/15 秒、同 IP 直连 404/0.6 秒、真实包直连 206/18.6 秒能下完，而看门狗把 185.199.108~111 四个 IP 轮换一遍仍全 000——卡在这个域的分片握手，不在 IP，换 IP 只是换个坑还会把好 IP 记进坏名单。现在换 IP 之前先判「分片不通、直连可用」，成立就把该 IP 加进直连放行名单（`ghsni-directset`，规则注释 `ghsni-direct`），保持钉定不变；每 `ST_DIRECT_RECHECK`（默认 1800 秒）复查一次，分片恢复就自动撤掉放行，避免长期降速。开关 `ST_DIRECT_RESCUE=1`。
 
 - v3.4.4：**动态 IP 的 QUIC 不再漏、死 IP 全域共享**。全量检测抓到两处：① 443 规则 30 条，`ghsni-quic` 只有 23 条——开机时补过 UDP/443 拦截，但运行期 `dyn_apply` 新冒出来的动态 IP（Fastly 185.199/151.101、S3 52.217/16.15、13.107 等）从没补过，浏览器对这些域直接打 QUIC 就绕开了模块，表现为「资源/发布页偶发打不开」。现在 `dyn_quic_sync` 跟着 443 规则成对增删，关开关与卸载时一起清。② 实测 5 个资源域同时钉在 `185.199.111.154`，该 IP 网络侧整段失效（root 直连也 000），每个域各等 2 轮才换、还可能被选回同一个 IP。看门狗确认失败后把该 IP 记入全局坏名单 `ghsni-pool-bad`（`rotate.sh` 干净候选全不通时才重测），一次失败全域名受益；名单 200 行上限轮转。
 - v3.4.3：**看门狗可被正常停止**。`trap` 原本只挂 `cleanup`（EXIT/INT/TERM 同一处理），收到 TERM 清完临时目录又回到主循环，`kill` 不掉、只能 `-9`；现在 TERM/INT 明确 `exit 0`，卸载与重启不再留孤儿进程。- v3.4.2：**看门狗真正跑起来**。① 网络判断改为 `ip route get 1.1.1.1`：Android 的默认路由在 per-network 表里，主表看不到 `default`，原判据恒假、整轮被跳过（实测看门狗进程在、日志只有一行启动、从不探测）。② 加「整链不通就不换」保护：一轮里 5 个以上钉定域全是 000 时判为网络抖动，本轮只记日志不换 IP，避免把可用 IP 换掉、把好节点记进坏名单。- v3.4.1：**看门狗改测 TLS，不再只看 TCP**。实测存在「TCP 443 建得上、TLS 直接被掐」的钉定 IP：TCP 探测恒绿，看门狗永不动作，用户侧照样 000。现在 7 个钉定域并行走真实代理链路（`su 2000` + curl）取响应码，2xx/3xx/4xx 均算通，000 才计失败，阈值 2 次、冷却 180 秒；单轮约 4~5 秒，周期 30 秒。- v3.4.0：**治「钉定 IP 死了没人换」**。实测 github.com 钉在 20.26.156.215 期间该 IP 整段不可达（同刻 20.205.243.166 直连与经模块都是 200/0.4s），但哨兵把主站按「旁路，不参与钉定判定」跳过、520 定向校验最长要等一次同步（2 小时），窗口内主机名全 000——这就是「页面打不开、等半天也不行」。新增钉定看门狗 `pinwatch.sh`（`ST_PINWATCH=1`）：每 30 秒对每个钉定域做一次 TCP 443 建连（2 秒超时，最省资源），连续 2 次建不上立刻单域重选，并给该域 180 秒冷却防抖；无默认路由（飞行模式/掉网）时只看不动。卸载同步停看门狗并清 `ghsni-pwfail-*` / `ghsni-pwcool-*` 状态。- v3.3.9：**治「页面转圈」的等待成本**。① 超时 `ST_ARG_AUTO_T` 从 5 秒压到 1 秒：握手被静默丢弃时只能靠超时发现，而 `-T` 是逐参数串行等待，5 秒 × 4 套候选最坏 34 秒才放弃（实测 github.com 钉定 IP 走到 33.8 秒才返回 000，浏览器侧就是一直转圈），压到 1 秒后整条链路 4~5 秒收敛。② 新增启动预热（`ST_WARMUP=1`，可关）：ciadpi 的 `-A` 结果按 IP 缓存，但冷启动缓存是空的，用户第一次访问某个钉定 IP 要现场试参；现在规则就绪后后台把 16 个常用域各打一发（`ST_WARMUP_T=8`），提前把可用参数写进缓存，用户点击直接命中。- v3.3.8：**把「偶发打不开」从机制上消掉**。两个根因、两处对应修复：① 浏览器走 QUIC（UDP/443）时完全不经过本模块——Fastly 段通告 h3，Chrome/Firefox 先用 QUIC，被按 SNI 阻断就空等数百毫秒到数秒再回落 TCP，叠加 TCP 侧失败就是「有时候页面/资源打不开」。现在对 `GH_CIDRS` 与动态 `/32` 的 UDP/443 直接 REJECT（`ST_QUIC_REJECT=1`，可关），浏览器立刻回落 TCP，全部回到分片路径，且不影响其它网站的 QUIC。② 固定一套切法存在概率性 RST：同一策略多数连接能过，少数在 ClientHello 后 0.06s 被重置（日志实测 raw/api/release-assets 反复 1/3 失败），而切法轮换要等哨兵下一轮才动。现在默认打开 ciadpi 的 `-A` 自动试参（`ST_ARG_AUTO=1`），失败就地换参数重连、按 IP 缓存，把概率问题收敛成重试必成；与切法轮换重新分工：`-A` 管连接内、轮换管基线，不再互相覆盖。卸载同步清理 `ghsni-quic` 规则。- v3.3.7：**探测侧省时间**。① `pb_one` / `pb_head` 对 `blocked` 组直接短路返回 000：这类域换 IP 与分片都无解，以前每轮要打满 8~10 秒超时才判死，全链校验、520 同步、面板巡检都被它拖着；结论与超时等价，故不再真发请求。② 全链校验并发度 `GHSNI_VERIFY_CONC` 从固定 3 提到 5（新配置项，可回退）：6 条钉定原来分两批、被最慢的 release-assets 拖到 6~8 秒，现在一批跑完约 3 秒。③ 顺带把 blocked 组从探测路径里摘干净，gist 那条 10 秒等待不会再出现在任何一轮巡检里。- v3.3.6：**两处根治 + 一处降级标注**。① 优先级维护判据从「nat OUTPUT 首行是不是 uid 0 例外」改为「带 `! --dport 53` 的 uid 0 例外恰好一条」。旧判据取首条 `-A OUTPUT` 比对，而 googledirect 常年在第 1 行放 `-A OUTPUT -j GSNI_NAT`，首行永远不是本模块规则 → 每 63 秒清插一次（单日实测 76 次），白抢 xtables 锁并刷日志；v3.3.5 起 443 规则全带 `! --uid-owner 0`，这条 RETURN 只是双保险、位置无关，故判据改为查规格与条数。② 新增 `DOM_BLOCKED` 分组：`gist.github.com` 从 A 核心移出。两次取证确认它按 SNI 值精确拦截（同 IP 换 SNI 即 200→000/RST，7 个候选 IP × 5 套分片全灭，root 直连同样 000），换 IP 与分片都无解，归入「不钉定、不算失败、不触发换 IP」，内容走 `api.github.com/gists` 与 `gist.githubusercontent.com`（自带 `gist.sh`）。WebUI 增加「SNI 拦截组」计数。③ 卸载补清 `ghsni.log.1` / `ghsni.log.t`，此前会残留 200 KB 以上。
@@ -308,9 +339,9 @@ sweep 是低频版：每个域 2 次、组间停 5 秒、遇到约 3 秒的 RST 
 - v3.2.4：把**变更留痕收进同一把锁**。`pin_log` 原来在释放锁之后调用、临时文件固定名，并发写者互相截断、`mv` 抢走对方的临时文件。现在留痕在锁内、临时文件按 pid 唯一。验证：12 路并发重选、240 次采样 0 次读不到、留痕无丢失。
 
 - v3.2.4：把**变更留痕也收进同一把锁**。`pin_log` 原来在释放钉定锁之后才调用，且临时文件固定名 `ghsni-pinlog.new`，并发写者互相截断、一个 `mv` 走另一个的临时文件，表现为「pinlog 里看不到某次切换」、读侧偶发读不到文件。现在留痕在锁内完成，临时文件按 pid 唯一；钉定表写临时文件同样改为 pid 唯一名。验证：12 路并发重选下 240 次采样 0 次读不到、留痕无丢失、锁无残留。
-- v3.2.3：修**函数内变量串台**。sh 没有局部变量，函数里写的变量就是调用方的同名变量：`dyn_direct_ok` 用 `_dt` 存临时文件名，而 `rotate.sh` 用 `_dt` 存「最快直连耗时」，于是日志打出「直连可用 `/data/adb/ghsni-direct.18007s`」，选优比较的其实是路径名，退化成永远取第一个候选。现在该函数内部一律 `dd_` 前缀，并加静态断言 S13 防回归。
+- v3.2.3：修**函数内变量串台**。sh 没有局部变量，函数里写的变量就是调用方的同名变量：`dyn_direct_ok` 用 `_dt` 存临时文件名，而 `rotate.sh` 用 `_dt` 存「最快直连耗时」，于是日志打出「直连可用 `/data/adb/ghsni/direct.18007s`」，选优比较的其实是路径名，退化成永远取第一个候选。现在该函数内部一律 `dd_` 前缀，并加静态断言 S13 防回归。
 
-- v3.2.3：修**函数内变量串台**。sh 没有局部变量，函数里写的变量就是调用方的同名变量：`dyn_direct_ok` 用 `_dt` 存临时文件名，而 `rotate.sh` 用 `_dt` 存「最快直连耗时」，于是日志打出「直连可用 `/data/adb/ghsni-direct.18007s`」，选优比较的其实是路径名，退化成永远取第一个候选。现在该函数内部一律 `dd_` 前缀，并加静态断言 S13 防回归。
+- v3.2.3：修**函数内变量串台**。sh 没有局部变量，函数里写的变量就是调用方的同名变量：`dyn_direct_ok` 用 `_dt` 存临时文件名，而 `rotate.sh` 用 `_dt` 存「最快直连耗时」，于是日志打出「直连可用 `/data/adb/ghsni/direct.18007s`」，选优比较的其实是路径名，退化成永远取第一个候选。现在该函数内部一律 `dd_` 前缀，并加静态断言 S13 防回归。
 - v3.2.2：修 **IPv6 备用通道的优先级倒置**。原来「钉定不通或慢于 3s 就先切 IPv6」，且 v6 只探一次、2xx/3xx/4xx 就算活；本机 v6 的实况是 ICMP 通、TLS 一分钟内被掐，于是单次 301 判活、钉上去几十秒后 000、再换下一段 v6，形成无限轮换，而同刻 v4 代理完全可用（实测 raw 200@1.0s、github 200@0.9s、api 200@0.4s）。现在 v6 降为最后兜底：先按 v4 候选完整选优，v4 确实全灭才试 v6；v6 候选必须两次连续通过才允许钉定，单次可用但复测失败的直接跳过并留日志。
 
 - v3.2.1：修 v3.2.0 判活统一带出来的一个语义冲突。**IPv6 在本模块里天生只能直连**（内核没有 nat6、ciadpi 读不到 IPv6 的原始目的地址），而 v3.2.0 让所有判定都走「代理路径」，于是 v6 钉定恒判 000，健康节点被反复判死、在几个 v6 段之间来回换（实测 raw 在 `8002` / `8003` 间反复）。现在按地址族分流：v4 走「代理判定 + 直连对照」，v6 一律以直连为准；检测 L 组同步区分，v6 钉定的域不再把「代理 000」记成模块缺陷。

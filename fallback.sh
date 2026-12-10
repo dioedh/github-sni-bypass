@@ -8,13 +8,14 @@
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 CIPORT=${CIPORT:-1081}
-FBS=/data/adb/ghsni-fb
-FBT=/data/adb/ghsni-fb-try
+FBS=/data/adb/ghsni/fb
+FBT=/data/adb/ghsni/fb-try
 PIDS=${GHSNI_TMP:-/data/local/tmp}/ciadpi.pid
 SVCLOCK=${GHSNI_TMP:-/data/local/tmp}/ghsni-svc.lock.d
 FBLOCK=${GHSNI_TMP:-/data/local/tmp}/ghsni-fb.lock.d
-LOG=/data/adb/ghsni.log
+LOG=/data/adb/ghsni/log
 
 # v3.3.1：日志统一走容量守卫（唯一实现在 hosts-conf.sh 的 pb_log_cap）
 [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh" 2>/dev/null
@@ -55,9 +56,9 @@ fb_start_proxy() { # 走 service.sh（自带互斥、规则重建、哨兵拉起
 fb_stop_all() {
   for p in $(pidof ciadpi); do kill -9 "$p" 2>/dev/null; done
   rm -f "$PIDS"
-  if [ -f /data/local/tmp/ghsni-st.pid ]; then
-    kill -9 "$(cat /data/local/tmp/ghsni-st.pid)" 2>/dev/null
-    rm -f /data/local/tmp/ghsni-st.pid
+  if [ -f /data/adb/ghsni/st.pid ]; then
+    kill -9 "$(cat /data/adb/ghsni/st.pid)" 2>/dev/null
+    rm -f /data/adb/ghsni/st.pid
   fi
 }
 

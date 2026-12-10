@@ -1,6 +1,6 @@
 {
-  "version": "v3.4.4",
-  "versionCode": 114,
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v3.4.4/github-sni-bypass-v3.4.4.zip",
-  "changelog": "v3.4.4（动态 IP 的 QUIC 拦截补齐）：新增 dyn_quic_sync，运行期新出现的动态 IP 与 443 规则成对增删 udp/443 REJECT —— Fastly/S3/13.107/57.155 等此前只有 443 转发、没有 QUIC 拦截，浏览器打 QUIC 即绕过模块；动态规则改用独立标记 ghsni-dyn / ghsni-quic-dyn，修掉\"按 /32 判动态\"把静态单 IP 误删（15 条被打成 5 条）；service.sh 增加孤儿动态规则清理，按网段包含判定，避免误删落在静态 /22 内的 githubassets 优选 IP。同时修 gh520 锁路径被同名目录占位导致多实例并发重建规则表。\nv3.4.3：pinwatch 增加 trap，收到 INT/TERM 先 cleanup 再退出，避免残留子进程。\nv3.4.2：net_up 改用 ip route get 探测默认路由（Android 默认路由在 per-network 表，旧判据恒假）；整链不通时不换 IP。\nv3.4.1：看门狗改为 7 域并行走真实代理链路取响应码，2xx/3xx/4xx 算通，仅 000 判失败。\nv3.4.0：新增钉定看门狗 pinwatch，确认失败的 IP 记入全局坏名单，一次失败全域名受益；冷却期内连续 4 次不通强制再换；单域 000 而其余正常判单点故障立即换。"
+  "version": "v3.7.0",
+  "versionCode": 140,
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v3.7.0/github-sni-bypass-v3.7.0.zip",
+  "changelog": "v3.7.0：运行期状态收进 /data/adb/ghsni/ 一个目录——原来 53 个状态文件散在 /data/adb 根、另有 5 个散在 /data/local/tmp，清理只能靠一长串 rm 列表；现在文件名去掉冗余前缀（pins/hosts/dyn/log/lfail.<域>…），/data/adb 下只剩模块目录与它，卸载与 clean.sh 只删目录。老设备首次启动自动迁移，钉定与缓存全部保留。同时补上两处垃圾源：pinwatch 工作目录被 SIGKILL 强杀后无人回收、direct_recheck 的重测打点按 IP 无上限累积，改由 state_gc 回收（进程不在即删、打点超 24 小时或 IP 已不在放行名单即删）。看门狗单实例判断从「/proc 存在」改为校验命令行，修僵尸进程占位导致看门狗静默不启动；哨兵新增看门狗保活。\nv3.6.8：新增线路级台账。同一域连续 3 轮重选都挑不出可用候选时判线路级封锁，撤掉该域钉定交回 DNS，并在有效期内不再触发重选，不再在死 IP 之间空转。\nv3.6.7：nat 443 / QUIC / MSS 三族规则收进唯一实现对账，只补缺只删失效，网段刷新当场生效，不再出现「网段已更新、规则还是旧的」。\nv3.6.6：修错钉 IP 的两个根因——api 重选分流到独立候选表且只认 200，直连判活改用域名语义校验的真实 URL，不再把 Pages 的 404 当成直连可用。\nv3.6.5：页面 CGI 改名 run.cgi，规避装机脚本删注释行连 shebang 一起删、导致页面 404 的问题。"
 }

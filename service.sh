@@ -1,13 +1,18 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
-LOG=/data/adb/ghsni.log
+LOG=/data/adb/ghsni/log
 PIDFILE=${GHSNI_TMP:-/data/local/tmp}/ciadpi.pid
 
 log() { type pb_log_cap >/dev/null 2>&1 && pb_log_cap; echo "$(date '+%F %T') $*" >> "$LOG"; }
 
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 CIPORT=${CIPORT:-1081}
+
+# v3.7.0：开机先回收死垃圾。上次会话被强杀（SIGKILL）时 pinwatch / probe 的
+# 工作目录来不及自清，加旧版按 IP 累积的重测打点，一天下来能留几十项。
+type state_gc >/dev/null 2>&1 && state_gc
 ARGS_BASE=${ARGS_BASE:-"-E -i 127.0.0.1"}
 # v1.6.5：分片参数改由 desync.sh 提供（切法轮换）。ST_DESYNC=0 时才用 config 里的整串 ARGS
 if [ "${ST_DESYNC:-1}" = "1" ] && [ -f "$MODDIR/desync.sh" ]; then
@@ -73,7 +78,7 @@ if [ -z "$GHSNI_FAST" ]; then
   # v1.4.7：清掉重启前的探测缓存/冷却。以前开机首轮 tick 会「复用 X 秒前的结论」，
   # 把最该验的那一次跳过（实测重启后 5 分钟还在用重启前的结论）
   if [ "$(cut -d. -f1 /proc/uptime 2>/dev/null)" -lt 300 ] 2>/dev/null; then
-    rm -f /data/adb/ghsni-probe
+    rm -f /data/adb/ghsni/probe
     log "已清掉重启前的探测缓存"
   fi
 fi
@@ -90,7 +95,7 @@ while [ $_i -lt 15 ] && [ -n "$(pidof ciadpi)" ]; do sleep 0.2; _i=$((_i+1)); do
 
 # 启动透明代理
 # v2.4.0：清掉被中断的 pb_batch 临时目录。pb_batch 正常结束会自删，但进程被 kill -9
-# 或检测中途断开时来不及，会留下 /data/local/tmp/.ghsni-pb.<pid> 累积占用。
+# 或检测中途断开时来不及，会留下 /data/adb/ghsni/pb.<pid> 累积占用。
 # 此刻哨兵尚未拉起、不会并发探测，删是安全的。
 rm -rf "${GHSNI_TMP:-/data/local/tmp}"/.ghsni-pb.* 2>/dev/null
 "$MODDIR/bin/ciadpi" $ARGS -D -w "$PIDFILE"
@@ -111,88 +116,43 @@ if [ -z "$(pidof ciadpi)" ]; then
   exit 1
 fi
 log "ciadpi started pid=$(cat "$PIDFILE" 2>/dev/null) args=$ARGS"
-echo proxy > /data/adb/ghsni-fb 2>/dev/null
+echo proxy > /data/adb/ghsni/fb 2>/dev/null
 
 # 重建 iptables 规则（幂等）
-# v1.6.1：统一先清「所有指到本端口的 443 规则」再重建。
-# 以前只删 GH_CIDRS 精确规则 + 动态表里的，rotate.sh 探测候选时临时补的 /32
-# （185.199.108~111.133、151.101.16/112.133 之类）会永久留在表里；
-# 151.101.* 是 Fastly 共享边缘，留着等于把别的网站也劫持进 ciadpi。
-n_del=0
-while :; do
-  line=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport 443" | grep -- "--to-ports $CIPORT" | head -n 1)
-  [ -z "$line" ] && break
-  set -- $line
-  shift
-  iptables -t nat -D "$@" 2>/dev/null || break
-  n_del=$((n_del + 1))
-done
-[ "$n_del" -gt 0 ] && log "规则重建：已清掉 $n_del 条旧 443 规则（含历史残留 /32）"
-# v3.0.5：uid 0 例外的维护统一走 probe.sh 的 ipt_uid0_sync（清光再插一条，天然幂等），
-# 这里不再各自实现一份删除+插入。
+# v3.6.7：三族规则（nat 443 / QUIC / MSS）整体搬进 lib/cover.sh 的唯一实现对账，
+# 这里只负责「uid0 例外同步 → 交对对账」。原来的「先清光全部 443 规则再重建」
+# 也一起去掉了：对账只补缺、只删失效，启动期间不会出现 443 全裸的窗口。
 [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 ipt_uid0_sync \
   || log "WARN uid 0 例外规则同步失败（iptables 权限或表被锁定）"
 
-# v3.2.7：按锚点插入，不再写死位置 2。原实现假定「uid0 放行在第 1 行」，
-# 但本机 gsnishaper 在 nat OUTPUT 链首插了自己的 GSNI_NAT，放行规则被挤到第 2 行，
-# 我们再往位置 2 插，等于把 GitHub 规则全插到放行之前——root 也被重定向进代理，
-# 直连探测与代理探测互相踩（实测 C04 报「8>=2，规则插到 uid0 之前」，
-# 同刻 L01/L02 代理侧 000 而直连正常）。现在每条都插在 uid0 放行规则的紧后面，
-# 找不到锚点就跳过并记日志，绝不盲插。
-n=0
-_pos=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '/owner UID match 0/ {print $1 + 1; exit}')
-[ -z "$_pos" ] && { _pos=0; log "WARN 未找到 uid0 放行规则，跳过 GitHub 网段规则插入"; }
-for c in $GH_CIDRS; do
-  [ "$_pos" = "0" ] && break
-  if iptables -t nat -I OUTPUT "$_pos" -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null; then
-    n=$((n+1))
-    _pos=$((_pos + 1))
-  else
-    log "WARN iptables 规则添加失败：$c"
-  fi
-done
-log "iptables: GitHub $n 个网段 443 -> $CIPORT ready（插在 uid0 放行之后）"
-
-# v3.3.8：堵 QUIC 旁路（根因之一）。
-# GitHub 的 Fastly 段通过 Alt-Svc 通告 h3，Chrome / Firefox 会先用 UDP/443 打 QUIC。
-# 本模块只接管 TCP 443，QUIC 包既不 REDIRECT 也不被策略路由，等于走裸链；
-# 碰上按 SNI 的封锁就是「几百毫秒到几秒空等 → 回落 TCP」，叠加 TCP 侧的概率性 RST，
-# 表现就是「有时候发布页/资源就是加载不开」。
-# 这里对 GitHub 网段的 UDP/443 直接 REJECT（带 icmp-port-unreachable，浏览器立即回落 TCP），
-# 让所有 GitHub 流量都回到模块的分片路径。只作用于 GitHub 网段，不动其它网站的 QUIC。
-# 清旧再建（改过网段/关掉开关都不会留残规则），comment 便于精确清理。
-iptables -S OUTPUT 2>/dev/null | grep -- 'ghsni-quic' | while read -r line; do
-  set -- $line
-  shift
-  iptables -D "$@" 2>/dev/null
-done >/dev/null 2>&1
-if [ "${ST_QUIC_REJECT:-1}" = "1" ]; then
-  n_q=0
-  for c in $GH_CIDRS; do
-    iptables -I OUTPUT 1 -p udp -d "$c" --dport 443 -m comment --comment ghsni-quic \
-      -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && n_q=$((n_q + 1))
-  done
-  log "iptables: QUIC(UDP/443) 已拒 $n_q 个网段，浏览器回落 TCP"
+if type cover_rules_sync >/dev/null 2>&1; then
+  cover_rules_sync force
+  log "iptables: $(cover_rules_status 2>/dev/null)（插在 uid0 放行之后）"
+else
+  log "ERROR lib/cover.sh 未载入，规则无法对账"
 fi
 
-# v1.4.3：补上 hosts 里不在 GH_CIDRS 的 GitHub IP（/32 动态规则）
+# v1.4.3：补上 hosts 里不在 GH_COVER 的 GitHub IP（/32 动态规则）
 if [ -f "$MODDIR/hosts-conf.sh" ]; then
   . "$MODDIR/hosts-conf.sh"
   # v3.3.6：先清测速残留规则，再同步动态网段——残留会排在 uid0 之前，root 出站被拽进代理
   race_cleanup
   dyn_apply
-  log "iptables: 动态 /32 规则 $(cat /data/adb/ghsni-dyn 2>/dev/null | wc -l) 条"
+  log "iptables: 动态 /32 规则 $(cat /data/adb/ghsni/dyn 2>/dev/null | wc -l) 条"
   # v3.4.4：清孤儿——旧格式（无 comment）遗留、状态文件里又不认识的 /32 443 规则。
   # 重启/异常中断时 kernel 规则会跨进程存活，旧逻辑只按 DYNSTATE 删，孤儿会一直堆（实测 33 条 vs 应有 24 条）。
-  _keep=$(printf '%s\n' $GH_CIDRS; cat /data/adb/ghsni-dyn 2>/dev/null)
+  _keep=$(printf '%s\n' $GH_COVER; cat /data/adb/ghsni/dyn 2>/dev/null)
+  # v3.5.1：GH_COVER 是多行字符串，必须单行化再给 awk（裸换行会让 awk 报 newline in string，
+  # 归属判定恒假 → 落在云端网段里的钉定 /32 被误当孤儿删掉）
+  _cfl=$(cidr_flat 2>/dev/null || printf '%s\n' $GH_COVER | tr '\n' ' ')
   iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -v -- '--comment ghsni-dyn' | grep -v -- '--comment ghsni-race' | while read -r _ol; do
     _od=$(printf '%s\n' "$_ol" | sed -n 's/.*-d \([0-9][0-9.]*\/[0-9]*\) .*/\1/p')
     [ -n "$_od" ] || continue
     printf '%s\n' "$_keep" | grep -qxF "$_od" && continue
-    # 落在 GH_CIDRS 网段内的一律保留（githubassets 优选会插 185.199.x.215/32，属静态 /22 覆盖范围，
+    # 落在 GH_COVER 网段内的一律保留（githubassets 优选会插 185.199.x.215/32，属静态 /22 覆盖范围，
     # 精确字符串比对会把它们误判成孤儿）
-    _cont=$(awk -v ip="$_od" -v list="$GH_CIDRS" '
+    _cont=$(awk -v ip="$_od" -v list="$_cfl" '
       function i2n(s, a) { split(s, a, "."); return ((a[1]*256+a[2])*256+a[3])*256+a[4] }
       BEGIN {
         split(ip, q, "/"); ipn = i2n(q[1]); n = split(list, c, " "); r = 0
@@ -207,44 +167,30 @@ if [ -f "$MODDIR/hosts-conf.sh" ]; then
     set -- $_ol; shift
     iptables -D "$@" 2>/dev/null && log "iptables: 清孤儿动态规则 $_od"
   done
-  # v3.3.8：动态 /32（Fastly / S3 等不在 GH_CIDRS 的 GitHub IP）同样堵 UDP/443，
+  # v3.3.8：动态 /32（Fastly / S3 等不在 GH_COVER 的 GitHub IP）同样堵 UDP/443，
   # 否则 release-assets 这类走 Fastly 的域，浏览器仍会先打 QUIC 再回落。
   # v3.4.4：动态规则用 -dyn 标记，便于运行期 dyn_quic_sync 精确增删，不碰静态 /32
-  for _ip in $(cat /data/adb/ghsni-dyn 2>/dev/null); do
+  for _ip in $(cat /data/adb/ghsni/dyn 2>/dev/null); do
     iptables -C OUTPUT -p udp -d "$_ip/32" --dport 443 -m comment --comment ghsni-quic-dyn \
       -j REJECT --reject-with icmp-port-unreachable 2>/dev/null \
       || iptables -I OUTPUT 1 -p udp -d "$_ip/32" --dport 443 -m comment --comment ghsni-quic-dyn \
            -j REJECT --reject-with icmp-port-unreachable 2>/dev/null
   done
+  # v3.5.4：最后统一对账一次——运行期钉定的 /32（Fastly 151.101.x 这类）走的是
+  # pb_ensure_route 的无注释路径，云端网段和动态名单两处都不认，QUIC 会漏（C05 实测漏 1 条）。
+  # pb_quic_reconcile 以 nat 443 实际目标为唯一来源补齐，并清掉目标已消失的孤儿。
+  if type pb_quic_reconcile >/dev/null 2>&1; then
+    _qrec=$(pb_quic_reconcile 2>/dev/null)
+    case "$_qrec" in ''|*[!0-9]*) _qrec=0 ;; esac
+    [ "$_qrec" -gt 0 ] && log "iptables: 补 $_qrec 个钉定 /32 的 QUIC 拦截"
+  fi
 fi
 
-# v1.6.5：MSS clamp——把 GitHub 443 的 TCP MSS 压小，让 ClientHello 天生跨多个 TCP 段。
-# 和 TLS 层分片是两层手段，可以叠加；它影响的是「握手包在传输层就被拆开」，
-# 只作用于本模块接管的网段，不碰其它网站。规则带 comment 便于精确清理与卸载。
-# v1.6.5 修正：清理必须放在开关判断之外——否则把 ST_MSS 改成 0 后旧规则会一直留着，
-# 用户以为「关了」，实际限制还在。现在不论开关都先清一遍，开着再重建。
-mss_val=${ST_MSS_VAL:-1024}
-iptables -t mangle -S OUTPUT 2>/dev/null | grep -- 'ghsni-mss' | while read -r line; do
-  set -- $line
-  shift
-  iptables -t mangle -D "$@" 2>/dev/null
-done >/dev/null 2>&1
-if [ "${ST_MSS:-1}" = "1" ]; then
-  n_mss=0
-  for c in $GH_CIDRS; do
-    # v1.6.5 修正：TCPMSS 只接受命中 SYN 的规则，缺 --tcp-flags 时内核直接 Invalid argument
-    iptables -t mangle -I OUTPUT 1 -p tcp -d "$c" --dport 443 --tcp-flags SYN,RST SYN -m comment --comment ghsni-mss -j TCPMSS --set-mss "$mss_val" 2>/dev/null && n_mss=$((n_mss + 1))
-  done
-  if [ "$n_mss" -gt 0 ]; then
-    log "mangle: MSS clamp 已挂 $n_mss 个网段（mss=$mss_val）"
-    echo "$mss_val" > /data/adb/ghsni-mss-val 2>/dev/null
-  else
-    log "WARN MSS clamp 一条都没挂上（内核或 iptables 不支持 TCPMSS？已跳过，不影响重定向）"
-  fi
-else
-  # v1.6.9：状态文件与实际一致——关闭时写 0，别让旧的 1024 留在这里误导排查
-  echo 0 > /data/adb/ghsni-mss-val 2>/dev/null
-  log "mangle: MSS clamp 已关闭（并已清掉旧规则）"
+# v3.6.7：动态 /32 刚写进 nat，MSS 的期望集是「覆盖网段 + nat 实际目标」，
+# 所以这里要再对账一次（force，跳过上面的快路径）。三族规则的实现只有 lib/cover.sh 一份。
+if type cover_rules_sync >/dev/null 2>&1; then
+  cover_rules_sync force
+  log "iptables: 动态项并入后 $(cover_rules_status 2>/dev/null)"
 fi
 
 # 后台写 DNS 钉定（只走 hosts，不碰任何其他模块）
@@ -296,12 +242,20 @@ fi
 # 实测出现「github.com 钉定 IP 已整段不可达、主机名全 000 却没人换」的长窗口。
 # 看门狗用 TCP 建连（最便宜）30 秒巡检一遍钉定域，连续 2 次建不上就立刻单域重选。
 if [ -z "$GHSNI_NO_SENTINEL" ] && [ "${ST_PINWATCH:-1}" = "1" ] && [ -f "$MODDIR/pinwatch.sh" ]; then
-  _oldpw=$(ps -A -o PID,ARGS 2>/dev/null | grep -F "$MODDIR/pinwatch.sh" | grep -v grep | awk -v me="$$" '$1 != me {print $1}')
+  # v3.4.8：旧实例识别按「同名脚本 + 工作目录属于本模块」判定。
+  # 原来只匹配绝对路径，历史上用 `cd $MODDIR; sh ./pinwatch.sh` 拉起的实例 argv 是相对路径，
+  # 于是判「没有旧实例」→ 每次启动都多拉一份（检测 B07 实测实例数对不上）。
+  _oldpw=""
+  for _pp in $(ps -A -o PID,ARGS 2>/dev/null | grep 'pinwatch\.sh' | grep -v grep | awk -v me="$$" '$1 != me {print $1}'); do
+    [ "$_pp" = "$$" ] && continue
+    _pcwd=$(readlink "/proc/$_pp/cwd" 2>/dev/null)
+    case "$_pcwd" in "$MODDIR"|"$MODDIR"/*) _oldpw="$_oldpw $_pp" ;; esac
+  done
   if [ -n "$_oldpw" ]; then
     for _p in $_oldpw; do kill -9 "$_p" 2>/dev/null; done
     log "清理旧看门狗：$(echo $_oldpw | tr '\n' ' ')"
   fi
-  sh "$MODDIR/pinwatch.sh" >> "$LOG" 2>&1 &
+  ( cd "$MODDIR" && exec sh "$MODDIR/pinwatch.sh" ) >> "$LOG" 2>&1 &
   log "pinwatch spawned"
 fi
 
@@ -325,6 +279,9 @@ if [ "${ST_WARMUP:-1}" = "1" ] && [ -z "$GHSNI_NO_SENTINEL" ]; then
       esac
     done
     log "预热：$_wu_ok 个域已把 -A 参数写进 IP 缓存${_wu_bad:+；仍不通：$_wu_bad}"
+    # v3.6.7：预热证据另存一个戳。日志按大小轮转（ghsni.log → .1），
+    # 一次轮转就把「预热已跑」这条唯一证据切走，检测侧只能看到"没预热"。
+    printf '%s %s\n' "$(date +%s 2>/dev/null)" "$_wu_ok" > /data/adb/ghsni/warm.stamp 2>/dev/null
   ) &
 fi
 

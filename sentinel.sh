@@ -7,13 +7,14 @@
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 # v1.6.9：探测底层统一走 probe.sh（以前这里自带一份 curl 与 throttle / classify 判定）
 [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 # v1.3.7：借用 hosts-conf.sh 里的探测状态读写（cache_ok / cooldown_until）
 [ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh"
 
 # LOG 由 hosts-conf.sh 定义（v2.1.7 路径集中）
-STPID=/data/local/tmp/ghsni-st.pid
+STPID=/data/adb/ghsni/st.pid
 INTERVAL=${ST_INTERVAL:-3600}
 THRESHOLD=${ST_FAILS:-3}
 TEST_URL=${ST_URL:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE}
@@ -30,7 +31,7 @@ log() { pb_logf st "$*"; }
 # v3.1.1：先用 mkdir 锁收口。原来的单实例完全依赖 pidfile，只要 pidfile 被删/被旧值覆盖（热加载、
 # 手动重启、并发安装），就可能同时起两个哨兵：一个持有 pidfile、另一个在跑，停止/卸载只杀掉前者。
 # 实测 v3.1.1 装机瞬间 pidfile=31857、实际=645 就是这么来的。
-STLOCK=/data/local/tmp/ghsni-st.lock
+STLOCK=/data/adb/ghsni/st.lock
 if ! mkdir "$STLOCK" 2>/dev/null; then
   _lp=$(cat "$STLOCK/pid" 2>/dev/null)
   if [ -n "$_lp" ] && kill -0 "$_lp" 2>/dev/null \
@@ -89,7 +90,7 @@ kbps() { # size time
 # v1.4.5：规则检查改成「15 个网段逐条 -C」，不能只看有没有任意一条 443 规则
 # （静态规则被清掉、只剩动态 /32 时，旧判据依然返回「有」，自愈就失效了）
 rules_ok() {
-  for c in $GH_CIDRS; do
+  for c in $GH_COVER; do
     iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null \
       || { log "重定向规则缺失：$c"; return 1; }
   done
@@ -225,71 +226,6 @@ desync_auto() { # 原因
   return 0
 }
 
-# v2.2.3：IPv6 备用通道巡检。
-# 主路是 IPv4 走 ciadpi 分片；IPv6 只能直连（内核无 nat6、ciadpi 透明模式不认 IPv6），
-# 所以这里只做一件事：某个双栈域的 IPv4 窗口失败达阈值时，按 PIN_LIST6 顺序实测候选，
-# 通的那个才切过去。切回 IPv4 由 rotate.sh verify 完成（它会把不可用的钉定判死并换回 v4），
-# 两处不各写一套回切逻辑，避免互相覆盖。
-V6_NEXT=0
-v6_try_pool() { # 域名 候选串 -> 0 = 切成功
-  # v3.2.0：决策权收到 rotate.sh。哨兵只负责「判定这个域该换了」，换成哪个由 reprobe 统一决定
-  # （它内部已是「当前钉定不通/过慢 → 先试同域 IPv6 → 再试 v4 候选」）。两处不再各选一套、互相覆盖。
-  _vd=$1
-  [ -f "$MODDIR/rotate.sh" ] || return 1
-  sh "$MODDIR/rotate.sh" reprobe "$_vd" >>"$LOG" 2>&1
-  _vrc=$?
-  [ "$_vrc" -eq 0 ] && log "IPv6：$_vd 已由统一决策入口完成重选"
-  return $_vrc
-}
-
-# v2.2.6：已在 IPv6 的域做段内自愈。
-# 起因（实测）：Fastly 四个 anycast 段可用性随时间漂移——raw 的 8000 段从可通变成连续 000，
-# 8003 稳、8001 通、8002 时通时断。原来 v6_guard 对已走 IPv6 的域直接跳过，钉上的段失效后
-# 该域会一直 000，只能等 rotate 判死回切 IPv4；在「IPv4 已死、只剩 IPv6 逃生」时等于通道断掉。
-# 三段处理：①当前段仍活 → 不动；②当前段死了 → 同域其它候选里重选；③全部不通 → 回切 IPv4。
-v6_selfheal() { # 域名 当前IPv6 候选串
-  _hd=$1; _hcur=$2; _hp=$3; _hto=${ST_V6_TO:-10}
-  set -- $(pb_one "$_hd" "$_hcur" "$_hto")
-  if pb_alive "$_hd" "$1" "$2" "$3"; then return 0; fi
-  log "IPv6：$_hd 当前段 $_hcur 不可用（http=$1 ${3}s），交给统一决策入口重选"
-  # v3.2.0：重选交给 rotate.sh（同一套候选顺序与判活口径），哨兵不再自己挑段。
-  if sh "$MODDIR/rotate.sh" reprobe "$_hd" >>"$LOG" 2>&1; then
-    log "IPv6：$_hd 已由统一决策入口完成重选"
-    return 0
-  fi
-  # 统一入口也选不出来：删掉该域钉定，回落加速表/系统默认 IPv4。删除走 pin_del（同一把锁），
-  # 不再自己 awk 重写状态表——那条裸写路径正是「并发覆盖」的来源之一。
-  pin_del "$_hd" && log "IPv6：$_hd 所有段均不可用，已回切 IPv4 默认解析"
-  if [ -f "${PINWIN:-/data/adb/ghsni-pinwin}" ]; then
-    awk -v d="$_hd" '$1 != d' "$PINWIN" > "$PINWIN.new" 2>/dev/null && mv "$PINWIN.new" "$PINWIN"
-  fi
-  return 1
-}
-
-v6_guard() {
-  [ "${ST_V6:-1}" = "1" ] || return 0
-  [ -n "$PIN_LIST6" ] || return 0
-  [ -f "$MODDIR/hosts-conf.sh" ] || return 0
-  _th=${ST_PIN_WIN_FAIL:-3}
-  printf '%s\n' "$PIN_LIST6" | while IFS= read -r _line; do
-    _d=${_line%%=*}
-    _pool=${_line#*=}
-    [ -z "$_d" ] && continue
-    [ "$_pool" = "$_line" ] && continue
-    _cur=$(awk -v d="$_d" '$1 == d {print $2; exit}' "$STATE" 2>/dev/null)
-    # v2.2.6：已走 IPv6 的域不再直接跳过，改为段内自愈（当前段已死就换同域其它段，
-    # 全部不通再回切 IPv4）。否则钉上的段一旦失效，该域会一直 000，只能等 rotate 判死。
-    case "$_cur" in
-      *:*) v6_selfheal "$_d" "$_cur" "$_pool"; continue ;;
-    esac
-    # 窗口失败数：PINWIN 里该域最近 _th 轮的记录中 0（失败）的个数
-    _nf=$(awk -v d="$_d" '$1 == d {print $2; exit}' "${PINWIN:-/data/adb/ghsni-pinwin}" 2>/dev/null | tail -c "$_th" | tr -cd '0' | wc -c | tr -d ' ')
-    [ "${_nf:-0}" -ge "$_th" ] 2>/dev/null || continue
-    log "IPv4：$_d 最近 ${_th} 轮失败 $_nf 次（≥${_th}），尝试切 IPv6 备用通道"
-    v6_try_pool "$_d" "$_pool"
-  done
-  return 0
-}
 
 # v1.6.3：优先级维护（ST_PRIO=1 默认开）
 # 目标：nat OUTPUT 第 1 行是本模块的 uid 0 例外，紧随其后是本模块的 443 重定向。
@@ -313,15 +249,40 @@ prio_guard() {
     *"--to-ports $CIPORT") return 0 ;;
   esac
   log "优先级：本模块 443 规则被别的模块插队（当前链首 443 指向别处），重新插回链首"
-  for c in $GH_CIDRS; do
+  for c in $GH_COVER; do
     while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null; do :; done
     _p0=$(dyn_ret_pos 2>/dev/null)
     [ -z "$_p0" ] && _p0=0
     [ "$_p0" = "0" ] && _p0=2
-    iptables -t nat -I OUTPUT "$_p0" -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null
+    # v3.4.8：锚点由 dyn_ret_pos → redir_anchor 负责，恒在 uid0 与所有 ghsni-direct 之后。
+    # 这里不再按「最后一条 443」二次覆盖：443 被整批删掉重建的瞬间，那个值会落到直连条之前，
+    # 直接把直连放行顶成死规则（C14 越位=1 就是这条路径）。
+    iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null || iptables -t nat -I OUTPUT "$_p0" -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null
   done
   # v3.2.9：上面这一轮插完，再把链序收口一次（uid0 RETURN 必须仍在所有 REDIRECT 之前）
   ipt_uid0_ensure >/dev/null 2>&1 && : || log "优先级：uid 0 例外被顶到重定向之后，已拉回链首"
+}
+
+# v3.7.0：看门狗只由 service.sh 拉起，进程被杀后没人补。实测 pinwatch 被 pkill 后
+# 一直保持「实例=0」直到下一次 service.sh 重拉，这期间钉定 IP 死了没人换。
+# 这里每轮补一次：pidfile 活着且命令行对得上就跳过，否则按「同名脚本 + 工作目录在本模块」再找一遍。
+PW_PIDF=/data/local/tmp/pinwatch.pid
+pw_guard() {
+  [ "${ST_PINWATCH:-1}" = "1" ] || return 0
+  [ -f "$MODDIR/pinwatch.sh" ] || return 0
+  _pg=$(cat "$PW_PIDF" 2>/dev/null)
+  case "$_pg" in ''|*[!0-9]*) _pg=0 ;; esac
+  if [ "$_pg" -gt 0 ] && [ "$_pg" != "$$" ] && [ -r "/proc/$_pg/cmdline" ] && \
+     tr '\0' ' ' < "/proc/$_pg/cmdline" 2>/dev/null | grep -q 'pinwatch\.sh'; then
+    return 0
+  fi
+  for _pwp in $(ps -A -o PID,ARGS 2>/dev/null | grep 'pinwatch\.sh' | grep -v grep | awk -v me="$$" '$1 != me {print $1}'); do
+    [ "$_pwp" = "$$" ] && continue
+    _pwc=$(readlink "/proc/$_pwp/cwd" 2>/dev/null)
+    case "$_pwc" in "$MODDIR"|"$MODDIR"/*) return 0 ;; esac
+  done
+  ( cd "$MODDIR" && exec sh "$MODDIR/pinwatch.sh" ) >> "$LOG" 2>&1 &
+  log "巡检：看门狗不在，已重新拉起"
 }
 
 tick() {
@@ -329,6 +290,7 @@ tick() {
   # 它处理「代理死但规则还挂着」这个真故障，并在 direct 态按 ST_FB_TRY_EVERY 重试恢复）。
   # 只有把兜底层整体关掉（ST_FB=0）时，才由哨兵自己承担这项巡检，避免两处重复判断。
   if [ "${ST_FB:-1}" = "1" ]; then :; else revive_guard; fi
+  pw_guard
   # v1.6.3：优先级维护——本模块要让位给别的模块时自动抢回链首
   # v3.3.0：先校验一遍链序（uid0 例外必须在所有 REDIRECT 之前），被顶下去就拉回来。
   # 这一步很便宜（两次 iptables -L），但能挡住「规则越插越多把放行顶到链尾」这类渐进性自环。
@@ -382,14 +344,6 @@ tick() {
     if [ "${FB_NEXT:-0}" -le "$now_f" ] 2>/dev/null; then
       FB_NEXT=$((now_f + ${ST_FB_EVERY:-60}))
       sh "$MODDIR/fallback.sh" guard >> "$LOG" 2>&1
-    fi
-  fi
-  # v2.2.3：IPv6 备用通道巡检（默认 600s）
-  if [ "${ST_V6:-1}" = "1" ] && [ -n "$PIN_LIST6" ]; then
-    now_v=$(date +%s)
-    if [ "${V6_NEXT:-0}" -le "$now_v" ] 2>/dev/null; then
-      V6_NEXT=$((now_v + ${ST_V6_EVERY:-600}))
-      v6_guard
     fi
   fi
   [ "$PIN_EVERY" = "0" ] && return 0

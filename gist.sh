@@ -10,7 +10,7 @@
 #
 # 用法：
 #   sh gist.sh check                 看 gist 网页与两条内容通路当前状态
-#   sh gist.sh get <gist id>         把该 gist 所有文件下到 /sdcard/Download/ghsni-gist/<id>/
+#   sh gist.sh get <gist id>         把该 gist 所有文件下到 /sdcard/Download/gist/<id>/
 #   sh gist.sh list <用户名>         列某人的公开 gist
 #   sh gist.sh mine                  列自己的 gist（需要 GIST_TOKEN）
 #   sh gist.sh create <文件> [描述]   用本地文件新建 gist（需要 GIST_TOKEN，默认公开）
@@ -24,7 +24,7 @@ MODDIR=${0%/*}
 TOKEN=${GIST_TOKEN:-}
 API=https://api.github.com
 RAW=https://gist.githubusercontent.com
-OUTDIR=/sdcard/Download/ghsni-gist
+OUTDIR=/sdcard/Download/gist
 
 log() { echo "$*"; }
 

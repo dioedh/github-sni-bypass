@@ -14,6 +14,7 @@ MODDIR=${0%/*}
 # 这时落到模块实际目录，避免后面 "$MODDIR/hosts-conf.sh" 报 Not a directory
 [ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 [ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh"
 
@@ -116,18 +117,6 @@ alive_code() { pb_code_ok "$1" "$2"; }
 # v1.6.9：底层换成 pb_one（它返回「码 字节 耗时」），这里换回旧顺序，
 # 免得 doauto / doverify / doreprobe 里几十处解析全要跟着改。
 e2e() { # domain ip -> "响应码 耗时 字节数"
-  # v3.2.0：IPv6 按地址族分流。内核没有 nat6，ciadpi 也拿不到 IPv6 的原始目的地址，
-  # 所以 v6 流量天生不走代理——对 v6 用 su 2000 去测，测的是「代理」这条根本不存在 v6 的路，
-  # 结果恒为 000，会把健康的 v6 钉定判死并来回换段（实测 raw 在 8002/8003 之间反复）。
-  case "$2" in
-    *:*)
-      _u=$(pb_url "$1"); _r="[$2]"; _L=""
-      [ "$1" = "release-assets.githubusercontent.com" ] && _L="-L"
-      _o=$(curl -6 -s $_L -o /dev/null -m 6 --resolve "$1:443:$_r" \
-             -w '%{http_code} %{time_total} %{size_download}' "$_u" 2>/dev/null)
-      [ -z "$_o" ] && _o="000 0 0"
-      echo "$_o"; return 0 ;;
-  esac
   set -- $(pb_one "$1" "$2")
   [ -z "$1" ] && set -- 000 0 0
   echo "$1 $3 $2"
@@ -140,7 +129,7 @@ throttle_like() { pb_throttle_like "$1"; }
 # 一、原来用根路径 https://域名/ 探测，Fastly 段回 301 也被 is_ok_code 认成「可达」，
 #     结果把两个 301 的边缘节点写进了候选池。根路径 301 只说明「连上了」，不代表内容取得回来。
 #     改成拿 ST_URL（本仓库 LICENSE，35KB）当目标，只认 200。
-# 二、种子 IP 若不在 GH_CIDRS 里就没有重定向规则，测到的是「裸连」而不是「过代理」——
+# 二、种子 IP 若不在 GH_COVER 里就没有重定向规则，测到的是「裸连」而不是「过代理」——
 #     151.101 段就踩过：裸连拿到 200、过代理全 000。所以先补 /32 再测。
 DISC_URL=${ST_URL:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE}
 
@@ -290,13 +279,7 @@ e2e_probe() { # domain ip（内部：假定 /32 已就绪）
   d=$1; ip=$2
   set -- $(e2e "$d" "$ip"); E2E_CODE=$1; E2E_T=$2; E2E_SIZE=$3
   [ -z "$E2E_CODE" ] && E2E_CODE=000
-  # v1.6.7：release-assets 的校验目标是「某个版本的 Release 附件」，版本一删这个 URL 就 404。
-  # 404 说明的是 URL 失效，不是 IP 死了——旧逻辑把它当死节点，于是每删一次旧 Release 就白换一次钉定。
-  # 这里只标记 REL_URL_BAD，钉定保持不动，由 doverify 打一行提示。
-  if [ "$d" = "release-assets.githubusercontent.com" ] && [ "$E2E_CODE" = "404" ]; then
-    REL_URL_BAD=1
-    return 0
-  fi
+
   # v1.6.1：200 但不到 MIN_KBPS 直接判死，不补测——速度慢是持续状态，补测只会白等两轮
   # v1.7.2：api 例外。/rate_limit 只有约 680 B，按 KB/s 怎么算都是「太慢」，
   # 但它是真 200 + 真 JSON，速率对此域没有意义（不传大文件）。
@@ -331,7 +314,7 @@ doauto() {
   # 前 ST_AUTO_CONFIRM 名各再打一次做二次确认（对齐老逻辑「单次失败不足以下结论」）。
   echo "测节点（并发测速，http = 走代理实测真实内容，按耗时排序）："
   AUTO_CONFIRM=${ST_AUTO_CONFIRM:-2}
-  ROWSF=/data/local/tmp/.ghsni-auto-rows
+  ROWSF=/data/adb/ghsni/auto-rows
   sh "$MODDIR/pick.sh" -t -c "$AUTO_CONFIRM" raw $CANDS > "$ROWSF" 2>/dev/null
   if [ ! -s "$ROWSF" ]; then
     echo "并发测速没有返回结果（pick.sh 异常或全部无响应），保持现有钉定不动"
@@ -430,21 +413,21 @@ doauto() {
   # ST_POSTPIN_DELAY（默认 90）秒再跑一次 reprobe，不看 verify 的 600 秒缓存。
   # 用标记文件防重：verify 失败会连着调几轮 auto，不防重会堆出一串 sleep。
   delay=${ST_POSTPIN_DELAY:-90}
-  PPF=/data/local/tmp/.ghsni-postpin
+  PPF=/data/adb/ghsni/postpin
   if [ "$delay" -gt 0 ] 2>/dev/null && [ ! -f "$PPF" ]; then
     : > "$PPF"
     echo "已排延迟复验：${delay}s 后重测 raw（防短命 IP）"
     (
       sleep "$delay"
       rm -f "$PPF"
-      sh "$MODDIR/rotate.sh" reprobe raw.githubusercontent.com 2>&1 | sed "s|^|$(date '+%F %T') [postpin] |" >> "${LOGF:-/data/adb/ghsni.log}"
+      sh "$MODDIR/rotate.sh" reprobe raw.githubusercontent.com 2>&1 | sed "s|^|$(date '+%F %T') [postpin] |" >> "${LOGF:-/data/adb/ghsni/log}"
     ) &
   fi
 }
 
 # v1.5.5：候选池动态发现。种子列表来自 ST_POOL_SEEDS，每个种子只打一次真实文件端到端，
 # 种子之间隔 ST_DISCOVER_GAP 秒（默认 3），命中的写进 $POOLF，最多保留 ST_POOL_MAX 个。
-# v1.5.6：只认 200（根路径 301 不算）；不在 GH_CIDRS 的种子先补 /32 再测，测完撤掉；
+# v1.5.6：只认 200（根路径 301 不算）；不在 GH_COVER 的种子先补 /32 再测，测完撤掉；
 #         坏名单只收「干净秒断」——限速 / 超时只是这一轮不行，下次还得再试，不能永久拉黑。
 dodiscover() {
   seeds=${ST_POOL_SEEDS:-"185.199.104.133 185.199.105.133 185.199.106.133 185.199.107.133 185.199.112.133 151.101.48.133 151.101.80.133 151.101.112.133"}
@@ -496,39 +479,34 @@ dodiscover() {
   return 1
 }
 
+# v3.6.8：重选彻底失败时的唯一收口。前两次只记失败，第三次判线路级封锁。
+# 判封锁后必须撤钉定交回 DNS —— 钉一个死 IP 比不钉更糟：DNS 至少还有换片区的机会。
+_reprobe_fail() { # 域名
+  if type line_hit >/dev/null 2>&1 && line_hit "$1"; then
+    pin_del "$1"
+    write_hosts
+    echo "  $1 连续 ${LINE_FAIL_MAX:-3} 轮候选全不可达 → 判线路级封锁，已撤钉定交回 DNS，${LINE_TTL:-3600}s 内不再重选"
+  else
+    echo "  没有别的可用候选，保留现有钉定"
+  fi
+  return 1
+}
+
 # v1.4.7：只给一个域名重选钉定。主探测目标连续走兜底时用它，
 # 否则 api 一直通的假象会让死掉的 raw 钉定永远不被换。
 doreprobe() { # 域名
   d=$1
   [ -z "$d" ] && { echo "用法：sh rotate.sh reprobe <域名>"; return 1; }
   state_init
-  # v3.1.0：v4 走投无路时立刻用 IPv6 备用通道接管（只对 PIN_LIST6 里有 AAAA 的域）。
-  # v6_guard 是「600s 巡检 + 窗口失败」触发，实测 raw 的 SNI 被封时 v4 全 000、
-  # 同域 IPv6 0.9s 就 200，等巡检窗口等于让用户干等十分钟。
-  v6_failover() {
-    _vd=$1
-    [ "${ST_V6:-1}" = "1" ] && [ -n "$PIN_LIST6" ] || return 1
-    _vc_all=$(printf '%s\n' "$PIN_LIST6" | awk -F= -v x="$_vd" '$1==x{print $2}')
-    [ -z "$_vc_all" ] && return 1
-    # v3.2.2：v6 必须「两次连续通过」才算可用。原来单次探测、2xx/3xx/4xx 都算活，
-    # 而本机这一段 v6 是「TCP 能通、TLS 一分钟内又被掐」——单次 301 立刻判活，钉上去
-    # 几十秒后 000，再切下一段 v6，形成「v6 段之间无限轮换，v4 明明可用却永不回头」。
-    # 实测：ping6 204ms 通、HTTPS 6s 超时；同刻 v4 代理 raw 200@1.0s / github 200@0.9s。
-    for _va in $_vc_all; do
-      _vok=1
-      for _vk in 1 2; do
-        _vcode=$(curl -6 -s -o /dev/null -m 5 -w '%{http_code}' --resolve "$_vd:443:[$_va]" "https://$_vd/" 2>/dev/null)
-        case "$_vcode" in 2*|3*|4*) : ;; *) _vok=0; break ;; esac
-        [ "$_vk" = "1" ] && sleep 2
-      done
-      [ "$_vok" = "1" ] || { echo "  $_va v6 单次可用但不稳定，跳过"; continue; }
-      hosts_set_one "$_vd" "$_va"
-      echo "$_vd → $_va（IPv6 备用通道 ${_vcode}，两次连续通过），已写入 hosts"
-      return 0
-    done
-    return 1
-  }
   cur=$(awk -v d="$d" '$1 == d {print $2}' "$STATE" 2>/dev/null)
+  # v3.6.8：台账生效期内直接跳过，连候选都不打——空转的代价是真实的限速风险。
+  if type line_left >/dev/null 2>&1; then
+    _ll=$(line_left "$d")
+    if [ "$_ll" -gt 0 ]; then
+      echo "重选 $d 已暂停：该域判为线路级不可达（剩 ${_ll}s），候选段整体打不通，不再换 IP"
+      return 1
+    fi
+  fi
   echo "重选 $d 的钉定（当前 ${cur:-无}）："
   BEST=""
   # v3.0.7：原先是 9 个候选逐个 e2e（每个 3 次），一次重选要 20s 以上；哨兵 120s 一轮里
@@ -561,6 +539,7 @@ doreprobe() { # 域名
     done
     if [ -n "$_dbest" ]; then
       hosts_set_one "$d" "$_dbest"
+      type line_ok >/dev/null 2>&1 && line_ok "$d"
       echo "$d → $_dbest（直连可用 ${_dt}s，不接管 443），已写入 hosts"
       return 0
     fi
@@ -576,12 +555,10 @@ doreprobe() { # 域名
   if [ -z "$_top" ]; then
     # v3.0.9：原来这里退回「全部候选逐个三轮确认」，9 个 × 3 次探测在限速期能拖 40s+，
     # 正好把这一轮哨兵占满；而且直连优先时段本来就走不到代理这条路。raw 直接交 Fastly 后备。
-    # v3.1.0：先看 IPv6（v4 被按 SNI 封时段唯一活路），再谈 Fastly。
-    v6_failover "$d" && return 0
     if [ "$d" = "raw.githubusercontent.com" ]; then
-      try_fastly_raw && return 0
+      try_fastly_raw && { type line_ok >/dev/null 2>&1 && line_ok "$d"; return 0; }
     fi
-    echo "  代理粗筛没有可用候选，保留现有钉定"; return 1
+    _reprobe_fail "$d"; return 1
   fi
   for ip in $_top; do
     e2e_alive "$d" "$ip"; a=$?
@@ -590,14 +567,13 @@ doreprobe() { # 域名
   done
   if [ -z "$BEST" ]; then
     # v1.5.11：raw 单独重选时也给 Fastly 后备留一条路，否则 185.199 全灭就等于 raw 判死
-    # v3.1.0：v4 全灭先试 IPv6 备用通道
-    v6_failover "$d" && return 0
     if [ "$d" = "raw.githubusercontent.com" ]; then
-      try_fastly_raw && return 0
+      try_fastly_raw && { type line_ok >/dev/null 2>&1 && line_ok "$d"; return 0; }
     fi
-    echo "没有别的可用候选，保留现有钉定"; return 1
+    _reprobe_fail "$d"; return 1
   fi
   hosts_set_one "$d" "$BEST"
+  type line_ok >/dev/null 2>&1 && line_ok "$d"
   echo "$d → $BEST，已写入 hosts"
 }
 
@@ -637,7 +613,7 @@ api_repin() {
 # v3.0.2：静态域（头像/图片/样式）最近一次探测结果，每行「域名 响应码 时间戳」。
 # 只给 WebUI 只读显示用；不参与任何换节点 / 坏名单判定。
 static_mark() { # 域名 响应码
-  _f=${STATIC_STATE:-/data/adb/ghsni-static}
+  _f=${STATIC_STATE:-/data/adb/ghsni/static}
   { [ -f "$_f" ] && awk -v d="$1" '$1 != d' "$_f"; echo "$1 $2 $(date +%s)"; } > "$_f.t" 2>/dev/null \
     && mv "$_f.t" "$_f" 2>/dev/null
   rm -f "$_f.t"
@@ -658,7 +634,7 @@ gh_main_bypass() {
     # 现在不通就自己拉一次 520 同步（后台、限流 10 分钟一次），不让主站干等两小时。
     *)
       printf "  %-32s %-18s http=%s %ss  ← 主站不通，触发加速表重选\n" "github.com" "$ghip" "${gcode:-000}" "$grt"
-      _gs=${GHREPIN_STAMP:-/data/adb/ghsni-ghrepin.stamp}
+      _gs=${GHREPIN_STAMP:-/data/adb/ghsni/ghrepin.stamp}
       _gn=$(date +%s); _gl=$(cat "$_gs" 2>/dev/null); _gl=${_gl:-0}
       if [ $((_gn - _gl)) -ge 600 ]; then
         echo "$_gn" > "$_gs" 2>/dev/null
@@ -702,10 +678,9 @@ doverify() {
     echo "校验当前钉定（tcp = 裸链建连耗时，http = 走代理后的响应码）："
   fi
   state_init
-  DEADF=/data/local/tmp/.ghsni-dead
+  DEADF=/data/adb/ghsni/dead
   : > "$DEADF"
   ALLFAIL=1; ALLSTALL=1
-  REL_URL_BAD=0
   WATCH=0
   # v3.0.6：端到端探测改成「并行取数、串行判定」。
   # 原来 6 条钉定逐条串行（每条 e2e 最长 3 次请求，非 light 还要再加一次 tcptest 最多 3s），
@@ -736,7 +711,7 @@ doverify() {
         if [ "$_vd" = "api.github.com" ]; then _t="-"
         else _t=$(tcptest "$_vip"); [ -z "$_t" ] && _t=0.000000; fi
       fi
-      printf 'R|%s|%s|%s|%s|%s|%s|%s\n' "$_vd" "$_vip" "$_rc" "${E2E_CODE:-000}" "${E2E_T:-0}" "$_t" "${REL_URL_BAD:-0}" > "$VF.$_vi"
+      printf 'R|%s|%s|%s|%s|%s|%s|%s\n' "$_vd" "$_vip" "$_rc" "${E2E_CODE:-000}" "${E2E_T:-0}" "$_t" 0 > "$VF.$_vi"
     ) &
     _vn=$((_vn + 1))
     [ "$_vn" -ge "$_vc" ] && { wait; _vn=0; }
@@ -764,7 +739,6 @@ doverify() {
       continue
     fi
     alive=$_rc; c=$_c; rt=$_rt; t=$_t
-    [ "$_rb" = "1" ] && REL_URL_BAD=1
     if [ -n "$light" ]; then
       printf "  %-32s %-18s http=%s %ss%s\n" "$d" "$ip" "$c" "$rt" "$([ "$alive" = "0" ] || echo "  ← 3 次里不足 2 次")"
     else
@@ -811,9 +785,7 @@ doverify() {
     if [ "$c" != "000" ] || ! throttle_like "$rt"; then ALLSTALL=0; fi
   done < "$STATE"
   rm -f "$VF".* 2>/dev/null
-  if [ "$REL_URL_BAD" = "1" ]; then
-    echo "  提示：release-assets 返回 404，多半是 REL_URL 指向的旧版本附件已被删除（不是节点死），钉定保持不动"
-  fi
+
   gh_main_bypass
 
   if [ -s "$DEADF" ]; then
@@ -944,7 +916,10 @@ case "$1" in
     doauto
     ;;
   reprobe)
-    doreprobe "$2"
+    # v3.6.6：api 走自己的候选表与判据。原来 api 也落到 doreprobe 的通用候选里，
+    # 185.199（Pages）对 api 返 404 却被判「直连可用」，于是把图片段的 IP 钉给 api，
+    # 用户侧 api 全 404 而看门狗以为正常。分流后 api 只会用 API_CANDS、且只认 200。
+    if [ "$2" = "api.github.com" ]; then api_repin; else doreprobe "$2"; fi
     ;;
   api)
     api_repin

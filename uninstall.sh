@@ -6,9 +6,9 @@ MODDIR=${0%/*}
 CIPORT=${CIPORT:-1081}
 
 # 先停哨兵，否则它会把服务重新拉起来
-if [ -f /data/local/tmp/ghsni-st.pid ]; then
-  kill -9 "$(cat /data/local/tmp/ghsni-st.pid)" 2>/dev/null
-  rm -f /data/local/tmp/ghsni-st.pid
+if [ -f /data/adb/ghsni/st.pid ]; then
+  kill -9 "$(cat /data/adb/ghsni/st.pid)" 2>/dev/null
+  rm -f /data/adb/ghsni/st.pid
 fi
 # v3.1.0：只杀本模块的哨兵。裸匹配 sentinel.sh 会把 /data/adb/agh-coexist 的同名哨兵一起杀掉，
 # 卸载本模块却让隔壁模块失去自愈，属于跨模块误伤。
@@ -52,6 +52,13 @@ iptables -S OUTPUT 2>/dev/null | grep -- 'ghsni-quic' | while read -r line; do
   iptables -D "$@" 2>/dev/null
 done
 
+# v3.4.5：撤掉直连放行规则（ghsni-direct），否则卸载后这些 IP 仍然不做分片
+iptables -t nat -S OUTPUT 2>/dev/null | grep -- 'ghsni-direct' | while read -r line; do
+  set -- $line
+  shift
+  iptables -t nat -D "$@" 2>/dev/null
+done
+
 # v3.4.0：停钉定看门狗，并清掉它的失败计数/冷却状态，避免重装后沿用旧判定
 if [ -f /data/local/tmp/pinwatch.pid ]; then
   kill -9 "$(cat /data/local/tmp/pinwatch.pid)" 2>/dev/null
@@ -60,22 +67,20 @@ fi
 for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/github-sni-bypass\/pinwatch\.sh/ && !/awk/ {print $1}'); do
   kill -9 "$p" 2>/dev/null
 done
-rm -f /data/adb/ghsni-pwfail-* /data/adb/ghsni-pwcool-*
+rm -f /data/adb/ghsni/pwfail-* /data/adb/ghsni/pwcool-* /data/adb/ghsni/dretest-*
 
 # hosts 钉定：先解除 bind，再清生成的文件（不清的话下次装会以旧状态为准）
 # 只卸「绑的是我们自己的文件」那一层，别误卸系统自带的 /system/etc/hosts 挂载点
 a=$(stat -c '%d:%i' /system/etc/hosts 2>/dev/null)
-b=$(stat -c '%d:%i' /data/adb/ghsni-hosts 2>/dev/null)
+b=$(stat -c '%d:%i' /data/adb/ghsni/hosts 2>/dev/null)
 if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
   umount /system/etc/hosts 2>/dev/null
 fi
-rm -f /data/adb/ghsni-hosts /data/adb/ghsni-hosts-base /data/adb/ghsni-pins /data/adb/ghsni-probe /data/adb/ghsni-acc /data/adb/ghsni-acc-stamp /data/adb/ghsni-acc-bad /data/adb/ghsni-acc-src /data/adb/ghsni-pins-520 /data/adb/ghsni-520-stamp /data/adb/ghsni-520-bad /data/adb/ghsni-520-src /data/adb/ghsni-dyn /data/adb/ghsni-dyn.new /data/adb/ghsni-directset /data/adb/ghsni-race /data/adb/ghsni-pool-bad
-# v1.6.5：切法状态与 MSS 值也要清——留着会让重装后沿用旧 cur / 旧坏名单
-rm -f /data/adb/ghsni-desync /data/adb/ghsni-mss-val
-
-rm -f /data/local/tmp/ghsni-svc.lock
-rm -rf /data/local/tmp/ghsni-svc.lock.d
-
-# v3.3.6：连轮转文件一起清。原来只删 ghsni.log，log.1 / log.t 会留 200 KB 以上在 /data/adb
-rm -f /data/adb/ghsni.log /data/adb/ghsni.log.1 /data/adb/ghsni.log.t /data/adb/ghsni.log.*
+# v3.7.0：运行期状态全在 /data/adb/ghsni/ 一个目录里，整目录删掉就干净了。
+# 以前是一长串 rm 列表（v1.6.5 加 desync/mss-val、v3.3.6 补 log 轮转、v3.6.8 补 linedead），
+# 每次新增状态文件都要记得来改这里，漏一次就留渣。现在没有这个维护点。
+rm -rf /data/adb/ghsni
+# 旧布局（≤v3.6.8）散在 /data/adb 根与 /data/local/tmp 的残留，一并清掉
+rm -f /data/adb/ghsni-* /data/adb/ghsni.log /data/adb/ghsni.log.[0-9]*
+rm -rf /data/local/tmp/ghsni-* /data/local/tmp/.ghsni-*
 

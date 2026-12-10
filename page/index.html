@@ -24,6 +24,7 @@
   .item b { font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .item b.ok { color: #3fb950; }
   .item b.bad { color: #f85149; }
+  .item b.warn { color: #d29922; }
   .sec { margin: 16px 0 8px; font-size: 12px; color: #8b949e; }
   .probe { display: flex; flex-direction: column; gap: 6px; }
   .row {
@@ -67,8 +68,8 @@
     <div class="item"><span>候选游标</span><b id="pool">—</b></div>
     <div class="item"><span>候选池</span><b id="pooln">—</b></div>
     <div class="item"><span>加速表源</span><b id="upsrc">—</b></div>
+<div class="item"><span>网段来源</span><b id="mseg">—</b></div>
     <div class="item"><span>表年龄</span><b id="upage">—</b></div>
-    <div class="item"><span>IPv6 备用</span><b id="v6">—</b></div>
     <div class="item"><span>分流模式</span><b id="fb">—</b></div>
     <div class="item"><span>域名分组 A/B/C/X</span><b id="gdom">—</b></div>
     <div class="item"><span>SNI 拦截组</span><b id="gbk">—</b></div>
@@ -103,44 +104,43 @@ var CMD_STATE = PRE + [
   'v=$(sed -n "s/^version=//p" "$MOD/module.prop" 2>/dev/null | head -n1)',
   'c=$(sed -n "s/^versionCode=//p" "$MOD/module.prop" 2>/dev/null | head -n1)',
   'p=$(pidof ciadpi 2>/dev/null)',
-  's=$(cat /data/local/tmp/ghsni-st.pid 2>/dev/null)',
+  's=$(cat /data/adb/ghsni/st.pid 2>/dev/null)',
   'r=$(iptables -t nat -S OUTPUT 2>/dev/null | grep 443 | grep -c dport)',
   'h=$(grep -c . /system/etc/hosts 2>/dev/null)',
-  'po=$(cat /data/adb/ghsni-pool-idx 2>/dev/null)',
-  'pn=$(grep -c . /data/adb/ghsni-pool 2>/dev/null)',
-  'up=$(cat /data/adb/ghsni-acc-src 2>/dev/null)',
+  'po=$(cat /data/adb/ghsni/pool-idx 2>/dev/null)',
+  'pn=$(grep -c . /data/adb/ghsni/pool 2>/dev/null)',
+  'up=$(cat /data/adb/ghsni/acc-src 2>/dev/null)',
   'case "$up" in *源合并*) us=merged ;; *gitlab*) us=gitlab ;; *hellogithub*) us=hellogithub ;; "") us=none ;; *) us=other ;; esac',
-  'a=$(cat /data/adb/ghsni-acc-stamp 2>/dev/null)',
+  'a=$(cat /data/adb/ghsni/acc-stamp 2>/dev/null)',
   'ua=-',
   'if [ -n "$a" ]; then ua=$(( ( $(date +%s) - a ) / 60 )); fi',
-  'v6=$(awk \'$2 ~ /:/\' /data/adb/ghsni-pins 2>/dev/null | wc -l | tr -d " ")',
-  'fb=$(cat /data/adb/ghsni-fb 2>/dev/null); [ -z "$fb" ] && fb=proxy',
-  'echo "VER=$v;CODE=$c;PID=$p;ST=$s;RULES=$r;HOSTS=$h;POOL=$po;POOLN=$pn;UPSRC=$us;UPAGE=$ua;V6=$v6;FB=$fb;GC=$gc;GA=$ga;GS=$gs;GT=$gt;GB=$gb"'
+  'fb=$(cat /data/adb/ghsni/fb 2>/dev/null); [ -z "$fb" ] && fb=proxy',
+  'echo "VER=$v;CODE=$c;PID=$p;ST=$s;RULES=$r;HOSTS=$h;POOL=$po;POOLN=$pn;UPSRC=$us;UPAGE=$ua;FB=$fb;GC=$gc;GA=$ga;GS=$gs;GT=$gt;GB=$gb"'
 ].join('\n');
 
 // 状态表清点：18 张表逐项统计行数。单次 exec 同步返回只取最后一行，所以全部压成 "名=N;" 一串
 var CMD_TABLES = PRE + [
-  'D=/data/adb',
+  'D=/data/adb/ghsni',
   'o=""',
   'add(){ if [ -e "$2" ]; then c=$(grep -c . "$2" 2>/dev/null); else c=-; fi; o="$o$1=$c;"; }',
-  'add 钉定表 $D/ghsni-pins',
-  'add 加速表 $D/ghsni-acc',
-  'add 加速表坏IP $D/ghsni-acc-bad',
-  'add 加速表源 $D/ghsni-acc-src',
-  'add 加速表时间 $D/ghsni-acc-stamp',
-  'add hosts副本 $D/ghsni-hosts',
-  'add 候选池 $D/ghsni-pool',
-  'add 候选评分 $D/ghsni-pool-score',
-  'add 候选坏名单 $D/ghsni-pool-bad',
-  'add 候选游标 $D/ghsni-pool-idx',
-  'add 失败窗口 $D/ghsni-pinwin',
-  'add 主站窗口 $D/ghsni-gh-win',
-  'add 动态规则 $D/ghsni-dyn',
-  'add 探测缓存 $D/ghsni-probe',
-  'add 切法状态 $D/ghsni-desync',
-  'add MSS值 $D/ghsni-mss-val',
-  'add 上次发现 $D/ghsni-disc-at',
-  'add 推广开关 $D/ghsni-promo',
+  'add 钉定表 $D/pins',
+  'add 加速表 $D/acc',
+  'add 加速表坏IP $D/acc-bad',
+  'add 加速表源 $D/acc-src',
+  'add 加速表时间 $D/acc-stamp',
+  'add hosts副本 $D/hosts',
+  'add 候选池 $D/pool',
+  'add 候选评分 $D/pool-score',
+  'add 候选坏名单 $D/pool-bad',
+  'add 候选游标 $D/pool-idx',
+  'add 失败窗口 $D/pinwin',
+  'add 主站窗口 $D/gh-win',
+  'add 动态规则 $D/dyn',
+  'add 探测缓存 $D/probe',
+  'add 切法状态 $D/desync',
+  'add MSS值 $D/mss-val',
+  'add 上次发现 $D/disc-at',
+  'add 推广开关 $D/promo',
   'echo "$o"'
 ].join('\n');
 
@@ -284,6 +284,26 @@ function execShell(cmd) {
   });
 }
 
+// v3.5.3：浏览器直开版。页面不再依赖 KSU WebUI 桥，改为本机 httpd 的白名单 CGI。
+// 只放行 state/probe/tables/fb 四类操作，CGI 侧拒绝任何其它命令，不开放任意 root 执行。
+async function execOp(op, arg) {
+  execTried = ['http:' + op + (arg ? '/' + arg : '')];
+  var url = '/cgi-bin/run.cgi?op=' + encodeURIComponent(op) + (arg ? '&arg=' + encodeURIComponent(arg) : '');
+  var res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  var txt = await res.text();
+  if (txt.charAt(0) === 'E' && txt.charAt(1) === ':') {
+    return { errno: 1, stdout: '', stderr: txt.slice(2) };
+  }
+  return { errno: 0, stdout: txt, stderr: '' };
+}
+
+// 心跳：页面开着就每 30 秒续一次，关掉页面后服务端 10 分钟内自毁，不留常驻进程
+(function () {
+  function beat() { try { fetch('/cgi-bin/run.cgi?op=ping', { cache: 'no-store' }); } catch (e) {} }
+  beat();
+  setInterval(beat, 30000);
+})();
 function kv(out) {
   var o = {};
   (out || '').split(/[;\n]/).forEach(function (line) {
@@ -317,7 +337,7 @@ function fillDiag(extra) {
 }
 
 async function loadState() {
-  var r = await execShell(CMD_STATE);
+  var r = await execOp('state');
   if (!r.stdout.trim() || r.stdout.indexOf('VER=') < 0) {
     throw new Error('状态命令输出不合预期' + (r.errno ? '（errno=' + r.errno + '）' : '') +
       '\n原始输出：' + (r.stdout || '(空)').trim().slice(0, 300) +
@@ -336,9 +356,12 @@ async function loadState() {
   var SRC = { hellogithub: 'hellogithub', gitlab: 'gitlab 镜像', merged: '3 源合并', other: '第三方表' };
   var u = o.UPSRC || 'none';
   setText('upsrc', u === 'none' ? '未同步' : (SRC[u] || u), u === 'none' ? 'bad' : '');
-  // IPv6 备用通道：钉定表里有多少个域当前走 IPv6（地址含冒号）。0 = 全部走 IPv4 主路
-  var v6n = Number(o.V6 || 0);
-  setText('v6', v6n > 0 ? v6n + ' 域走 IPv6' : '未启用', v6n > 0 ? 'ok' : '');
+  var ms = o.MSRC || 'none', mn = o.MSEG || '0', ma = o.MAGE || '0';
+  if (ms === 'meta') setText('mseg', '云端 ' + mn + ' 条 / ' + ma + ' 小时前', '');
+  else if (ms === 'ripe') setText('mseg', '云端 ' + mn + ' 条 / ASN 前缀 / ' + ma + ' 小时前', '');
+  else if (ms === 'derive') setText('mseg', '本地派生 ' + mn + ' 条（远端不可达）', 'warn');
+  else if (ms === 'stale') setText('mseg', '云端 ' + mn + ' 条 / 已过期 ' + ma + ' 小时', 'bad');
+  else setText('mseg', '无云端网段（仅按钉定 IP）', 'bad');
   // 分流模式（v2.3.0 兜底层）：proxy 主路径 / direct 代理不可用回落纯直连 / off 手动净空
   var FBI = { proxy: ['proxy 主路径', 'ok'], direct: ['direct 纯直连兜底', 'bad'], off: ['off 已净空', ''] };
   var fb = FBI[o.FB] || [o.FB || 'proxy', ''];
@@ -365,7 +388,7 @@ async function loadState() {
 async function loadProbe() {
   var box = document.getElementById('probe');
   box.innerHTML = '';
-  var r = await execShell(CMD_PROBE);
+  var r = await execOp('probe');
   var lines = (r.stdout || '').split(/[;\n]/).map(function (s) { return s.trim(); })
     .filter(function (l) { return l.indexOf('P=') === 0; });
   if (!lines.length) {
@@ -400,7 +423,7 @@ async function loadProbe() {
 async function loadTables() {
   var box = document.getElementById('tables');
   box.innerHTML = '';
-  var r = await execShell(CMD_TABLES);
+  var r = await execOp('tables');
   var s = (r.stdout || '').trim().split('\n').pop() || '';
   var items = s.split(';').map(function (x) { return x.trim(); })
     .filter(function (x) { return x.indexOf('=') > 0; });
@@ -475,7 +498,7 @@ async function act(id, label, cmd) {
   await nextFrame();
   var text = '', ok = true;
   try {
-    var r = await execShell(PRE + 'MOD=/data/adb/modules/github-sni-bypass; sh "$MOD/fallback.sh" ' + cmd);
+    var r = await execOp('fb', cmd);
     text = ((r.stdout || '') + (r.stderr ? '\n' + r.stderr : '')).trim() || '已执行';
   } catch (e) {
     ok = false;

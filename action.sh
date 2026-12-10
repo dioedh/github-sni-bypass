@@ -5,8 +5,9 @@ MODDIR=${0%/*}
 REPO_URL="https://github.com/dioedh/github-sni-bypass"
 # 音量键音量+ 打开的页面（用户指定：作者仓库列表）
 JUMP_URL="https://github.com/dioedh?tab=repositories"
-PROMO_FLAG=/data/adb/ghsni-promo
+PROMO_FLAG=/data/adb/ghsni/promo
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 # v1.5.15：默认开——点「操作」即跳仓库；`sh action.sh promo off|on` 切开关；`repo` 单独跳一次
 promo_state() {
   v=$(cat "$PROMO_FLAG" 2>/dev/null)
@@ -36,6 +37,64 @@ key_wait() {
   esac
   return 4
 }
+# v3.5.3：点「操作」= 入口。起本机 httpd 托管 page/，再用浏览器打开；不再挂 KSU WebUI。
+# 只监听 127.0.0.1，CGI 只认白名单 op；页面关掉后心跳断，10 分钟内自毁，不留常驻进程。
+# v3.5.6：httpd 与 TTL 监视器必须**脱离启动它的 shell**，否则 KSU 点完「操作」、
+# 或 adb 那条 shell 退出时，子进程随进程组一起被回收，浏览器打开就是“无法连接 127.0.0.1:8765”。
+# 实测：裸 `&` 起的 httpd 在 shell 退出后 ps 里消失；nohup + setsid 起的 PPID=1，存活且首页 200。
+page_detach() {
+  if [ -x "$BB" ] && "$BB" --list 2>/dev/null | grep -qx setsid; then
+    nohup "$BB" setsid "$@" </dev/null >/dev/null 2>&1 &
+  else
+    nohup "$@" </dev/null >/dev/null 2>&1 &
+  fi
+}
+page_open() {
+  PORT=${ST_PAGE_PORT:-8765}
+  P="$MODDIR/page"
+  if [ ! -f "$P/index.html" ]; then echo "页面缺失：$P/index.html"; return 1; fi
+  BB=/data/adb/magisk/busybox; [ -x "$BB" ] || BB=busybox
+  pkill -f "httpd -p 127.0.0.1:$PORT" 2>/dev/null
+  pkill -f ghsni-page-ttl 2>/dev/null
+  sleep 0.3
+  page_detach "$BB" httpd -p "127.0.0.1:$PORT" -h "$P"
+  # setsid 可能 fork 一层，$! 不是真正的 httpd：按 PPID=1 抓主进程写 pid
+  _i=0; _pid=
+  while [ "$_i" -lt 20 ]; do
+    _pid=$(ps -A -o PID,PPID,ARGS 2>/dev/null | grep "httpd -p 127.0.0.1:$PORT" | grep -v grep | awk '$2==1 {print $1; exit}')
+    [ -n "$_pid" ] && break
+    sleep 0.2; _i=$((_i+1))
+  done
+  echo "${_pid:-0}" > /data/adb/ghsni/page.pid
+  date +%s > /data/adb/ghsni/page-hb 2>/dev/null
+  page_detach "$BB" sh -c 'HB=/data/adb/ghsni/page-hb
+n=0
+while [ "$n" -lt 5400 ]; do
+  sleep 60
+  n=$((n+60))
+  hb=$(cat "$HB" 2>/dev/null || echo 0)
+  age=$(( $(date +%s) - hb ))
+  [ "$age" -gt 600 ] && break
+done
+kill "$(cat /data/adb/ghsni/page.pid 2>/dev/null)" 2>/dev/null
+pkill -f "httpd -p 127.0.0.1:${PORT:-8765}" 2>/dev/null
+rm -f /data/adb/ghsni/page.pid' ghsni-page-ttl
+  sleep 1
+  if curl -s -o /dev/null -m 3 "http://127.0.0.1:$PORT/" 2>/dev/null; then
+    :
+  else
+    echo "页面服务起不来（端口 $PORT 被占用？），可用 ST_PAGE_PORT=8766 换个端口"
+  fi
+  # 自检/自动化用：GHSNI_NO_BROWSER=1 只起服务不开浏览器
+  if [ "${GHSNI_NO_BROWSER:-0}" = "1" ]; then
+    echo "页面已就绪（未开浏览器）：http://127.0.0.1:$PORT/"
+    return 0
+  fi
+  am start -a android.intent.action.VIEW -d "http://127.0.0.1:$PORT/" >/dev/null 2>&1 \
+    && echo "已打开页面：http://127.0.0.1:$PORT/" \
+    || echo "浏览器没打开，请手动访问 http://127.0.0.1:$PORT/"
+}
+
 case "$1" in
   fb|fallback|mode)
     # v2.3.0：兜底层入口。fb status | fb on | fb off | fb purge
@@ -81,10 +140,16 @@ case "$1" in
     echo "  $REPO_URL/releases"
     exit 0 ;;
   clean|cache)
-    rm -f /data/adb/ghsni-probe /data/adb/ghsni-acc-bad /data/adb/ghsni-pool-bad
+    rm -f /data/adb/ghsni/probe /data/adb/ghsni/acc-bad /data/adb/ghsni/pool-bad
     echo "已清空：探测缓存、加速表坏名单、候选池坏名单（代理与 iptables 规则不受影响）"
     exit 0 ;;
 esac
+# v3.5.3：点「操作」直接打开页面；要看纯文本状态用 sh action.sh status
+case "${1:-}" in
+  status|text) ;;
+  *) page_open; exit 0 ;;
+esac
+
 CIPORT=${CIPORT:-1081}
 
 echo "=== 模块版本 ==="
@@ -99,8 +164,8 @@ fi
 
 echo "=== 分片切法（v1.6.5） ==="
 if [ "${ST_DESYNC:-1}" = "1" ] && [ -f "$MODDIR/desync.sh" ]; then
-  echo "  当前：$(sh "$MODDIR/desync.sh" tail)（名字 $(cat /data/adb/ghsni-desync 2>/dev/null | awk '$1=="cur"{print $2}')）"
-  echo "  最近切换：$(cat /data/adb/ghsni-desync 2>/dev/null | awk '$1=="sw"{$1="";print}')"
+  echo "  当前：$(sh "$MODDIR/desync.sh" tail)（名字 $(cat /data/adb/ghsni/desync 2>/dev/null | awk '$1=="cur"{print $2}')）"
+  echo "  最近切换：$(cat /data/adb/ghsni/desync 2>/dev/null | awk '$1=="sw"{$1="";print}')"
   echo "  手切：sh desync.sh next / set <名字>；看全部：sh desync.sh show"
 else
   echo "  已关闭（ST_DESYNC=0），用 config 里的 ARGS"
@@ -110,7 +175,7 @@ echo "=== MSS clamp（v1.6.5） ==="
 if [ "${ST_MSS:-1}" = "1" ]; then
   mc=$(iptables -t mangle -S OUTPUT 2>/dev/null | grep -c -- 'ghsni-mss')
   if [ "${mc:-0}" -gt 0 ]; then
-    echo "  已挂 $mc 个网段，mss=$(cat /data/adb/ghsni-mss-val 2>/dev/null || echo "${ST_MSS_VAL:-1024}")"
+    echo "  已挂 $mc 个网段，mss=$(cat /data/adb/ghsni/mss-val 2>/dev/null || echo "${ST_MSS_VAL:-1024}")"
   else
     echo "  开关开但一条都没挂上（内核/iptables 不支持 TCPMSS，或还没跑过 service.sh）"
   fi
@@ -120,9 +185,10 @@ fi
 
 echo "=== 重定向规则（GitHub 网段 + 动态 /32） ==="
 cnt=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- "--dport 443")
-dyn=$(cat /data/adb/ghsni-dyn 2>/dev/null | grep -c '[0-9]')
+dyn=$(cat /data/adb/ghsni/dyn 2>/dev/null | grep -c '[0-9]')
 if [ "$cnt" -gt 0 ] 2>/dev/null; then
-  echo "共 $cnt 条（静态网段 $(echo "$GH_CIDRS" | wc -l) 个，动态 /32 ${dyn:-0} 个，DYN_RULES=${DYN_RULES:-1}）"
+  echo "共 $cnt 条（云端网段 $(echo "$GH_COVER" | grep -c .) 个，动态 /32 ${dyn:-0} 个，DYN_RULES=${DYN_RULES:-1}）"
+echo "网段来源：$(meta_status)"
   iptables -t nat -S OUTPUT | grep -- "--dport 443" | head -n 5
   [ "$cnt" -gt 5 ] && echo "  ..."
 else
@@ -130,8 +196,8 @@ else
 fi
 
 echo "=== 哨兵 ==="
-if [ -f /data/local/tmp/ghsni-st.pid ]; then
-  p=$(cat /data/local/tmp/ghsni-st.pid 2>/dev/null)
+if [ -f /data/adb/ghsni/st.pid ]; then
+  p=$(cat /data/adb/ghsni/st.pid 2>/dev/null)
   if [ -n "$p" ] && kill -0 "$p" 2>/dev/null \
      && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q 'sentinel.sh'; then
     echo "运行中 pid=$p interval=${ST_INTERVAL:-3600}s 阈值=${ST_FAILS:-3} 次 钉定校验=${ST_PINCHECK_EVERY:-900}s"
@@ -152,18 +218,18 @@ if mount 2>/dev/null | grep -q " /system/etc/hosts "; then
 else
   echo "hosts bind：未挂载（只靠 TLS 分片也能过 GitHub，钉定只是解析兜底）"
 fi
-if [ -f /data/adb/ghsni-pins ]; then
-  sed 's/^/  /' /data/adb/ghsni-pins | head -n 10
+if [ -f /data/adb/ghsni/pins ]; then
+  sed 's/^/  /' /data/adb/ghsni/pins | head -n 10
 else
-  echo "  状态文件 /data/adb/ghsni-pins 不存在"
+  echo "  状态文件 /data/adb/ghsni/pins 不存在"
 fi
 echo
 echo "=== GitHub 加速表（主域 IP 表） ==="
-if [ -f /data/adb/ghsni-acc ]; then
-  echo "  条数：$(wc -l < /data/adb/ghsni-acc)"
-  ts=$(cat /data/adb/ghsni-acc-stamp 2>/dev/null)
+if [ -f /data/adb/ghsni/acc ]; then
+  echo "  条数：$(wc -l < /data/adb/ghsni/acc)"
+  ts=$(cat /data/adb/ghsni/acc-stamp 2>/dev/null)
   [ -n "$ts" ] && echo "  最后更新：$(date -d "@$ts" '+%F %T' 2>/dev/null || echo "$ts")"
-  grep -E '^github\.com |^api\.github\.com ' /data/adb/ghsni-acc | sed 's/^/  /'
+  grep -E '^github\.com |^api\.github\.com ' /data/adb/ghsni/acc | sed 's/^/  /'
 else
   echo "  未同步（sh gh520.sh sync）"
 fi
@@ -177,30 +243,30 @@ show_tbl() {
     echo "  $1：无"
   fi
 }
-show_tbl "钉定表"      /data/adb/ghsni-pins
-show_tbl "加速表"      /data/adb/ghsni-acc
-show_tbl "加速表坏IP"  /data/adb/ghsni-acc-bad
-show_tbl "加速表源"    /data/adb/ghsni-acc-src
-show_tbl "加速表时间"  /data/adb/ghsni-acc-stamp
-show_tbl "hosts副本"   /data/adb/ghsni-hosts
-show_tbl "候选池"      /data/adb/ghsni-pool
-show_tbl "候选评分"    /data/adb/ghsni-pool-score
-show_tbl "候选坏名单"  /data/adb/ghsni-pool-bad
-show_tbl "候选游标"    /data/adb/ghsni-pool-idx
-show_tbl "失败窗口"    /data/adb/ghsni-pinwin
-show_tbl "主站窗口"    /data/adb/ghsni-gh-win
-show_tbl "动态规则"    /data/adb/ghsni-dyn
-show_tbl "探测缓存"    /data/adb/ghsni-probe
-show_tbl "切法状态"    /data/adb/ghsni-desync
-show_tbl "MSS值"       /data/adb/ghsni-mss-val
-show_tbl "上次发现"    /data/adb/ghsni-disc-at
-show_tbl "推广开关"    /data/adb/ghsni-promo
+show_tbl "钉定表"      /data/adb/ghsni/pins
+show_tbl "加速表"      /data/adb/ghsni/acc
+show_tbl "加速表坏IP"  /data/adb/ghsni/acc-bad
+show_tbl "加速表源"    /data/adb/ghsni/acc-src
+show_tbl "加速表时间"  /data/adb/ghsni/acc-stamp
+show_tbl "hosts副本"   /data/adb/ghsni/hosts
+show_tbl "候选池"      /data/adb/ghsni/pool
+show_tbl "候选评分"    /data/adb/ghsni/pool-score
+show_tbl "候选坏名单"  /data/adb/ghsni/pool-bad
+show_tbl "候选游标"    /data/adb/ghsni/pool-idx
+show_tbl "失败窗口"    /data/adb/ghsni/pinwin
+show_tbl "主站窗口"    /data/adb/ghsni/gh-win
+show_tbl "动态规则"    /data/adb/ghsni/dyn
+show_tbl "探测缓存"    /data/adb/ghsni/probe
+show_tbl "切法状态"    /data/adb/ghsni/desync
+show_tbl "MSS值"       /data/adb/ghsni/mss-val
+show_tbl "上次发现"    /data/adb/ghsni/disc-at
+show_tbl "推广开关"    /data/adb/ghsni/promo
 
 echo "=== 最近日志 ==="
-tail -8 /data/adb/ghsni.log 2>/dev/null
+tail -8 /data/adb/ghsni/log 2>/dev/null
 
 echo "=== 哨兵记录 ==="
-grep '\[st\]' /data/adb/ghsni.log 2>/dev/null | tail -4
+grep '\[st\]' /data/adb/ghsni/log 2>/dev/null | tail -4
 
 echo
 echo "=== 项目主页 ==="
