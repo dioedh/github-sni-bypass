@@ -74,12 +74,10 @@ done
 log "iptables 443 规则已删 $del 条"
 
 # 4. uid 0 例外规则（如果当初写了）
-while iptables -t nat -C OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do
-  iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null
-done
-# v2.2.1：uid 0 例外已改为放过 53 的形式，两种规格都清
-while iptables -t nat -C OUTPUT -p tcp ! --dport 53 -m owner --uid-owner 0 -j RETURN 2>/dev/null; do
-  iptables -t nat -D OUTPUT -p tcp ! --dport 53 -m owner --uid-owner 0 -j RETURN 2>/dev/null
+# v3.7.5：原来按两条写死的规格 -C 删除，match 顺序与实际规则不一致时删不掉
+# （iptables -C 要求规格匹配），会残留一条 root 直连放行。改成按链内容逐条删。
+for r in $(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--uid-owner 0' | grep -- '-j RETURN' | sed 's/^-A /-D /'); do
+  iptables -t nat $r 2>/dev/null && log "uid0 例外已删：$r"
 done
 
 # 5. hosts 兜底（v1.3.4）：只解「绑的是本模块文件」那一层
@@ -92,8 +90,7 @@ if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
 else
   log "hosts 挂的不是本模块文件（或是系统自带挂载点），不动它"
 fi
-# v3.7.0：状态全部收在 /data/adb/ghsni/ 一个目录里，整目录删掉即可，不再逐个列文件名
-# （逐个列的历史代价：v3.6.8 加 linedead / lfail.* 时差点又漏）。
+# v3.7.0：状态全部收在 /data/adb/ghsni/ 一个目录里，整目录删掉即可，不再逐个列文件名。
 # 后面两行只清「从旧版升级上来」的残留，新装设备没有这些路径，rm 会静默跳过。
 rm -rf /data/adb/ghsni
 rm -f /data/adb/ghsni-* /data/adb/ghsni.log /data/adb/ghsni.log.[0-9]*

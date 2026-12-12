@@ -1,7 +1,8 @@
 ﻿# 模块基线 · 一键打包
-# 用法: .\build.ps1            自动递增版本后打包
+# 用法: .\build.ps1            在 modules\ 下自动递增版本后打包；骨架模板目录保持原版本
+#       .\build.ps1 -Bump      强制递增版本（任何目录）
 #       .\build.ps1 -NoBump    不改版本，原样打包
-param([switch]$NoBump, [string]$Root)
+param([switch]$NoBump, [switch]$Bump, [string]$Root)
 
 $ErrorActionPreference = 'Stop'
 if (-not $Root) { $Root = $PSScriptRoot }
@@ -9,14 +10,13 @@ $Root = (Resolve-Path -LiteralPath $Root).Path
 $DistDir = Join-Path $Root 'dist'
 
 # ---- 1. 静态检查 ----
-# 单仓多模块：模块目录不必自带 tools\check.ps1，找不到时自动回退到仓库根共享的
-# 模块基线\tools\check.ps1。检查规则只维护一份，改一次对所有模块生效。
+# 每个模块自带一份 tools\check.ps1，各管各的规则，互不影响。
+# 刻意不做"仓库共享一份"：共享脚本一旦改坏，所有模块会同时打不出包，
+# 一个模块的问题会扩散到全部模块。宁可多存几份，也不要这种耦合。
 $check = Join-Path $Root 'tools\check.ps1'
 if (-not (Test-Path -LiteralPath $check)) {
-    $shared = Join-Path $Root '..\..\模块基线\tools\check.ps1'
-    if (Test-Path -LiteralPath $shared) { $check = (Resolve-Path -LiteralPath $shared).Path }
+    throw "缺少 tools\check.ps1：$check`n（每个模块一份，从骨架新建模块时会自带）"
 }
-if (-not (Test-Path -LiteralPath $check)) { throw '缺少 tools\check.ps1（模块内与仓库共享路径均未找到）' }
 & $check -Root $Root
 if ($LASTEXITCODE -ne 0) { throw '静态检查未通过，已中止打包。' }
 
@@ -31,24 +31,33 @@ $id = $prop['id']
 $ver = $prop['version']
 $code = [int]$prop['versionCode']
 
-# ---- 3. 版本递增（每段一位，超 9 进位；versionCode +1）----
-if (-not $NoBump) {
-    $parts = @($ver -split '\.')
+# ---- 3. 版本递增（除最高位外每段一位，超 9 进位；versionCode +1）----
+# 骨架模板自己（不在 modules\ 下）绝不写回版本：否则 clone 出来打一次包，
+# 仓库就多一处未提交改动，"基点"就不再是干净状态。
+# 实际模块 ...\modules\<id> 每次打包自动 +1，符合"改动即递增"。
+$inModule = ($Root -match '\\modules\\[^\\]+$')
+$doBump = (-not $NoBump) -and ($Bump -or $inModule)
+if ($doBump) {
+    # version 允许带 v 前缀（v1.2.3），check.ps1 就是这么判的。
+    # 递增只在裸数字上做，前缀原样保留，否则 [int]'v1' 会直接抛异常。
+    $vp = if ($ver -cmatch '^v') { 'v' } else { '' }
+    $parts = @(($ver -replace '^v', '') -split '\.')
+    # 末位加 1，段值超过 9 就归零向高位进。最高位没有上限：
+    # 9.9.9 -> 10.0.0，段数不变，不额外加段。
     $i = $parts.Count - 1
     while ($i -ge 0) {
         $n = [int]$parts[$i] + 1
-        if ($n -le 9) { $parts[$i] = "$n"; break }
+        if ($n -le 9 -or $i -eq 0) { $parts[$i] = "$n"; break }
         $parts[$i] = '0'
         $i--
     }
-    if ($i -lt 0) { $parts = @('1') + $parts }
-    $ver = $parts -join '.'
+    $ver = $vp + ($parts -join '.')
     $code = $code + 1
 
     $newLines = foreach ($l in $lines) {
         if ($l -match '^\s*version\s*=') { "version=$ver" }
         elseif ($l -match '^\s*versionCode\s*=') { "versionCode=$code" }
-        elseif ($l.Trim() -ne '') { $l }
+        else { $l }
     }
     # 必须显式写 LF，Set-Content 在 Windows 上会写成 CRLF，刷入后直接坏
     $text = ($newLines -join "`n") + "`n"
@@ -66,8 +75,11 @@ if (-not (Test-Path -LiteralPath $DistDir)) { New-Item -ItemType Directory -Path
 $zipPath = Join-Path $DistDir ("{0}-{1}.zip" -f $id, $ver)
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
 
-$excludeNames = @('build.ps1', 'install.zip', 'README.md', 'changelog.md', 'update.json', '.gitattributes', '.gitignore')
-$excludeDirs = @('dist', 'tools', '.git', 'src')
+# 排除按"规则"来，不靠文件名清单：清单法漏一个名字，那个文件就会跟着包上手机。
+# 加一个 install-adb.ps1 就得回来补一行，漏掉的代价是开发脚本被发到用户设备上执行。
+$excludeNames = @('install.zip', 'update.json', '.gitattributes', '.gitignore', 'placeholder')
+$excludeDirs = @('dist', 'tools', '.git', 'src', 'run')   # run/ 是运行时打点目录，属设备侧产物
+$excludeExt = @('.ps1', '.md')   # 开发侧脚本与文档，一律不进包
 
 $files = Get-ChildItem -LiteralPath $Root -Recurse -File | Sort-Object FullName
 $fs = [IO.File]::Open($zipPath, [IO.FileMode]::Create)
@@ -80,6 +92,7 @@ try {
         $skip = $false
         foreach ($d in $excludeDirs) { if ($seg -contains $d) { $skip = $true } }
         foreach ($n in $excludeNames) { if ($seg[-1] -eq $n) { $skip = $true } }
+        if ($excludeExt -contains $f.Extension.ToLower()) { $skip = $true }
         if ($skip) { continue }
 
         $isExec = ($rel -match '\.sh$') -or ($rel -match 'META-INF/com/google/android/(update-binary|updater-script)')
@@ -95,12 +108,50 @@ try {
         $s.Dispose()
         $count++
     }
+
+    # ---- 构建信息：只用于排错，不参与模块运行 ----
+    # 装上出问题时能一眼看出这包是哪次提交、什么时候打的
+    $commit = ''
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $c = & git -C $Root rev-parse --short HEAD 2>&1
+        if ($LASTEXITCODE -eq 0 -and $c) { $commit = (($c | Out-String).Trim() -split "`n")[0] }
+    } catch { }
+    # 脚本没显式 exit 时，PowerShell 会把最后一条外部命令的退出码带出去。
+    # git 在非仓库目录会返回 128，调用方（build-all.ps1、CI）会误判成打包失败。
+    $global:LASTEXITCODE = 0
+    $ErrorActionPreference = $oldEap
+
+    $infoLines = @(
+        "id=$id",
+        "version=$ver",
+        "versionCode=$code",
+        "built=$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz'))",
+        "host=$env:COMPUTERNAME",
+        "commit=$commit"
+    )
+    $ib = [Text.Encoding]::UTF8.GetBytes(($infoLines -join "`n") + "`n")
+    $bi = $zip.CreateEntry('build-info.txt', [IO.Compression.CompressionLevel]::Optimal)
+    $bi.ExternalAttributes = [int]([Convert]::ToInt32('100644', 8) -shl 16)
+    $bs = $bi.Open()
+    $bs.Write($ib, 0, $ib.Length)
+    $bs.Dispose()
+    $count++
 } finally {
     $zip.Dispose()
     $fs.Dispose()
 }
 
 $kb = [math]::Round((Get-Item -LiteralPath $zipPath).Length / 1KB, 1)
+
+# ---- 5. SHA256（校验包完整性，装机/下发时对一下就知道有没有被改）----
+$sha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLower()
+$shaFile = "$zipPath.sha256"
+[IO.File]::WriteAllText($shaFile, "$sha  $([IO.Path]::GetFileName($zipPath))`n",
+    (New-Object System.Text.UTF8Encoding($false)))
+
 Write-Output ""
 Write-Output "[完成] $zipPath"
 Write-Output "[内容] $count 个文件, $kb KB, 版本 $ver (versionCode $code)"
+Write-Output "[SHA256] $sha"

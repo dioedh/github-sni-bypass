@@ -1,17 +1,60 @@
 #!/system/bin/sh
-MODDIR=${0%/*}
-[ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
+# 绝对化：用相对路径启动（cd 到模块目录后 sh ./service.sh）时 "${0%/*}" 是 "."，
+# 会让「按模块路径找进程」这类判断全部失效——实测哨兵被数成 0 个、重复实例清不掉。
+# 骨架规范要求优先用 MMT 注入的 MODDIR，只有没注入时才自己算。
+[ -n "$MODDIR" ] || MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+[ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
+# 骨架打点：执行段靠这两个文件判断，缺了装上去测不出跑没跑（不要删）
+# 打点写在 /data/adb/<id>/run，不能写模块目录：升级是整目录替换，写在里面会随包一起被换掉，
+# tools\verify.ps1 第 [3] 项就永远读不到 svc.start。
+# id 从模块目录名取，不写死：改名或换装载位置都不会指错。
+RUNDIR=/data/adb/$(basename "$MODDIR")/run
+mkdir -p "$RUNDIR" 2>/dev/null
+date +%s > "$RUNDIR/svc.start" 2>/dev/null
 LOG=/data/adb/ghsni/log
 PIDFILE=${GHSNI_TMP:-/data/local/tmp}/ciadpi.pid
 
 log() { type pb_log_cap >/dev/null 2>&1 && pb_log_cap; echo "$(date '+%F %T') $*" >> "$LOG"; }
 
+# 本地反代：只听 127.0.0.1，出站直连真实 IP，不经任何第三方。
+# 必须降权到普通 uid：nat 表里 uid0 是 RETURN 例外，root 出站是裸连，
+# 等于绕过本模块的分片链路，反代就白跑了。
+start_ghrp() {
+  [ "${GHRP_ENABLE:-0}" = "1" ] || { log "反代未开启（GHRP_ENABLE=0）"; return 0; }
+  [ -x "$MODDIR/bin/ghrp" ] || { log "ERROR 反代二进制缺失，跳过"; return 1; }
+  _gp=${GHRP_PORT:-443}
+  chmod 711 /data/adb/ghsni 2>/dev/null
+  : >> /data/adb/ghsni/ghrp.log 2>/dev/null; chmod 666 /data/adb/ghsni/ghrp.log 2>/dev/null
+  for p in $(pidof ghrp); do kill -9 "$p" 2>/dev/null; done
+  _i=0
+  while [ $_i -lt 15 ] && [ -n "$(pidof ghrp)" ]; do sleep 0.2; _i=$((_i+1)); done
+  _gp_hint=$(hint_get 2>/dev/null)
+  nohup "$MODDIR/bin/ghrp" -addr "127.0.0.1:$_gp" -ca /data/adb/ghsni/ca \
+    -log /data/adb/ghsni/ghrp.log -uid 2000 \
+    -allow "${GHRP_ALLOW:-github.com,githubusercontent.com,githubassets.com,github.dev,ghcr.io}" \
+    -pass="${GHRP_PASSTHROUGH:-1}" \
+    -hint "$_gp_hint" \
+    -seed "${GHRP_SEED:-140.82.112.3 140.82.112.4 140.82.113.3 140.82.113.4 140.82.114.3 140.82.114.4 20.205.243.166}" \
+    </dev/null >/dev/null 2>&1 &
+  _i=0
+  while [ $_i -lt 30 ]; do
+    netstat -tln 2>/dev/null | grep -q "127.0.0.1:$_gp" && break
+    sleep 0.1; _i=$((_i+1))
+  done
+  if netstat -tln 2>/dev/null | grep -q "127.0.0.1:$_gp"; then
+    log "ghrp started pid=$(pidof ghrp) port=$_gp"
+    return 0
+  fi
+  log "ERROR ghrp 未监听 $_gp，hosts 保持真实 IP"
+  return 1
+}
+
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 [ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 CIPORT=${CIPORT:-1081}
 
-# v3.7.0：开机先回收死垃圾。上次会话被强杀（SIGKILL）时 pinwatch / probe 的
-# 工作目录来不及自清，加旧版按 IP 累积的重测打点，一天下来能留几十项。
+# v3.7.0：开机先回收死垃圾。上次会话被强杀（SIGKILL）时 probe 的
+# 工作目录来不及自清，一天下来能留几十项。
 type state_gc >/dev/null 2>&1 && state_gc
 ARGS_BASE=${ARGS_BASE:-"-E -i 127.0.0.1"}
 # v1.6.5：分片参数改由 desync.sh 提供（切法轮换）。ST_DESYNC=0 时才用 config 里的整串 ARGS
@@ -54,6 +97,13 @@ echo $$ > "$LOCK"
 trap 'rm -f "$LOCK"; rmdir "$LOCKD" 2>/dev/null' EXIT INT TERM
 
 chmod 755 "$MODDIR/bin/ciadpi" 2>/dev/null
+
+# ---- 分层耗时观测的起点（只读时间，不改变任何分支）----
+# probe.sh 只定义函数，先载入才能用 pb_now_ms / stg
+[ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
+_SVC_BOOT0=$(pb_now_ms 2>/dev/null || echo 0)
+_svc_now() { pb_now_ms 2>/dev/null || echo 0; }
+_svc_mark() { echo "$_SVC_BOOT0"; }
 
 # v1.4.5：开机顺手清一次超长日志（哨兵 tick 里也会调）
 if [ -f "$MODDIR/hosts-conf.sh" ]; then
@@ -98,6 +148,10 @@ while [ $_i -lt 15 ] && [ -n "$(pidof ciadpi)" ]; do sleep 0.2; _i=$((_i+1)); do
 # 或检测中途断开时来不及，会留下 /data/adb/ghsni/pb.<pid> 累积占用。
 # 此刻哨兵尚未拉起、不会并发探测，删是安全的。
 rm -rf "${GHSNI_TMP:-/data/local/tmp}"/.ghsni-pb.* 2>/dev/null
+# v3.7.5：pb_batch 的中间目录在 v3.1 之后迁到了状态目录（${PB_TMP:-/data/adb/ghsni/pb}.$$），
+# 上面那条只清旧位置，真实残留一直没人清。这里按新位置补一条。
+rm -rf "${STATE_DIR:-/data/adb/ghsni}"/pb.* 2>/dev/null
+_t_ci=$(_svc_now)
 "$MODDIR/bin/ciadpi" $ARGS -D -w "$PIDFILE"
 # v3.0.6：等 pidfile 落地且进程活着再往下走，最多 3s（原来固定睡 2s）。
 # 只认「进程存在」不算数，尾部仍用 pidof 复核；这里只是把固定等待换成条件等待。
@@ -116,24 +170,44 @@ if [ -z "$(pidof ciadpi)" ]; then
   exit 1
 fi
 log "ciadpi started pid=$(cat "$PIDFILE" 2>/dev/null) args=$ARGS"
+[ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _t_ci )) "ciadpi 启动"
 echo proxy > /data/adb/ghsni/fb 2>/dev/null
+
+# 反代要在 ciadpi 之后起：它自己的出站也走 ciadpi 的分片链路。
+_t_gh=$(_svc_now)
+start_ghrp
+[ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _t_gh )) "反代启动"
 
 # 重建 iptables 规则（幂等）
 # v3.6.7：三族规则（nat 443 / QUIC / MSS）整体搬进 lib/cover.sh 的唯一实现对账，
 # 这里只负责「uid0 例外同步 → 交对对账」。原来的「先清光全部 443 规则再重建」
 # 也一起去掉了：对账只补缺、只删失效，启动期间不会出现 443 全裸的窗口。
 [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
+_t_ru=$(_svc_now)
 ipt_uid0_sync \
   || log "WARN uid 0 例外规则同步失败（iptables 权限或表被锁定）"
+# 链序收口：外模块（实测 autoegress 的 AE_OUT）会把整条跳转插到 OUTPUT 链首，
+# 本模块的 443 REDIRECT 就永远轮不到。这里把外部跳转降到最后，只改顺序。
+ipt_foreign_demote && log "链序：外部跳转已降到本模块规则之后"
 
 if type cover_rules_sync >/dev/null 2>&1; then
   cover_rules_sync force
+  type ghrp_out_sync >/dev/null 2>&1 && ghrp_out_sync
   log "iptables: $(cover_rules_status 2>/dev/null)（插在 uid0 放行之后）"
+  [ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _t_ru )) "规则对账"
 else
   log "ERROR lib/cover.sh 未载入，规则无法对账"
 fi
 
-# v1.4.3：补上 hosts 里不在 GH_COVER 的 GitHub IP（/32 动态规则）
+# 解析纠正：本机系统 DNS 对 github.com 返回被污染地址，靠 IP 规则救不了。
+# 这一层只把 GitHub 域名指到当场探测通过的官方 IP，放后台跑——单轮要串行探几十次，
+# 不能卡在启动路径上。旧版本挂上去的 hosts 覆盖由 resolve.sh 自己处理（渲染前先 umount）。
+if [ -f "$MODDIR/resolve.sh" ]; then
+  . "$MODDIR/resolve.sh"
+  ( sh "$MODDIR/resolve.sh" sync ) >> "$LOG" 2>&1 &
+fi
+
+# v1.4.3：补上不在 GH_COVER 的 GitHub IP（/32 动态规则）
 if [ -f "$MODDIR/hosts-conf.sh" ]; then
   . "$MODDIR/hosts-conf.sh"
   # v3.3.6：先清测速残留规则，再同步动态网段——残留会排在 uid0 之前，root 出站被拽进代理
@@ -144,9 +218,9 @@ if [ -f "$MODDIR/hosts-conf.sh" ]; then
   # 重启/异常中断时 kernel 规则会跨进程存活，旧逻辑只按 DYNSTATE 删，孤儿会一直堆（实测 33 条 vs 应有 24 条）。
   _keep=$(printf '%s\n' $GH_COVER; cat /data/adb/ghsni/dyn 2>/dev/null)
   # v3.5.1：GH_COVER 是多行字符串，必须单行化再给 awk（裸换行会让 awk 报 newline in string，
-  # 归属判定恒假 → 落在云端网段里的钉定 /32 被误当孤儿删掉）
+  # 归属判定恒假 → 落在云端网段里的动态 /32 被误当孤儿删掉）
   _cfl=$(cidr_flat 2>/dev/null || printf '%s\n' $GH_COVER | tr '\n' ' ')
-  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -v -- '--comment ghsni-dyn' | grep -v -- '--comment ghsni-race' | while read -r _ol; do
+  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -v -- '--comment ghsni-dyn' | grep -v -- '--comment ghsni-race' | grep -v -- '--comment ghsni-pages' | while read -r _ol; do
     _od=$(printf '%s\n' "$_ol" | sed -n 's/.*-d \([0-9][0-9.]*\/[0-9]*\) .*/\1/p')
     [ -n "$_od" ] || continue
     printf '%s\n' "$_keep" | grep -qxF "$_od" && continue
@@ -176,13 +250,13 @@ if [ -f "$MODDIR/hosts-conf.sh" ]; then
       || iptables -I OUTPUT 1 -p udp -d "$_ip/32" --dport 443 -m comment --comment ghsni-quic-dyn \
            -j REJECT --reject-with icmp-port-unreachable 2>/dev/null
   done
-  # v3.5.4：最后统一对账一次——运行期钉定的 /32（Fastly 151.101.x 这类）走的是
+  # v3.5.4：最后统一对账一次——运行期补的 /32（Fastly 151.101.x 这类）走的是
   # pb_ensure_route 的无注释路径，云端网段和动态名单两处都不认，QUIC 会漏（C05 实测漏 1 条）。
   # pb_quic_reconcile 以 nat 443 实际目标为唯一来源补齐，并清掉目标已消失的孤儿。
   if type pb_quic_reconcile >/dev/null 2>&1; then
     _qrec=$(pb_quic_reconcile 2>/dev/null)
     case "$_qrec" in ''|*[!0-9]*) _qrec=0 ;; esac
-    [ "$_qrec" -gt 0 ] && log "iptables: 补 $_qrec 个钉定 /32 的 QUIC 拦截"
+    [ "$_qrec" -gt 0 ] && log "iptables: 补 $_qrec 个动态 /32 的 QUIC 拦截"
   fi
 fi
 
@@ -190,13 +264,12 @@ fi
 # 所以这里要再对账一次（force，跳过上面的快路径）。三族规则的实现只有 lib/cover.sh 一份。
 if type cover_rules_sync >/dev/null 2>&1; then
   cover_rules_sync force
+  type ghrp_out_sync >/dev/null 2>&1 && ghrp_out_sync
   log "iptables: 动态项并入后 $(cover_rules_status 2>/dev/null)"
+  if type pages_rules_sync >/dev/null 2>&1; then pages_rules_sync; fi
 fi
 
-# 后台写 DNS 钉定（只走 hosts，不碰任何其他模块）
-sh "$MODDIR/dns-sync.sh" >> "$LOG" 2>&1 &
-
-# 开机同步 GitHub加速表（超过 GHACC_MAX_AGE 才拉，未同步过则立刻拉）
+# 后台同步 GitHub 加速表（超过 GHACC_MAX_AGE 才拉，未同步过则立刻拉）
 if [ "${GHACC:-1}" = "1" ] && [ -f "$MODDIR/gh520.sh" ]; then
   sh "$MODDIR/gh520.sh" maybe >/dev/null 2>> "$LOG" &
 fi
@@ -205,7 +278,7 @@ fi
 # v3.2.6：拉起前先按「本模块路径」清掉还活着的旧哨兵，保证全局只有一个实例。
 # 原来只是 `sh sentinel.sh &`：重启脚本、热加载、手工 sh service.sh 叠加时，
 # 旧实例仍在跑，新实例又被拉起，实测同刻有两个（pid 2588 与 6671），
-# 表现为 pidfile 与实际不符、日志双写、两套判定并发改钉定。
+# 表现为 pidfile 与实际不符、日志双写、两套判定并发改规则。
 # 只认 /data/adb/modules/github-sni-bypass/sentinel.sh 这一个路径，
 # 不动隔壁 agh-coexist 的同名脚本。
 if [ -z "$GHSNI_NO_SENTINEL" ]; then
@@ -219,50 +292,10 @@ if [ -z "$GHSNI_NO_SENTINEL" ]; then
   log "sentinel spawned"
 fi
 
-# v3.1.0：开机钉定自愈。hosts 里的内容段钉定是持久化的，重启后那个 IP 可能已经死了
-# （实测 avatars / objects 钉在 185.199.109.133 时直连与代理全 000，而 108.154 / 111.154 都 200），
-# 而哨兵的资源域快检要等一个巡检周期。这里在代理与规则就绪后复验四个内容域，
-# 只对确实不通的域走单域重选。串行执行：重选要写 hosts，并发会争同一把写锁（实测两路并发时
-# avatars 选中了可用 IP 却没写进去）。全程后台，不拖慢启动。
-if [ -z "$GHSNI_NO_SENTINEL" ]; then
-  (
-    sleep 5
-    for _cd in raw.githubusercontent.com avatars.githubusercontent.com objects.githubusercontent.com release-assets.githubusercontent.com; do
-      _ci=$(pr_get_fixed "$_cd")
-      [ -z "$_ci" ] && continue
-      _cc=$(su 2000 -c "curl -s -o /dev/null -m 4 -w '%{http_code}' https://$_cd/" 2>/dev/null)
-      case "$_cc" in 2*|3*|4*) continue ;; esac
-      pb_logf start "开机自愈：$_cd 钉定 $_ci 不通（${_cc:-000}），单域重选"
-      sh "$MODDIR/rotate.sh" reprobe "$_cd" >> "$LOG" 2>&1
-    done
-  ) &
-fi
-
-# v3.4.0：钉定看门狗。哨兵的钉定校验把主站按「旁路」跳过、520 定向校验又要等一次同步，
-# 实测出现「github.com 钉定 IP 已整段不可达、主机名全 000 却没人换」的长窗口。
-# 看门狗用 TCP 建连（最便宜）30 秒巡检一遍钉定域，连续 2 次建不上就立刻单域重选。
-if [ -z "$GHSNI_NO_SENTINEL" ] && [ "${ST_PINWATCH:-1}" = "1" ] && [ -f "$MODDIR/pinwatch.sh" ]; then
-  # v3.4.8：旧实例识别按「同名脚本 + 工作目录属于本模块」判定。
-  # 原来只匹配绝对路径，历史上用 `cd $MODDIR; sh ./pinwatch.sh` 拉起的实例 argv 是相对路径，
-  # 于是判「没有旧实例」→ 每次启动都多拉一份（检测 B07 实测实例数对不上）。
-  _oldpw=""
-  for _pp in $(ps -A -o PID,ARGS 2>/dev/null | grep 'pinwatch\.sh' | grep -v grep | awk -v me="$$" '$1 != me {print $1}'); do
-    [ "$_pp" = "$$" ] && continue
-    _pcwd=$(readlink "/proc/$_pp/cwd" 2>/dev/null)
-    case "$_pcwd" in "$MODDIR"|"$MODDIR"/*) _oldpw="$_oldpw $_pp" ;; esac
-  done
-  if [ -n "$_oldpw" ]; then
-    for _p in $_oldpw; do kill -9 "$_p" 2>/dev/null; done
-    log "清理旧看门狗：$(echo $_oldpw | tr '\n' ' ')"
-  fi
-  ( cd "$MODDIR" && exec sh "$MODDIR/pinwatch.sh" ) >> "$LOG" 2>&1 &
-  log "pinwatch spawned"
-fi
-
 # v3.3.9：启动预热。ciadpi 的 -A 结果按 IP 缓存（-u 3600），但缓存冷启动是空的：
-# 用户第一次访问某个钉定 IP 时，ciadpi 才现场试参，静默丢弃要等满 -T 秒，
+# 用户第一次访问某个目标 IP 时，ciadpi 才现场试参，静默丢弃要等满 -T 秒，
 # 用户看到的就是「点开发布页先转半天」。这里在规则就绪后逐域打一发，
-# 把每个钉定 IP 的可用参数提前探出来写进缓存，之后用户点击直接命中。
+# 把每个目标 IP 的可用参数提前探出来写进缓存，之后用户点击直接命中。
 # 顺序执行（并发会让 ciadpi 同时试参，反而互相拖慢），全程后台，不影响启动。
 if [ "${ST_WARMUP:-1}" = "1" ] && [ -z "$GHSNI_NO_SENTINEL" ]; then
   (
@@ -284,4 +317,5 @@ if [ "${ST_WARMUP:-1}" = "1" ] && [ -z "$GHSNI_NO_SENTINEL" ]; then
     printf '%s %s\n' "$(date +%s 2>/dev/null)" "$_wu_ok" > /data/adb/ghsni/warm.stamp 2>/dev/null
   ) &
 fi
-
+[ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _SVC_BOOT0 )) "启动全程（到 svc.end）"
+date +%s > "$RUNDIR/svc.end" 2>/dev/null

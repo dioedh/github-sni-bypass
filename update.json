@@ -1,6 +1,8 @@
 {
-  "version": "v3.7.0",
-  "versionCode": 140,
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v3.7.0/github-sni-bypass-v3.7.0.zip",
-  "changelog": "v3.7.0：运行期状态收进 /data/adb/ghsni/ 一个目录——原来 53 个状态文件散在 /data/adb 根、另有 5 个散在 /data/local/tmp，清理只能靠一长串 rm 列表；现在文件名去掉冗余前缀（pins/hosts/dyn/log/lfail.<域>…），/data/adb 下只剩模块目录与它，卸载与 clean.sh 只删目录。老设备首次启动自动迁移，钉定与缓存全部保留。同时补上两处垃圾源：pinwatch 工作目录被 SIGKILL 强杀后无人回收、direct_recheck 的重测打点按 IP 无上限累积，改由 state_gc 回收（进程不在即删、打点超 24 小时或 IP 已不在放行名单即删）。看门狗单实例判断从「/proc 存在」改为校验命令行，修僵尸进程占位导致看门狗静默不启动；哨兵新增看门狗保活。\nv3.6.8：新增线路级台账。同一域连续 3 轮重选都挑不出可用候选时判线路级封锁，撤掉该域钉定交回 DNS，并在有效期内不再触发重选，不再在死 IP 之间空转。\nv3.6.7：nat 443 / QUIC / MSS 三族规则收进唯一实现对账，只补缺只删失效，网段刷新当场生效，不再出现「网段已更新、规则还是旧的」。\nv3.6.6：修错钉 IP 的两个根因——api 重选分流到独立候选表且只认 200，直连判活改用域名语义校验的真实 URL，不再把 Pages 的 404 当成直连可用。\nv3.6.5：页面 CGI 改名 run.cgi，规避装机脚本删注释行连 shebang 一起删、导致页面 404 的问题。"
+  "version": "v4.3.4",
+  "versionCode": 202,
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v4.3.4/github-sni-bypass-v4.3.4.zip",
+  "sha256": "1c4ccc3a21c85db15868f5a55d39585173a42be3ef3609ed8a8de7e8f8747b49",
+  "zipSize": 3056279,
+  "changelog": "v4.3.4：track 组并入解析轮（补 education，alive 已在内），走「加速表取 IP → 实测 → 写真实 IP」直连通路，不进反代、不占证书；选路改为两级，表与直连都通时按表来，但表须达到 max(10KB/s, 本轮最快者 1/4)，不达标这一轮只用直连，表是唯一探通者时仍用它；明确排除 pipelines（微软共享段，/32 会连带劫持同段其它流量）。\nv4.3.3：受管名单 23→20，撤 alive、education、pipelines 三个收益倒挂项，保留 pkg-containers、github-registry-files、render；无代码改动。\nv4.3.2：受管名单 17→23，补 6 个一直不在管的 GitHub 自身入口。"
 }

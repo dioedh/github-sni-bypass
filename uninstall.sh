@@ -1,7 +1,9 @@
 #!/system/bin/sh
-# 卸载时撤干净：停进程、停哨兵、删 iptables 规则、解除 hosts 钉定
-MODDIR=${0%/*}
-[ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
+# 卸载时撤干净：停进程、停哨兵、删 iptables 规则、解除 hosts 绑定
+# 绝对化：用相对路径启动（cd 到模块目录后 sh ./service.sh）时 "${0%/*}" 是 "."，
+# 会让「按模块路径找进程」这类判断全部失效——实测哨兵被数成 0 个、重复实例清不掉。
+[ -n "$MODDIR" ] || MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+[ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 CIPORT=${CIPORT:-1081}
 
@@ -52,6 +54,14 @@ iptables -S OUTPUT 2>/dev/null | grep -- 'ghsni-quic' | while read -r line; do
   iptables -D "$@" 2>/dev/null
 done
 
+# v4.2.8：撤掉 Pages 接管规则（ghsni-pages），否则卸载后 Pages 段仍被指到 127.0.0.1:443
+# v4.2.8：撤掉反代出站的 uid 分流规则（按 uid 匹配，与本模块 443 枚举规则无关）
+while iptables -t nat -D OUTPUT -m owner --uid-owner "${GHRP_UID:-2000}" -p tcp -m tcp --dport 443 -j REDIRECT --to-ports "${CIPORT:-1081}" 2>/dev/null; do :; done
+iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--comment ghsni-pages' | while read -r line; do
+  set -- $line
+  shift
+  iptables -t nat -D "$@" 2>/dev/null
+done
 # v3.4.5：撤掉直连放行规则（ghsni-direct），否则卸载后这些 IP 仍然不做分片
 iptables -t nat -S OUTPUT 2>/dev/null | grep -- 'ghsni-direct' | while read -r line; do
   set -- $line
@@ -59,26 +69,15 @@ iptables -t nat -S OUTPUT 2>/dev/null | grep -- 'ghsni-direct' | while read -r l
   iptables -t nat -D "$@" 2>/dev/null
 done
 
-# v3.4.0：停钉定看门狗，并清掉它的失败计数/冷却状态，避免重装后沿用旧判定
-if [ -f /data/local/tmp/pinwatch.pid ]; then
-  kill -9 "$(cat /data/local/tmp/pinwatch.pid)" 2>/dev/null
-  rm -f /data/local/tmp/pinwatch.pid
-fi
-for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/github-sni-bypass\/pinwatch\.sh/ && !/awk/ {print $1}'); do
-  kill -9 "$p" 2>/dev/null
-done
-rm -f /data/adb/ghsni/pwfail-* /data/adb/ghsni/pwcool-* /data/adb/ghsni/dretest-*
-
-# hosts 钉定：先解除 bind，再清生成的文件（不清的话下次装会以旧状态为准）
+# hosts 绑定：先解除 bind，再清生成的文件（不清的话下次装会以旧状态为准）
 # 只卸「绑的是我们自己的文件」那一层，别误卸系统自带的 /system/etc/hosts 挂载点
 a=$(stat -c '%d:%i' /system/etc/hosts 2>/dev/null)
-b=$(stat -c '%d:%i' /data/adb/ghsni/hosts 2>/dev/null)
+b=$(stat -c '%d:%i' /data/adb/ghsni/rs-hosts 2>/dev/null)
 if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
   umount /system/etc/hosts 2>/dev/null
 fi
 # v3.7.0：运行期状态全在 /data/adb/ghsni/ 一个目录里，整目录删掉就干净了。
-# 以前是一长串 rm 列表（v1.6.5 加 desync/mss-val、v3.3.6 补 log 轮转、v3.6.8 补 linedead），
-# 每次新增状态文件都要记得来改这里，漏一次就留渣。现在没有这个维护点。
+# 以前是一长串 rm 列表，每次新增状态文件都要记得来改这里，漏一次就留渣。现在没有这个维护点。
 rm -rf /data/adb/ghsni
 # 旧布局（≤v3.6.8）散在 /data/adb 根与 /data/local/tmp 的残留，一并清掉
 rm -f /data/adb/ghsni-* /data/adb/ghsni.log /data/adb/ghsni.log.[0-9]*

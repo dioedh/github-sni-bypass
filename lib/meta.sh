@@ -8,12 +8,12 @@
 #      常态返回 403 rate limit exceeded；而 RIPE 的 AS36459 前缀只覆盖
 #      140.82/143.55/192.30，缺 20.x 与 185.199.x（Fastly/Microsoft 承载）。
 #      所以按「最准 → 够用 → 本地」三级取，任一可用即落盘。
-#   3. 取不到远端也必须有覆盖：本地派生把已有钉定 IP / hosts / 动态表
+#   3. 取不到远端也必须有覆盖：本地派生把已有加速表 IP / hosts / 动态表
 #      折算成 /24，不联网、不需要任何外部服务，保证 GH_COVER 非空。
 #   4. 落盘是「合并」而不是「覆盖」：GitHub 极少回收网段，
 #      并集能避免某次拿到不完整列表就把覆盖缩水。
 #   5. 三级全失败才退化为上次缓存（标 stale）；连缓存都没有才为 none。
-#      none 是合法状态：退化为只按钉定 IP 逐条 /32 覆盖。
+#      none 是合法状态：退化为只按加速表 IP 逐条 /32 覆盖。
 
 META_DIR=${META_DIR:-${GHSD:-${STATE_DIR:-/data/adb/ghsni}}}
 META_FILE=${META_FILE:-$META_DIR/meta.cidrs}   # 归一化：每行一个 CIDR
@@ -173,7 +173,7 @@ meta_load() {
   GH_META_AGE=$_ma
   export GH_COVER GH_META_SRC GH_META_AGE
   # v3.6.7：覆盖变了就必须当场对账规则。原先只算 GH_COVER 不管规则，
-  # 短命令脚本（action / rotate / dns-sync）刷新完缓存就退出，service.sh 里的
+  # 短命令脚本（action / gh520）刷新完缓存就退出，service.sh 里的
   # 三族规则还是启动时那套 —— 实测缓存涨到 43 段、nat 仍 37 段、MSS 38 条，
   # 新网段等于裸连。cover_rules_sync 自带快路径（覆盖未变且规则数够就返回）。
   if type cover_rules_sync >/dev/null 2>&1; then
@@ -191,7 +191,7 @@ meta_status() {
     ripe)   _mh="云端网段 ${_mv} 条（RIPE ASN 前缀，${_mh_age} 小时前）" ;;
     derive) _mh="本地派生网段 ${_mv} 条（远端不可达，按在用 IP 折算 /24）" ;;
     stale)  _mh="网段 ${_mv} 条，已过期 ${_mh_age} 小时（刷新失败，继续用旧值）" ;;
-    *)      _mh="无云端网段（仅按钉定 IP 逐条覆盖）" ;;
+    *)      _mh="无云端网段（仅按加速表 IP 逐条覆盖）" ;;
   esac
   echo "$_mh"
 }

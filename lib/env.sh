@@ -1,31 +1,30 @@
 #!/system/bin/sh
 # lib/env.sh —— 所有入口脚本的唯一引导点
 #
-# 重构前每个脚本各写一遍 MODDIR 探测 + config 载入，口径已经漂移过
-# （pinwatch 少了 MODDIR 回退、rotate 多一层判断）。现在只留这一处。
+# 重构前每个脚本各写一遍 MODDIR 探测 + config 载入，口径已经漂移过。
+# 现在只留这一处。
 # 载入顺序固定：路径 → 配置 → 探测层 → 规则层 → 自更新层。
 #
 # v3.6.7 调整顺序的原因：meta_load 会刷新云端网段，刷新后必须当场把规则对上
 # （否则新网段既不接管 443 也不做 MSS）。对账函数在 lib/cover.sh，
 # 所以 cover.sh 必须在 meta.sh 之前载入；cover.sh 又依赖 probe.sh 的锚点。
 
-[ -n "$MODDIR" ] || MODDIR=${0%/*}
-[ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
+[ -n "$MODDIR" ] || # 绝对化：用相对路径启动（cd 到模块目录后 sh ./service.sh）时 "${0%/*}" 是 "."，
+# 会让「按模块路径找进程」这类判断全部失效——实测哨兵被数成 0 个、重复实例清不掉。
+MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+[ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
 
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 
 # 状态层（最底层）：运行期状态唯一目录 + 旧布局迁移 + 死垃圾回收。
-# 必须排在 line.sh 之前——line.sh 的状态路径直接落在 STATE_DIR 下。
 # 也会顺带把 /data/local/tmp 与 /data/adb 根下旧布局的残留搬进来，所以这一步必须
 # 在任何脚本读状态之前跑。
 [ -f "$MODDIR/lib/state.sh" ] && . "$MODDIR/lib/state.sh" && state_migrate
 
-# 线路级不可达台账，rotate / pinwatch 共用，只定义函数不动作
-[ -f "$MODDIR/lib/line.sh" ] && . "$MODDIR/lib/line.sh"
-
 # 探测层与规则层都只定义函数、不执行动作，先载入不会产生副作用
 [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 [ -f "$MODDIR/lib/cover.sh" ] && . "$MODDIR/lib/cover.sh"
+[ -f "$MODDIR/lib/hint.sh" ] && . "$MODDIR/lib/hint.sh"
 
 # 自更新层：算出 GH_COVER / GH_META_SRC / GH_META_AGE，并在覆盖变化时对账规则
 [ -f "$MODDIR/lib/meta.sh" ] && . "$MODDIR/lib/meta.sh" && meta_load

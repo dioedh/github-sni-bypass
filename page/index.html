@@ -17,7 +17,7 @@
     background: #161b22; border: 1px solid #30363d; border-radius: 14px;
   }
   h1 { margin: 0; font-size: 17px; letter-spacing: .3px; }
-  .ver { margin: 5px 0 14px; font-size: 12px; color: #8b949e; }
+  .ver { margin: 5px 0 4px; font-size: 12px; color: #8b949e; }
   .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .item { padding: 9px 11px; background: #0d1117; border: 1px solid #21262d; border-radius: 9px; }
   .item span { display: block; font-size: 11px; color: #8b949e; margin-bottom: 3px; }
@@ -25,8 +25,9 @@
   .item b.ok { color: #3fb950; }
   .item b.bad { color: #f85149; }
   .item b.warn { color: #d29922; }
+  .item b.sm { font-size: 13px; }
   .sec { margin: 16px 0 8px; font-size: 12px; color: #8b949e; }
-  .probe { display: flex; flex-direction: column; gap: 6px; }
+  .list { display: flex; flex-direction: column; gap: 6px; }
   .row {
     display: flex; align-items: center; justify-content: space-between;
     padding: 9px 11px; background: #0d1117; border: 1px solid #21262d; border-radius: 9px; font-size: 13px;
@@ -35,6 +36,7 @@
   .row .r { font-variant-numeric: tabular-nums; color: #8b949e; padding-left: 10px; flex: none; }
   .row .r.ok { color: #3fb950; }
   .row .r.bad { color: #f85149; }
+  .row .r.warn { color: #d29922; }
   button {
     display: block; width: 100%; margin-top: 14px; padding: 13px;
     font-size: 15px; font-weight: 600; color: #fff;
@@ -60,27 +62,37 @@
   <h1>GitHub SNI Bypass</h1>
   <div class="ver" id="ver">读取中…</div>
 
+  <div class="sec">服务与规则</div>
   <div class="grid">
     <div class="item"><span>代理进程</span><b id="pid">—</b></div>
-    <div class="item"><span>哨兵</span><b id="st">—</b></div>
-    <div class="item"><span>443 规则</span><b id="rules">—</b></div>
-    <div class="item"><span>hosts 行数</span><b id="hosts">—</b></div>
-    <div class="item"><span>候选游标</span><b id="pool">—</b></div>
-    <div class="item"><span>候选池</span><b id="pooln">—</b></div>
-    <div class="item"><span>加速表源</span><b id="upsrc">—</b></div>
-<div class="item"><span>网段来源</span><b id="mseg">—</b></div>
-    <div class="item"><span>表年龄</span><b id="upage">—</b></div>
+    <div class="item"><span>哨兵（单实例）</span><b id="st">—</b></div>
+    <div class="item"><span>监听 1081</span><b id="listen">—</b></div>
+    <div class="item"><span>443 重定向规则</span><b id="rules">—</b></div>
+    <div class="item"><span>QUIC 拦截</span><b id="quic">—</b></div>
     <div class="item"><span>分流模式</span><b id="fb">—</b></div>
-    <div class="item"><span>域名分组 A/B/C/X</span><b id="gdom">—</b></div>
-    <div class="item"><span>SNI 拦截组</span><b id="gbk">—</b></div>
-    <div class="item"><span>C 组失败</span><b id="gcs">—</b></div>
   </div>
 
-  <div class="sec">四域连通（A 核心 / B 资产 / C 静态，uid 2000 走模块代理）</div>
-  <div class="probe" id="probe"></div>
+  <div class="sec">解析与选路</div>
+  <div class="list">
+    <div class="row"><div class="h">解析纠正</div><div class="r" id="rs">—</div></div>
+    <div class="row"><div class="h">加速表</div><div class="r" id="acc">—</div></div>
+    <div class="row"><div class="h">云端网段</div><div class="r" id="mseg">—</div></div>
+    <div class="row"><div class="h">动态 /32</div><div class="r" id="dyn">—</div></div>
+    <div class="row"><div class="h">探测分组 A/B/C/X</div><div class="r" id="gdom">—</div></div>
+    <div class="row"><div class="h">按 SNI 拦截（走 API 替代）</div><div class="r" id="gbk">—</div></div>
+  </div>
 
-  <div class="sec">状态表条目（18 张，单位：条）</div>
-  <div class="probe" id="tables"></div>
+  <div class="sec">传输规避</div>
+  <div class="list">
+    <div class="row"><div class="h">TLS 分片（当前切法）</div><div class="r" id="desync">—</div></div>
+    <div class="row"><div class="h">MSS clamp</div><div class="r" id="mss">—</div></div>
+  </div>
+
+  <div class="sec">四域连通（uid 2000 走模块代理）</div>
+  <div class="list" id="probe"></div>
+
+  <div class="sec">状态表条目（单位：条）</div>
+  <div class="list" id="tables"></div>
 
   <div class="btns">
     <button id="btn">刷新</button>
@@ -93,201 +105,18 @@
 </div>
 
 <script>
-// KsuWebUI 的 exec 环境 PATH 可能为空，必须先补全，否则 sed/pidof/grep/iptables 全部找不到
-var PRE = 'export PATH=/system/bin:/system/xbin:/system/sbin:/sbin:/data/adb/magisk:/data/adb/magisk/busybox:$PATH; ';
-
-// 实测：exec(cmd) 同步返回的字符串只有输出的最后一行，所以必须把结果压成单行、用 ; 分隔
-var CMD_STATE = PRE + [
-  'MOD=/data/adb/modules/github-sni-bypass',
-  '. "$MOD/config.conf" 2>/dev/null',
-  'gc=$(echo "$DOM_CORE" | wc -w); ga=$(echo "$DOM_ASSET" | wc -w); gs=$(echo "$DOM_STATIC" | wc -w); gt=$(echo "$DOM_TRACK" | wc -w); gb=$(echo "$DOM_BLOCKED" | wc -w)',
-  'v=$(sed -n "s/^version=//p" "$MOD/module.prop" 2>/dev/null | head -n1)',
-  'c=$(sed -n "s/^versionCode=//p" "$MOD/module.prop" 2>/dev/null | head -n1)',
-  'p=$(pidof ciadpi 2>/dev/null)',
-  's=$(cat /data/adb/ghsni/st.pid 2>/dev/null)',
-  'r=$(iptables -t nat -S OUTPUT 2>/dev/null | grep 443 | grep -c dport)',
-  'h=$(grep -c . /system/etc/hosts 2>/dev/null)',
-  'po=$(cat /data/adb/ghsni/pool-idx 2>/dev/null)',
-  'pn=$(grep -c . /data/adb/ghsni/pool 2>/dev/null)',
-  'up=$(cat /data/adb/ghsni/acc-src 2>/dev/null)',
-  'case "$up" in *源合并*) us=merged ;; *gitlab*) us=gitlab ;; *hellogithub*) us=hellogithub ;; "") us=none ;; *) us=other ;; esac',
-  'a=$(cat /data/adb/ghsni/acc-stamp 2>/dev/null)',
-  'ua=-',
-  'if [ -n "$a" ]; then ua=$(( ( $(date +%s) - a ) / 60 )); fi',
-  'fb=$(cat /data/adb/ghsni/fb 2>/dev/null); [ -z "$fb" ] && fb=proxy',
-  'echo "VER=$v;CODE=$c;PID=$p;ST=$s;RULES=$r;HOSTS=$h;POOL=$po;POOLN=$pn;UPSRC=$us;UPAGE=$ua;FB=$fb;GC=$gc;GA=$ga;GS=$gs;GT=$gt;GB=$gb"'
-].join('\n');
-
-// 状态表清点：18 张表逐项统计行数。单次 exec 同步返回只取最后一行，所以全部压成 "名=N;" 一串
-var CMD_TABLES = PRE + [
-  'D=/data/adb/ghsni',
-  'o=""',
-  'add(){ if [ -e "$2" ]; then c=$(grep -c . "$2" 2>/dev/null); else c=-; fi; o="$o$1=$c;"; }',
-  'add 钉定表 $D/pins',
-  'add 加速表 $D/acc',
-  'add 加速表坏IP $D/acc-bad',
-  'add 加速表源 $D/acc-src',
-  'add 加速表时间 $D/acc-stamp',
-  'add hosts副本 $D/hosts',
-  'add 候选池 $D/pool',
-  'add 候选评分 $D/pool-score',
-  'add 候选坏名单 $D/pool-bad',
-  'add 候选游标 $D/pool-idx',
-  'add 失败窗口 $D/pinwin',
-  'add 主站窗口 $D/gh-win',
-  'add 动态规则 $D/dyn',
-  'add 探测缓存 $D/probe',
-  'add 切法状态 $D/desync',
-  'add MSS值 $D/mss-val',
-  'add 上次发现 $D/disc-at',
-  'add 推广开关 $D/promo',
-  'echo "$o"'
-].join('\n');
-
-// 四域并发探测：单次 exec 是同步阻塞的，串行最坏要 4×超时，改后台并发 + wait
-var CMD_PROBE = PRE + [
-  'D=/data/local/tmp',
-  'rm -f $D/ghp_*',
-  'i=0',
-  'for h in github.com raw.githubusercontent.com api.github.com avatars.githubusercontent.com; do',
-  '  i=$((i+1))',
-  '  ( su 2000 -c "curl -s -o /dev/null -w \\"P=$h|%{http_code} %{time_total}\\n\\" --max-time 6 https://$h/" > $D/ghp_$i 2>/dev/null ) &',
-  'done',
-  'wait',
-  'R=$(cat $D/ghp_1 $D/ghp_2 $D/ghp_3 $D/ghp_4 2>/dev/null | tr "\\n" ";")',
-  'rm -f $D/ghp_*',
-  'echo "$R"'
-].join('\n');
-
 var LABEL = {
-  'github.com': 'github.com（A 核心）',
+  'github.com': 'github.com（A 控制面）',
   'raw.githubusercontent.com': 'raw（B 资产）',
-  'api.github.com': 'api（A 核心）',
+  'api.github.com': 'api（A 控制面）',
   'avatars.githubusercontent.com': 'avatars（C 静态）'
 };
 
-function normalize(r) {
-  if (r === null || r === undefined) return { errno: -1, stdout: '', stderr: '' };
-  if (typeof r === 'string') return { errno: 0, stdout: r, stderr: '' };
-  var e = r.errno;
-  if (e === undefined) e = r.code;
-  if (e === undefined) e = 0;
-  return {
-    errno: e,
-    stdout: r.stdout || r.out || '',
-    stderr: r.stderr || r.err || ''
-  };
-}
-
-// 原始探测：把 exec 的真实实现和返回值原文打出来
-function rawProbe() {
-  var out = [];
-  var k = window.ksu;
-  if (!k) return 'no ksu';
-  try { out.push('[exec.src] ' + String(k.exec).replace(/\s+/g, ' ').slice(0, 600)); }
-  catch (e) { out.push('[exec.src] throw ' + e); }
-  try { out.push('[spawn.src] ' + String(k.spawn).replace(/\s+/g, ' ').slice(0, 400)); }
-  catch (e) { out.push('[spawn.src] ' + e); }
-  try {
-    var r1 = k.exec('echo __P__');
-    out.push('[exec("echo __P__")] typeof=' + typeof r1 + ' value=' + String(r1).slice(0, 300));
-  } catch (e) { out.push('[exec("echo __P__")] throw ' + e); }
-  try {
-    var r2 = k.exec('echo __P__', {});
-    out.push('[exec("echo __P__",{})] typeof=' + typeof r2 + ' value=' + String(r2).slice(0, 300));
-  } catch (e) { out.push('[exec(cmd,{})] throw ' + e); }
-  try {
-    var mi = k.moduleInfo();
-    out.push('[moduleInfo()] typeof=' + typeof mi + ' value=' + String(mi).slice(0, 200));
-  } catch (e) { out.push('[moduleInfo()] throw ' + e); }
-  return out.join('\n');
-}
-
-// 多策略：不知道这个 app 的真实签名，就按 3参/2参/1参 依次试。
-// 命令都是只读的（读状态、curl GET），重复执行无副作用。
-var execTried = [];
-
-function execShell(cmd) {
-  return new Promise(function (resolve, reject) {
-    var k = window.ksu;
-    if (!k || typeof k.exec !== 'function') {
-      reject(new Error('NO_KSU：页面没拿到 ksu 对象，可能不是通过 KSU WebUI 打开的'));
-      return;
-    }
-    execTried = [];
-
-    function cb(a, b, c) {
-      // 兼容 cb(errno, stdout, stderr) 与 cb({errno,stdout,stderr})
-      if (a && typeof a === 'object') finish(normalize(a));
-      else finish(normalize({ errno: a, stdout: b, stderr: c }));
-    }
-
-    var settled = false;
-    var timer = null;
-    function finish(v) {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolve(v);
-    }
-    function giveUp(e) {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      reject(e);
-    }
-
-    var strategies = [
-      function () { return k.exec(cmd); },
-      function () { return k.exec(cmd, JSON.stringify({}), cb); },
-      function () { return k.exec(cmd, {}, cb); },
-      function () { return k.exec(cmd, cb); }
-    ];
-
-    function tryNext(i) {
-      if (settled) return;
-      if (i >= strategies.length) {
-        giveUp(new Error('EXEC_TIMEOUT：4 种调用方式都没返回也没回调\n已试：' + execTried.join(' → ')));
-        return;
-      }
-      var tag = ['exec(cmd)', 'exec(cmd,json,cb)', 'exec(cmd,obj,cb)', 'exec(cmd,cb)'][i];
-      var ret;
-      try {
-        ret = strategies[i]();
-      } catch (e) {
-        execTried.push(tag + '=抛错(' + (e && e.message ? e.message : e) + ')');
-        tryNext(i + 1);
-        return;
-      }
-
-      if (ret && typeof ret.then === 'function') {
-        execTried.push(tag + '=Promise');
-        ret.then(finish, giveUp);
-        return;
-      }
-      if (ret && typeof ret === 'object' && (ret.stdout !== undefined || ret.errno !== undefined || ret.out !== undefined)) {
-        execTried.push(tag + '=同步对象');
-        finish(normalize(ret));
-        return;
-      }
-      if (typeof ret === 'string') {
-        // 有些实现直接返回 stdout 文本，交给上层用 VER= 校验真伪
-        execTried.push(tag + '=string(' + ret.length + ')');
-        finish({ errno: 0, stdout: ret, stderr: '' });
-        return;
-      }
-      execTried.push(tag + '=' + (ret === null ? 'null' : typeof ret));
-      timer = setTimeout(function () { tryNext(i + 1); }, 800);
-    }
-
-    tryNext(0);
-  });
-}
-
-// v3.5.3：浏览器直开版。页面不再依赖 KSU WebUI 桥，改为本机 httpd 的白名单 CGI。
-// 只放行 state/probe/tables/fb 四类操作，CGI 侧拒绝任何其它命令，不开放任意 root 执行。
+// 唯一入口：模块「操作」→ action.sh 起本机 httpd → 浏览器打开本页。
+// 页面只跟 /cgi-bin/run.cgi 的白名单 op 打交道，不依赖任何 WebUI 桥。
+// 只放行 state/probe/tables/fb，CGI 侧拒绝其它命令，不开放任意 root 执行面。
 async function execOp(op, arg) {
-  execTried = ['http:' + op + (arg ? '/' + arg : '')];
+  execOp.last = op;
   var url = '/cgi-bin/run.cgi?op=' + encodeURIComponent(op) + (arg ? '&arg=' + encodeURIComponent(arg) : '');
   var res = await fetch(url, { cache: 'no-store' });
   if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -298,7 +127,7 @@ async function execOp(op, arg) {
   return { errno: 0, stdout: txt, stderr: '' };
 }
 
-// 心跳：页面开着就每 30 秒续一次，关掉页面后服务端 10 分钟内自毁，不留常驻进程
+// 心跳：页面开着就每 30 秒续一次，关掉后服务端 10 分钟内自毁，不留常驻进程
 (function () {
   function beat() { try { fetch('/cgi-bin/run.cgi?op=ping', { cache: 'no-store' }); } catch (e) {} }
   beat();
@@ -317,6 +146,7 @@ function kv(out) {
 
 function setText(id, text, state) {
   var el = document.getElementById(id);
+  if (!el) return;
   el.textContent = text;
   el.className = state || '';
 }
@@ -325,15 +155,16 @@ var lastDiag = '';
 
 function fillDiag(extra) {
   var parts = [];
-  parts.push('ksu=' + (typeof window.ksu));
-  if (window.ksu) {
-    try { parts.push('keys=' + Object.keys(window.ksu).join(',')); } catch (e) {}
-    if (window.ksu.exec) parts.push('exec.length=' + window.ksu.exec.length);
-  }
-  if (execTried && execTried.length) parts.push('try=' + execTried.join(' → '));
+  if (execOp.last) parts.push('op=' + execOp.last);
   if (extra) parts.push(extra);
   lastDiag = parts.join('  ');
   document.getElementById('diag').textContent = lastDiag;
+}
+
+function mins(m) {
+  m = Number(m);
+  if (!isFinite(m) || m < 0) return '—';
+  return m >= 120 ? Math.floor(m / 60) + ' 小时前' : m + ' 分钟前';
 }
 
 async function loadState() {
@@ -346,43 +177,45 @@ async function loadState() {
   var o = kv(r.stdout);
   document.getElementById('ver').textContent =
     (o.VER || '未知版本') + ' · versionCode ' + (o.CODE || '?');
+
+  // 服务与规则
   setText('pid', o.PID || '未运行', o.PID ? 'ok' : 'bad');
   setText('st', o.ST || '未运行', o.ST ? 'ok' : 'bad');
+  setText('listen', o.LISTEN === '1' ? '通' : '不通', o.LISTEN === '1' ? 'ok' : 'bad');
   setText('rules', (o.RULES || '0') + ' 条', Number(o.RULES) > 0 ? 'ok' : 'bad');
-  setText('hosts', (o.HOSTS || '0') + ' 行');
-  setText('pool', (o.POOL || '0') + ' / ' + (o.POOLN || '?'));
-  setText('pooln', (o.POOLN || '0') + ' 个');
-  // 加速表：源名与上次同步时间。表超过 GHACC_MAX_AGE（120 分钟）还没换新，说明多轮同步都失败
-  var SRC = { hellogithub: 'hellogithub', gitlab: 'gitlab 镜像', merged: '3 源合并', other: '第三方表' };
-  var u = o.UPSRC || 'none';
-  setText('upsrc', u === 'none' ? '未同步' : (SRC[u] || u), u === 'none' ? 'bad' : '');
-  var ms = o.MSRC || 'none', mn = o.MSEG || '0', ma = o.MAGE || '0';
-  if (ms === 'meta') setText('mseg', '云端 ' + mn + ' 条 / ' + ma + ' 小时前', '');
-  else if (ms === 'ripe') setText('mseg', '云端 ' + mn + ' 条 / ASN 前缀 / ' + ma + ' 小时前', '');
-  else if (ms === 'derive') setText('mseg', '本地派生 ' + mn + ' 条（远端不可达）', 'warn');
-  else if (ms === 'stale') setText('mseg', '云端 ' + mn + ' 条 / 已过期 ' + ma + ' 小时', 'bad');
-  else setText('mseg', '无云端网段（仅按钉定 IP）', 'bad');
-  // 分流模式（v2.3.0 兜底层）：proxy 主路径 / direct 代理不可用回落纯直连 / off 手动净空
-  var FBI = { proxy: ['proxy 主路径', 'ok'], direct: ['direct 纯直连兜底', 'bad'], off: ['off 已净空', ''] };
+  setText('quic', o.QUIC === '0' ? '未开' : o.QUIC + ' 条', o.QUIC === '0' ? 'warn' : 'ok');
+  var FBI = { proxy: ['proxy 主路径', 'ok'], direct: ['direct 纯直连兜底', 'warn'], off: ['off 已净空', 'warn'] };
   var fb = FBI[o.FB] || [o.FB || 'proxy', ''];
   setText('fb', fb[0], fb[1]);
-  // 域名分组（v3.0.2）：A 核心 / B 资产 / C 静态 / X 遥测 各多少个域
-  // v3.3.6：单独显示 SNI 拦截组（不钉定、不算失败，内容走 api/gist.sh 替代）
+
+  // 解析与选路：每一行都对应一个真实实现，不写没有的能力
+  var rn = Number(o.RSMAP || 0), rc = Number(o.RSCOV || 0), ra = o.RSAGE;
+  if (rn > 0) setText('rs', rn + ' 条 · ' + rc + ' 域 · ' + mins(ra), 'ok');
+  else setText('rs', '未建立', 'bad');
+
+  var SRC = { hellogithub: 'hellogithub', gitlab: 'gitlab 镜像', merged: '3 源合并', other: '第三方表' };
+  var u = o.UPSRC || 'none';
+  var accAge = (o.UPAGE && o.UPAGE !== '-') ? mins(o.UPAGE) : '未同步';
+  setText('acc', (u === 'none' ? '未同步' : (SRC[u] || u)) + ' · ' + accAge,
+    u === 'none' ? 'bad' : (Number(o.UPAGE) >= 120 ? 'warn' : ''));
+
+  var ms = o.MSRC || 'none', mn = o.MSEG || '0', ma = o.MAGE || '0';
+  if (ms === 'meta') setText('mseg', mn + ' 条 · /meta · ' + ma + ' 小时前');
+  else if (ms === 'ripe') setText('mseg', mn + ' 条 · RIPE · ' + ma + ' 小时前');
+  else if (ms === 'derive') setText('mseg', mn + ' 条 · 本地派生', 'warn');
+  else if (ms === 'stale') setText('mseg', mn + ' 条 · 已过期 ' + ma + ' 小时', 'bad');
+  else setText('mseg', '无云端网段', 'bad');
+
+  setText('dyn', (o.DYN || '0') + ' 条', Number(o.DYN) > 0 ? 'ok' : '');
   var gc = o.GC, ga = o.GA, gs = o.GS, gt = o.GT, gb = o.GB;
-  if (gc || ga || gs) {
-    setText('gdom', [gc || 0, ga || 0, gs || 0, gt || 0].join(' / '));
-    setText('gcs', '仅记录不换 IP', 'ok');
-  } else {
-    setText('gdom', '未配置');
-    setText('gcs', '—');
-  }
-  setText('gbk', (gb || 0) + ' 域·走 API 替代', gb ? 'ok' : '');
-  if (!o.UPAGE || o.UPAGE === '-') {
-    setText('upage', '未同步', 'bad');
-  } else {
-    var m = Number(o.UPAGE);
-    setText('upage', m >= 120 ? Math.floor(m / 60) + ' 小时' : m + ' 分钟', m >= 120 ? 'bad' : '');
-  }
+  if (gc || ga || gs) setText('gdom', [gc || 0, ga || 0, gs || 0, gt || 0].join(' / '));
+  else setText('gdom', '未配置');
+  setText('gbk', gb ? (gb + ' 域') : '无', gb ? 'warn' : '');
+
+  // 传输规避
+  if (o.DESYNC) setText('desync', o.DESYNC + (o.DESPARAM ? ' · ' + o.DESPARAM : ''), 'ok');
+  else setText('desync', '固定参数 · ' + (o.ARGSFRAG || '—'), '');
+  setText('mss', o.MSSON === '0' ? '关闭' : ((o.MSS || '—') + ' 字节'), o.MSSON === '0' ? 'warn' : '');
 }
 
 async function loadProbe() {
@@ -434,10 +267,10 @@ async function loadTables() {
     box.appendChild(row0);
     return;
   }
-  items.forEach(function (kv) {
-    var cut = kv.indexOf('=');
-    var name = kv.slice(0, cut);
-    var n = kv.slice(cut + 1);
+  items.forEach(function (pair) {
+    var cut = pair.indexOf('=');
+    var name = pair.slice(0, cut);
+    var n = pair.slice(cut + 1);
     var row = document.createElement('div');
     row.className = 'row';
     var h = document.createElement('div');
@@ -452,7 +285,7 @@ async function loadTables() {
   });
 }
 
-// 同步 exec 会占死主线程，必须先让浏览器把「检测中…」画出来，否则点击看起来毫无反应
+// 先把「检测中…」画出来再发请求，否则点击看起来毫无反应
 function nextFrame() {
   return new Promise(function (resolve) {
     requestAnimationFrame(function () { setTimeout(resolve, 30); });
@@ -477,7 +310,6 @@ async function refresh() {
   } catch (e) {
     msg.textContent = '读取失败：' + (e && e.message ? e.message : String(e));
     msg.className = 'msg show';
-    try { msg.textContent += '\n\n— 原始探测 —\n' + rawProbe(); } catch (e2) {}
     fillDiag('failed');
   } finally {
     btn.disabled = false;
@@ -485,7 +317,7 @@ async function refresh() {
   }
 }
 
-// v2.3.0 兜底操作：同步 exec 会占死主线程，先让浏览器把「执行中」画出来，再跑命令
+// 兜底操作：先把「执行中」画出来，再发请求
 async function act(id, label, cmd) {
   var b = document.getElementById(id);
   var msg = document.getElementById('msg');

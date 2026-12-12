@@ -1,11 +1,11 @@
 #!/system/bin/sh
 # 哨兵：定时自检 GitHub 连通性
 #   v1.3  代理进程/iptables 规则丢失 → 重跑 service.sh
-#         连续失败达到阈值 → rotate.sh auto 换节点后复测
 #   v1.3.3 探测改成「下载 + 计时」，握手通了但被限速也算失败
-#          每轮顺带校验钉定 IP 是否还活着，死了自动换
-MODDIR=${0%/*}
-[ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
+# 绝对化：用相对路径启动（cd 到模块目录后 sh ./service.sh）时 "${0%/*}" 是 "."，
+# 会让「按模块路径找进程」这类判断全部失效——实测哨兵被数成 0 个、重复实例清不掉。
+MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+[ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 [ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 # v1.6.9：探测底层统一走 probe.sh（以前这里自带一份 curl 与 throttle / classify 判定）
@@ -20,48 +20,41 @@ THRESHOLD=${ST_FAILS:-3}
 TEST_URL=${ST_URL:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE}
 TEST_URL2=${ST_URL2:-https://api.github.com/}
 MIN_KBPS=${ST_MIN_KBPS:-20}
-PINCHECK=${ST_PINCHECK:-1}
 CIPORT=${CIPORT:-1081}
-# v1.4.7：主探测目标连续多少轮靠兜底通过，就单独给 raw 换一次钉定
-VIAFB_MAX=${ST_VIAFB_MAX:-3}
 
 log() { pb_logf st "$*"; }
 
-# 单实例：pid 文件里的进程还活着、且确实是 sentinel.sh 才退出
-# v3.1.1：先用 mkdir 锁收口。原来的单实例完全依赖 pidfile，只要 pidfile 被删/被旧值覆盖（热加载、
-# 手动重启、并发安装），就可能同时起两个哨兵：一个持有 pidfile、另一个在跑，停止/卸载只杀掉前者。
-# 实测 v3.1.1 装机瞬间 pidfile=31857、实际=645 就是这么来的。
-STLOCK=/data/adb/ghsni/st.lock
-if ! mkdir "$STLOCK" 2>/dev/null; then
-  _lp=$(cat "$STLOCK/pid" 2>/dev/null)
-  if [ -n "$_lp" ] && kill -0 "$_lp" 2>/dev/null \
-     && tr '\0' ' ' < "/proc/$_lp/cmdline" 2>/dev/null | grep -q 'sentinel'; then
-    log "哨兵已在运行 pid=$_lp（启动锁），本次退出"
-    exit 0
+# 单实例：内核 flock 原子占锁。
+# v3.9.0 重构：原来用 mkdir 锁 + pidfile 双重判断，有两个真漏洞——
+#   1) mkdir 锁的 EXIT trap 会被子 shell 继承，任一子进程退出就把锁目录删掉，
+#      于是别的实例又能进来（实测同刻 3 个哨兵：7792 / 30645 / 17112）；
+#   2) pidfile 只有一份，谁后写谁赢，停服务和卸载只杀得到最后一个。
+# flock 由内核保证：进程一死锁立刻释放，不依赖任何清理动作。
+STPID=/data/adb/ghsni/st.pid
+# 单实例：按 PID 顺序选主，不依赖任何外部锁工具。
+# v3.9.1 重构：旧版用 mkdir 锁 + pidfile 双判，有两个真漏洞——
+#   1) mkdir 锁的 EXIT trap 被子 shell 继承，任一子进程退出就把锁目录删掉，
+#      于是别的实例又能进来（实测同刻 3 个哨兵：7792 / 30645 / 17112）；
+#   2) pidfile 只有一份，谁后写谁赢，停服务/卸载只杀得到最后一个。
+# 本机 toybox flock 只支持 `flock fd` 形式且实测报 Bad file descriptor，不能用，
+# 所以改判定式：先扫同模块哨兵，只要存在 PID 比我小的实例，我立刻退出；
+# 比我新的（残留/重复）直接清掉。启动方向单一，没有抢占竞态。
+_me=$$
+_peer=""
+for _p in $(ps -A -o PID,ARGS 2>/dev/null | grep -F "$MODDIR/sentinel.sh" | grep -v grep | awk '{print $1}'); do
+  [ "$_p" = "$_me" ] && continue
+  if [ "$_p" -lt "$_me" ]; then
+    _peer="$_p"
+  else
+    kill -9 "$_p" 2>/dev/null
   fi
-  rm -rf "$STLOCK" 2>/dev/null
-  mkdir "$STLOCK" 2>/dev/null || { log "启动锁不可用，本次退出"; exit 0; }
-fi
-echo $$ > "$STLOCK/pid"
-trap 'rm -rf "$STLOCK" 2>/dev/null' EXIT INT TERM
-# v1.3.5：只靠 kill -0 会被「重启后 pid 被别的进程重新占用」骗到（例如微信占了旧 pid），
-#         结果开机时哨兵误判「已在运行」直接退出，自检永远不启动。这里加命令行校验。
-if [ -f "$STPID" ]; then
-  # v1.4.7：原来只看一眼就退出，遇过「旧进程正在退、kill -0 还没失效」的竞态，
-  # 新实例直接退出，结果一个哨兵都没有。这里等两秒再确认一次。
-  old=$(cat "$STPID" 2>/dev/null)
-  for w in 1 2 3; do
-    if [ -n "$old" ] && kill -0 "$old" 2>/dev/null \
-       && tr '\0' ' ' < "/proc/$old/cmdline" 2>/dev/null | grep -q 'sentinel.sh'; then
-      [ "$w" = "3" ] && { log "哨兵已在运行 pid=$old，本次退出"; exit 0; }
-      sleep 2
-    else
-      break
-    fi
-  done
+done
+if [ -n "$_peer" ]; then
+  log "哨兵已在运行 pid=$_peer，本次退出（pid=$$）"
+  exit 0
 fi
 echo $$ > "$STPID"
-log "哨兵启动 pid=$$ interval=${INTERVAL}s threshold=$THRESHOLD min=${MIN_KBPS}KB/s pincheck=$PINCHECK"
+log "哨兵启动 pid=$$ interval=${INTERVAL}s threshold=$THRESHOLD min=${MIN_KBPS}KB/s"
 log "探测目标 $TEST_URL"
 
 fetch_url() { pb_curl "$1" "${2:-20}"; }
@@ -97,14 +90,7 @@ rules_ok() {
   return 0
 }
 
-# v1.4.5：hosts bind 是否还在。rotate.sh verify 用的是 --resolve，绕过了 hosts，
-# 挂载掉了它也照样全绿，所以得单独看挂载和标记。
-hosts_ok() {
-  [ "${HOSTS_PIN:-1}" = "1" ] || return 0
-  mount 2>/dev/null | grep -q " /system/etc/hosts " || return 1
-  grep -q ">>> ghsni pin >>>" /system/etc/hosts 2>/dev/null || return 1
-  return 0
-}
+# v3.8.1：hosts 接管已删除，hosts_ok 一并移除
 
 # 3 秒级 RST 的限速特征（v1.3.7 实测：封禁期间耗时稳定卡在 3.05s 左右）
 # v1.6.5：上界由 4.2s 放宽到 7.4s。实测限速期也会出现 6s 左右的「慢死」（codeload 实测 6.0s），
@@ -129,21 +115,9 @@ healthy() {
   case "$1" in 200|204|301|302) return 0 ;; *) return 1 ;; esac
 }
 
-pincheck() {
-  [ "$PINCHECK" = "1" ] || return 0
-  # v1.4.5：tick 里用 light 模式，只做端到端判定（3 次 curl），不再叠加 3 次裸链 tcptest，
-  # 把每天的探测请求量砍一半
-  out=$(sh "$MODDIR/rotate.sh" verify light 2>&1)
-  # 多行结论逐行带时间戳，否则只有第一行有，后面的读数没法对时间
-  echo "$out" | sed "s|^|$(date '+%F %T') [st] |" >> "$LOG"
-}
-
 fails=0
-# v1.5.3：轮换失败的连续次数，用于 10/30/60 分钟退避；long_wait 用来跨过冷却上限
-rot_fails=0
-long_wait=0
 # v1.4.7：失败到阈值时先重拉一次代理（ciadpi 进程在但转发卡死的情况换节点治不好），
-# 这个标记保证「重启」只做一次，重启后还失败才换节点
+# 这个标记保证「重启」只做一次，重启后还失败才进冷却
 restarted=0
 # v1.4.7：主目标连续靠兜底通过的轮数
 viafb_streak=0
@@ -151,37 +125,6 @@ viafb_streak=0
 rst_streak=0
 # v1.6.5：连续出现「3 秒级限速特征」的次数（到阈值就换切法）
 thr_streak=0
-# v1.6.7：换过切法但限速特征还在的次数。实测坏钉定和链路限速在单轮里长得一样（都是 000 @3s），
-# 只换切法治不了「IP 已经死了」，所以换 ST_IP_ROTATE_AFTER 次切法仍不通时，单独重选 raw 的钉定。
-sw_streak=0
-# v1.5.5：候选池动态发现的最短间隔（秒）
-DISCOVER_AGE=${ST_DISCOVER_AGE:-21600}
-
-# v1.4.3：钉定校验与 github.com 复检独立于探测节奏。
-# v1.5.3：改成自适应——正常时用 ST_PINCHECK_EVERY_OK（默认 1 小时），
-# 出现失败/轮换失败就收紧到 ST_PINCHECK_EVERY（默认 5 分钟）。
-# 依据：限速是按请求密度触发的，每 15 分钟一轮复检本身就在给自己加负载。
-PIN_OK=${ST_PINCHECK_EVERY_OK:-3600}
-PIN_FAIL=${ST_PINCHECK_EVERY:-300}
-PIN_EVERY=$PIN_OK
-now=$(date +%s)
-# 开机 45 秒先校验一次：那会儿网络刚起来，钉定的死节点不该撑到第一轮探测
-next_pin=$((now + 45))
-log "钉定校验间隔：正常 ${PIN_OK}s / 失败后 ${PIN_FAIL}s（0 = 跟着探测走）"
-
-pin_tighten() {
-  [ "$PIN_FAIL" = "0" ] && return 0
-  [ "$PIN_EVERY" = "$PIN_FAIL" ] && return 0
-  PIN_EVERY=$PIN_FAIL
-  next_pin=$(( $(date +%s) + PIN_FAIL ))
-  log "钉定校验收紧到 ${PIN_FAIL}s"
-}
-pin_relax() {
-  [ "$PIN_EVERY" = "$PIN_OK" ] && return 0
-  PIN_EVERY=$PIN_OK
-  next_pin=$(( $(date +%s) + PIN_OK ))
-  log "钉定校验放宽回 ${PIN_OK}s"
-}
 
 # v1.5.4：进程/规则存活巡检。原来这段只在「整轮探测之后」跑一次，默认
 # ST_INTERVAL=3600 时 ciadpi 挂掉最长要等一小时才被发现、才被拉回来（实测杀进程后
@@ -198,21 +141,6 @@ revive_guard() {
   rc=$?
   [ "$rc" = "3" ] && log "重拉被互斥锁挡住（另一个 service.sh 正在跑）"
   revive_at=$((now + REVIVE_COOL))
-  return 0
-}
-
-# v1.5.5：候选池动态发现。写死的 5 个 IP 一旦被撤掉或被限死，轮换就无处可去，
-# 只能干等。触发条件：连续两轮轮换失败（强制），或距上次发现超过 ST_DISCOVER_AGE。
-# 每次只打一遍种子、种子之间间隔 ST_DISCOVER_GAP 秒，不在限速期自己加压。
-maybe_discover() { # [强制级别]
-  [ "${ST_DISCOVER:-1}" = "1" ] || return 0
-  n=$(date +%s)
-  last=$(cat "$DISC_AT" 2>/dev/null)
-  [ -z "$last" ] && last=0
-  if [ "${1:-0}" -lt 2 ] && [ "$n" -lt $((last + DISCOVER_AGE)) ]; then return 0; fi
-  log "候选池发现：开始探测种子（距上次 ${last} 共 $((n - last))s）"
-  sh "$MODDIR/rotate.sh" discover >> "$LOG" 2>&1
-  date +%s > "$DISC_AT" 2>/dev/null
   return 0
 }
 
@@ -244,6 +172,11 @@ prio_guard() {
     ipt_uid0_sync && log "优先级：uid 0 例外已重建为带 DNS(53) 放行的版本（原 ${_un:-0} 条）"
   fi
   _r443=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -m1 -- '--dport 443')
+  # 外模块整条跳转压在链首时，443 规则条数一切正常、顺序却是死的：每轮都要把它降下去。
+  ipt_order_guard
+  case "$?" in
+    1) log "优先级：外部跳转压在本模块规则之上，已降到链尾" ;;
+  esac
   [ -z "$_r443" ] && return 0
   case "$_r443" in
     *"--to-ports $CIPORT") return 0 ;;
@@ -263,26 +196,18 @@ prio_guard() {
   ipt_uid0_ensure >/dev/null 2>&1 && : || log "优先级：uid 0 例外被顶到重定向之后，已拉回链首"
 }
 
-# v3.7.0：看门狗只由 service.sh 拉起，进程被杀后没人补。实测 pinwatch 被 pkill 后
-# 一直保持「实例=0」直到下一次 service.sh 重拉，这期间钉定 IP 死了没人换。
-# 这里每轮补一次：pidfile 活着且命令行对得上就跳过，否则按「同名脚本 + 工作目录在本模块」再找一遍。
-PW_PIDF=/data/local/tmp/pinwatch.pid
-pw_guard() {
-  [ "${ST_PINWATCH:-1}" = "1" ] || return 0
-  [ -f "$MODDIR/pinwatch.sh" ] || return 0
-  _pg=$(cat "$PW_PIDF" 2>/dev/null)
-  case "$_pg" in ''|*[!0-9]*) _pg=0 ;; esac
-  if [ "$_pg" -gt 0 ] && [ "$_pg" != "$$" ] && [ -r "/proc/$_pg/cmdline" ] && \
-     tr '\0' ' ' < "/proc/$_pg/cmdline" 2>/dev/null | grep -q 'pinwatch\.sh'; then
-    return 0
-  fi
-  for _pwp in $(ps -A -o PID,ARGS 2>/dev/null | grep 'pinwatch\.sh' | grep -v grep | awk -v me="$$" '$1 != me {print $1}'); do
-    [ "$_pwp" = "$$" ] && continue
-    _pwc=$(readlink "/proc/$_pwp/cwd" 2>/dev/null)
-    case "$_pwc" in "$MODDIR"|"$MODDIR"/*) return 0 ;; esac
-  done
-  ( cd "$MODDIR" && exec sh "$MODDIR/pinwatch.sh" ) >> "$LOG" 2>&1 &
-  log "巡检：看门狗不在，已重新拉起"
+# 探测失败 → 立即重算一轮解析，不等 RS_TTL。
+# 实测现象：一小时窗口内同一批 GitHub IP 会被整段黑洞、随后自己恢复；
+# 等 30 分钟 TTL 才能换 IP 的代价就是「明明有好 IP 却干等半小时」。
+# 60 秒防抖：一次瞬时抖动不触发重算，也不会让探测变成连打。
+rs_kick() {
+  case "${RS_KICK:-1}" in 0|off|no) return 0 ;; esac
+  [ -f "$MODDIR/resolve.sh" ] || return 0
+  _now=$(date +%s)
+  [ "${RS_NEXT:-0}" -gt "$_now" ] 2>/dev/null && return 0
+  RS_NEXT=$((_now + 60))
+  log "探测失败 → 立即重算解析（不等 TTL）"
+  ( . "$MODDIR/resolve.sh" 2>/dev/null; rs_sync ) >> "$LOG" 2>&1
 }
 
 tick() {
@@ -290,51 +215,25 @@ tick() {
   # 它处理「代理死但规则还挂着」这个真故障，并在 direct 态按 ST_FB_TRY_EVERY 重试恢复）。
   # 只有把兜底层整体关掉（ST_FB=0）时，才由哨兵自己承担这项巡检，避免两处重复判断。
   if [ "${ST_FB:-1}" = "1" ]; then :; else revive_guard; fi
-  pw_guard
   # v1.6.3：优先级维护——本模块要让位给别的模块时自动抢回链首
   # v3.3.0：先校验一遍链序（uid0 例外必须在所有 REDIRECT 之前），被顶下去就拉回来。
   # 这一步很便宜（两次 iptables -L），但能挡住「规则越插越多把放行顶到链尾」这类渐进性自环。
   ipt_uid0_ensure >/dev/null 2>&1
   [ $? = 1 ] && log "规则链序：uid 0 例外被顶到重定向之后，已拉回链首"
   prio_guard
-  # v1.6.1：候选池坏名单自动维护——攒到上限就整体清空，下次发现会重新试这些地址，
-  # 避免坏名单长期压死候选池（以前只能手动删文件）
-  if [ -f "$POOL_BAD" ]; then
-    pbn=$(wc -l < "$POOL_BAD" 2>/dev/null)
-    if [ "${pbn:-0}" -ge "${ST_POOLBAD_MAX:-5}" ] 2>/dev/null; then
-      : > "$POOL_BAD" 2>/dev/null
-      log "候选池坏名单已攒到 $pbn 条（上限 ${ST_POOLBAD_MAX:-5}），已自动清空，下次发现会重新试这些地址"
-    fi
+  # 反代出站规则守卫（每 60s）：外部代理模块重建自己的链时会把我们插在里面的规则一起 flush，
+  # 那一分钟里反代出站会落到对方的兜底代理，证书链对不上，用户看到 api / ghcr 间歇 502。
+  # ghrp_out_sync 内部全是 -C 判重，只在缺的时候写，所以常态成本是两条 -C，不产生 xtables 写压力。
+  if [ "${GHRP_ENABLE:-0}" = "1" ] && type ghrp_out_sync >/dev/null 2>&1 \
+     && pgrep -f "$MODDIR/bin/ghrp" >/dev/null 2>&1; then
+    ghrp_out_sync
   fi
-  # v1.6.8：github.com 主站单独走短周期（默认 ST_GH_CHECK_EVERY=300s）。它死了四个钉定域
-  # 仍然全绿，pincheck 不会失败，PIN_EVERY 就一直是 1 小时；再配上 ST_STALL_MAX=2，最慢要
-  # 2 小时才换 IP。所以这段必须放在 PIN_EVERY 的 early return 之前，不能挂在它后面。
+  # v1.6.8：github.com 主站单独走短周期（默认 ST_GH_CHECK_EVERY=300s）。
   if [ "${GHACC:-1}" = "1" ] && [ -f "$MODDIR/gh520.sh" ]; then
     now_g=$(date +%s)
     if [ "${GH_NEXT:-0}" -le "$now_g" ] 2>/dev/null; then
       GH_NEXT=$((now_g + ${ST_GH_CHECK_EVERY:-120}))
-      sh "$MODDIR/gh520.sh" check >/dev/null 2>> "$LOG" || pin_tighten
-    fi
-  fi
-  # v1.6.10：钉定域（raw / avatars / objects / release-assets）也走独立短周期，默认 600s。
-  # 以前它们只能等 PIN_EVERY（正常 3600s）：一个钉定 IP 死了，页面要挂到 1 小时才有机会被换。
-  # 这里只负责「尽快发现」，换不换由 rotate.sh 的窗口失败率决定（单轮抖动不换）。
-  if [ "${ST_PINCHECK:-1}" = "1" ] && [ -f "$MODDIR/rotate.sh" ]; then
-    now_p=$(date +%s)
-    if [ "${PIN_NEXT:-0}" -le "$now_p" ] 2>/dev/null; then
-      PIN_NEXT=$((now_p + ${ST_PIN_CHECK_EVERY:-600}))
-      pincheck
-    fi
-  fi
-  # v2.1.4：默认关闭（ST_POOL_TICK=0 时整段跳过），改由 discover 按需现场测，平时不占连接。
-  # v1.6.11：候选池慢爬——每 ST_POOL_TICK 秒测 ST_POOL_BATCH 个种子，环形轮转（一圈 = 种子数/BATCH×TICK）。
-  # 挂在 60s 分片 tick 里，与已有探测共用同一个 radio 活跃窗口，边际耗电接近 0；
-  # 不在 tick 外另起进程，避免沉睡期反复唤醒无线。判死活不判快慢，快慢交给实时竞速。
-  if [ "${ST_POOL_TICK:-0}" -gt 0 ] 2>/dev/null && [ -f "$MODDIR/rotate.sh" ]; then
-    now_pt=$(date +%s)
-    if [ "${PT_NEXT:-0}" -le "$now_pt" ] 2>/dev/null; then
-      PT_NEXT=$((now_pt + ${ST_POOL_TICK:-60}))
-      sh "$MODDIR/rotate.sh" pooltick "${ST_POOL_BATCH:-1}" >> "$LOG" 2>&1
+      sh "$MODDIR/gh520.sh" check >/dev/null 2>> "$LOG"
     fi
   fi
   # v2.3.0：兜底自检（默认 60s）。只处理一种真故障——代理死了但 443 重定向还挂着，
@@ -346,25 +245,16 @@ tick() {
       sh "$MODDIR/fallback.sh" guard >> "$LOG" 2>&1
     fi
   fi
-  [ "$PIN_EVERY" = "0" ] && return 0
-  now=$(date +%s)
-  [ "$now" -lt "$next_pin" ] 2>/dev/null && return 0
-  next_pin=$((now + PIN_EVERY))
   log_rotate
-  # v1.4.5：hosts 挂载掉了没人管的情况，这里补上
-  if ! hosts_ok; then
-    log "hosts bind 不在了（或标记丢失），重写并重挂"
-    ( . "$MODDIR/hosts-conf.sh" 2>/dev/null; write_hosts ) >> "$LOG" 2>&1
-  fi
-  # v1.6.10：短周期（ST_PIN_CHECK_EVERY）刚跑过就不在这里重复校验
-  if [ "${PIN_NEXT:-0}" -le "$(date +%s)" ] 2>/dev/null; then
-    pincheck
-  else
-    log "钉定校验已由短周期覆盖（PIN_NEXT 未到期），本次不重复"
-  fi
+  # 动态 /32 对账
   # v1.4.7：动态 /32 同步挪到 GHACC 判断外面。以前 GHACC=0 时动态规则丢了没人补，
   # 而 rules_ok 只校验那 15 个静态网段，看不见动态的那几条。
   ( . "$MODDIR/hosts-conf.sh" 2>/dev/null; dyn_apply ) >> "$LOG" 2>&1
+  # 解析纠正复检：超过 RS_TTL（默认 30 分钟）重算一遍。
+  # 不做长期固定——IP 死了下一轮就会被换掉，这是它与旧「钉定」的根本区别。
+  if [ -f "$MODDIR/resolve.sh" ]; then
+    ( . "$MODDIR/resolve.sh" 2>/dev/null; rs_due && rs_sync ) >> "$LOG" 2>&1
+  fi
 }
 
 while true; do
@@ -373,8 +263,7 @@ while true; do
   # 或旧文件在竞态里被保留，就会出现「pidfile=旧 pid、实际=新 pid」，卸载/停止按旧 pid 杀不掉。
   # 每轮重写一次，最迟一个循环就自愈，成本一次小文件写。
   echo $$ > "$STPID" 2>/dev/null
-  # v1.4.8：日志轮转挪到循环开头。原来只在 tick 里跑，PIN_EVERY=0 时 tick 直接返回，
-  # 日志会无限长
+  # v1.4.8：日志轮转挪到循环开头，保证每轮都收口一次，日志不会无限增长。
   log_rotate
   # v1.3.10：退避必须决定「下一次探测在多久之后」，不能先 sleep 一整个 INTERVAL
   # 再看冷却——否则 ST_INTERVAL=3600 时 30/60 秒的退避等于不存在，一次瞬时失败要等一小时才重试。
@@ -386,13 +275,7 @@ while true; do
   else
     wait_s=$INTERVAL
   fi
-  # v1.5.3：轮换失败的长退避（10/30/60 分钟）不能被冷却的 180s 上限截断
-  if [ "${long_wait:-0}" -gt "$wait_s" ] 2>/dev/null; then
-    wait_s=$long_wait
-    log "长退避：${wait_s}s 后再试"
-  fi
-  long_wait=0
-  # 分片睡（每片最多 60 秒），片与片之间检查钉定校验是否到期
+  # 分片睡（每片最多 60 秒），片与片之间跑一次巡检
   slept=0
   while [ "$slept" -lt "$wait_s" ]; do
     step=60
@@ -409,6 +292,7 @@ while true; do
   set -- $(probe)
   code=$1; size=$2; time=$3; viafb=$4
   [ -z "$code" ] && code=000
+  case "$code" in 2*|3*) : ;; *) rs_kick ;; esac
   rate=$(kbps "$size" "$time")
 
   # v1.5.5：按失败类型分开处置（握手秒断 / 超时不再当成「节点死」去换节点）
@@ -419,20 +303,18 @@ while true; do
       rst_streak=$((rst_streak + 1))
       if [ "$rst_streak" -ge 2 ]; then
         pr_set cooldown_until $(( $(date +%s) + 300 ))
-        log "探测 000 且 ${time}s 内即被重置（连续第 $rst_streak 次）→ 按名字精确阻断的特征，换节点无用，进 300s 冷却"
-        pin_tighten
+        log "探测 000 且 ${time}s 内即被重置（连续第 $rst_streak 次）→ 按名字精确阻断的特征，进 300s 冷却"
         fails=0
         continue
       fi
       pr_set cooldown_until $(( $(date +%s) + 60 ))
-      log "探测 000 且 ${time}s 内即被重置（第 1 次）→ 可能是瞬时抖动，60s 后补测，暂不换节点"
+      log "探测 000 且 ${time}s 内即被重置（第 1 次）→ 可能是瞬时抖动，60s 后补测"
       fails=0
       continue
       ;;
     TIMEOUT)
       pr_set cooldown_until $(( $(date +%s) + 300 ))
-      log "探测超时（${time}s）→ 链路黑洞/丢包，进 300s 冷却，不换节点"
-      pin_tighten
+      log "探测超时（${time}s）→ 链路黑洞/丢包，进 300s 冷却"
       fails=0
       continue
       ;;
@@ -448,17 +330,8 @@ while true; do
       desync_auto "连续 ${thr_streak} 次 3 秒级限速特征"
       if [ "$?" = "0" ]; then
         thr_streak=0
-        # v1.6.7：切法换了但下一轮还是 000 @3s，就不再指望切法——坏多数是 IP，单独重选 raw
-        sw_streak=$((sw_streak + 1))
-        if [ "$sw_streak" -ge "${ST_IP_ROTATE_AFTER:-2}" ]; then
-          log "已换 ${sw_streak} 次切法仍 3 秒级不通 → 判为 raw 钉定已死，单独重选 raw"
-          sh "$MODDIR/rotate.sh" reprobe raw.githubusercontent.com >> "$LOG" 2>&1
-          sw_streak=0
-        fi
       fi
     fi
-    # v1.5.3：限速也是一种故障信号，把钉定校验收紧，尽早发现被连带打死的钉定
-    pin_tighten
     fails=0
     continue
   fi
@@ -472,58 +345,40 @@ while true; do
     rst_streak=0
     # v1.6.5：通了说明这套切法能用，限速计数归零
     thr_streak=0
-    # v1.6.7：通了也说明钉定是活的，把「换切法无救」的计数一起清零
-    sw_streak=0
     if [ "$viafb" = "1" ]; then
       viafb_streak=$((viafb_streak + 1))
       log "主探测目标不通，api.github.com 兜底通过 http=$code，本轮跳过速率判定（连续第 $viafb_streak 次）"
-      # v1.4.7：兜底不能把主目标彻底掩盖。连续 N 轮都靠 api 撑着，就单独给 raw 换一次钉定
-      if [ "$viafb_streak" -ge "$VIAFB_MAX" ] 2>/dev/null; then
-        log "主目标连续 $viafb_streak 轮不通，单独给 raw 重选钉定"
-        sh "$MODDIR/rotate.sh" reprobe raw.githubusercontent.com >> "$LOG" 2>&1
-        viafb_streak=0
-      fi
     else
       viafb_streak=0
     fi
     if [ "$MIN_KBPS" != "0" ] && [ "$viafb" != "1" ] && awk -v r="$rate" -v m="$MIN_KBPS" 'BEGIN{exit !(r+0 < m+0)}'; then
       fails=$((fails+1))
       log "探测通过但速度过慢 http=$code ${rate}KB/s < ${MIN_KBPS}KB/s（连续第 $fails 次）"
-      pin_tighten
     else
       if [ "$fails" -gt 0 ]; then log "已恢复 http=$code ${rate}KB/s，失败计数清零"; fi
       fails=0
-      # v1.5.3：这一轮通了，钉定校验放回正常节奏
-      pin_relax
       # v1.3.7：探测成功就刷新冷却
-      # v1.4.8：探测只测了 raw 一个域，不能拿它当「钉定全部可用」的结论，
-      # 所以单独记 probe_ok；verify 只认自己写的 cache_ok，免得钉定校验被跳过
+      # v1.4.8：探测只测了 raw 一个域，不能拿它当「全部可用」的结论，单独记 probe_ok
       pr_set probe_ok "$(date +%s)"
       # v1.5.7：通了就把逐级冷却复位（下次再被限速又从 120s 起）
       cd_reset
-      # 每轮顺带检查 GitHub加速表是否需要刷新（距上次超过 GHACC_MAX_AGE 才拉）
+      # 每轮顺带检查 GitHub 加速表是否需要刷新（距上次超过 GHACC_MAX_AGE 才拉）
       [ -f "$MODDIR/gh520.sh" ] && sh "$MODDIR/gh520.sh" maybe >/dev/null 2>> "$LOG"
-      # v1.4.3：github.com 复检和钉定校验挪到 tick（默认 15 分钟一次），这里只在关闭 tick 时兜底
-      if [ "$PIN_EVERY" = "0" ]; then
-        [ -f "$MODDIR/gh520.sh" ] && sh "$MODDIR/gh520.sh" check >/dev/null 2>> "$LOG"
-        pincheck
-      fi
       continue
     fi
   else
     fails=$((fails+1))
     viafb_streak=0
     log "探测失败 http=$code ${rate}KB/s（连续第 $fails 次）"
-    pin_tighten
   fi
 
   if [ "$fails" -ge "$THRESHOLD" ]; then
     # v1.4.7：先判断是不是代理自己卡死了。进程在、规则在，但转发不通时，
-    # 换节点永远换不好，重拉一次 service.sh 才有用。
+    # 重拉一次 service.sh 才有用。
     if [ "$restarted" = "0" ]; then
-      log "连续 $fails 次失败，先重拉代理（service.sh）再看是不是节点问题"
+      log "连续 $fails 次失败，先重拉代理（service.sh）"
       # v1.5.0：被互斥锁挡住（exit 3）说明另一个实例正在拉，这一轮不算「重拉完成」，
-      # 否则会把 restarted 置 1，下次直接跳去 rotate.sh auto 换节点（换节点治不好卡死）
+      # 否则会把 restarted 置 1，下次直接跳过本次重拉
       GHSNI_FAST=1 GHSNI_NO_SENTINEL=1 sh "$MODDIR/service.sh" >> "$LOG" 2>&1
       rc=$?
       if [ "$rc" = "3" ]; then
@@ -546,39 +401,10 @@ while true; do
       pr_set cooldown_until $(( $(date +%s) + 30 ))
       continue
     fi
-    log "重拉代理后仍连续 $fails 次失败，执行 rotate.sh auto"
+    log "重拉代理后仍连续 $fails 次失败，进冷却等待下一轮（切法轮换由限速特征触发）"
     restarted=0
-    # rotate 自身受冷却拦截时会直接返回；这里先清冷却，保证阈值到了真的会换节点
     pr_set cooldown_until 0
     pr_set cd_step 0
-    sh "$MODDIR/rotate.sh" auto >> "$LOG" 2>&1
-    rot_rc=$?
-    sleep 10
-    set -- $(probe)
-    log "轮换后复测 http=$1 ${2}B/$3s"
-    if [ "$rot_rc" != "0" ]; then
-      # v1.5.3：候选全不可用（限速期）时不再干等下一个探测周期，按 10/30/60 分钟退避重试
-      rot_fails=$((rot_fails + 1))
-      case "$rot_fails" in
-        1) rb=600 ;;
-        2) rb=1800 ;;
-        *) rb=3600 ;;
-      esac
-      long_wait=$rb
-      log "本轮轮换失败（rc=$rot_rc，连续第 $rot_fails 次），${rb}s 后再试"
-      pin_tighten
-      # v1.5.5：连续两轮换不动了，说明写死的候选已经不适用，跑一次低密度发现
-      maybe_discover "$rot_fails"
-    else
-      rot_fails=0
-      case "$1" in
-        200|204|301|302) : ;;
-        *)
-          long_wait=120; log "轮换成功但复测仍不通，120s 后补测"
-          # v1.6.5：换了 IP 还不行，方向从「节点」转到「切法」
-          desync_auto "换 IP 后复测仍不通（http=$1）" ;;
-      esac
-    fi
     fails=0
   else
     # v1.3.7：未到阈值才做退避（30s / 60s），避免失败后立刻又打一轮把自己锁更久

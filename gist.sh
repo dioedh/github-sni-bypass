@@ -18,8 +18,10 @@
 # GIST_TOKEN 写在 config.conf（GitHub Settings → Developer settings → Personal access
 # tokens，只需要 gist 权限）。不想写配置文件就临时用：GIST_TOKEN=xxx sh gist.sh mine
 
-MODDIR=${0%/*}
-[ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
+# 绝对化：用相对路径启动（cd 到模块目录后 sh ./service.sh）时 "${0%/*}" 是 "."，
+# 会让「按模块路径找进程」这类判断全部失效——实测哨兵被数成 0 个、重复实例清不掉。
+MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+[ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 TOKEN=${GIST_TOKEN:-}
 API=https://api.github.com

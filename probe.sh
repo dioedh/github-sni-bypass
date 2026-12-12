@@ -1,30 +1,42 @@
 #!/system/bin/sh
 # probe.sh —— 统一探测层（v1.6.9 重构）
 #
-# 为什么要有这一层：重构前「测一个 IP 能不能拿到 GitHub 内容」这件事在四个地方各写了一份，
-# 而且口径已经漂移：
-#   rotate.sh   e2e / e2e_alive   20s 超时，raw/avatars/release 要 200，objects 认 301/302/404
-#   pick.sh     probe              8s 超时，同上但没做 3 次 2 过
-#   gh520.sh    probe_gh_info     10s 超时，只认 200/301/302
-#   gh520.sh    probe_dom          6s 超时，认 200/301/302/401/403/404
-#   sentinel.sh probe_url         20s / 10s，认 200/204/301/302
-# 同一个 IP 在 pick 里「可用」、在 rotate 里「判死」、在哨兵里「正常」，就是这么来的。
-#
-# 本文件只定义函数，不执行任何动作、不写日志。用法：
+# 为什么要有这一层：探测「一个 IP / 域名能不能拿到 GitHub 内容」这件事在多个脚本里各写了一份，
+# 口径容易漂移。本文件只定义函数，不执行任何动作、不写日志。用法：
 #   [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 #
 # 所有函数名带 pb_ 前缀，避免和调用方已有的 probe / probe_url / throttle_like 撞名。
 
 PB_TO=${PB_TO:-20}                    # 默认单次超时（秒）
 PB_MIN_KBPS=${ST_MIN_KBPS:-10}        # 低于这个速率判定「200 但慢死」
-PB_CONC=${ST_PICK_CONC:-6}            # 并发度
-PB_FASTLY=${ST_FASTLY_IPS:-151.101.16.133}
+PB_CONC=${PB_CONC:-6}                 # 并发度
+
+# ---- 分层耗时观测（只写日志，不参与任何判断）----
+# 为什么单独加这一层：日志里只有「通 / 不通」，看不出时间到底花在解析、分片还是复用上，
+# 于是任何「调换顺序」都只能凭感觉，也没法在改完之后证明有没有变好。
+# 这里把每段耗时落成一行，重排前后各跑一天，就有可比的数据。
+# 关掉：config.conf 里 STAGE_LOG=0。日志 256KB 轮转，不和主日志抢容量守卫。
+STAGE_LOG=${STAGE_LOG:-1}
+STG_FILE=${GHSNI_STG_FILE:-/data/adb/github-sni-bypass/log/stage.log}
+
+# 毫秒时间戳。toybox 的 date 不认 %N，只能拿 /proc/uptime（单位秒、带两位小数）换算。
+pb_now_ms() { awk '{printf "%d", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0; }
+
+stg() { # 阶段名 毫秒 说明
+  [ "$STAGE_LOG" = "1" ] || return 0
+  mkdir -p "${STG_FILE%/*}" 2>/dev/null
+  if [ -f "$STG_FILE" ] && [ "$(wc -c < "$STG_FILE" 2>/dev/null || echo 0)" -gt 262144 ]; then
+    mv -f "$STG_FILE" "$STG_FILE.1" 2>/dev/null
+  fi
+  echo "$(date '+%F %T') $1 ${2}ms $3" >> "$STG_FILE" 2>/dev/null
+  return 0
+}
 
 # 域名 -> 探测目标 URL。raw 用仓库 LICENSE（35KB，够算速率），
 # release 用真实附件（会 302 到 release-assets，所以调用方要跟跳转）。
 pb_url() { # 域名
   case "$1" in
-    raw.githubusercontent.com) echo "${PB_URL_RAW:-${DISC_URL:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE}}" ;;
+    raw.githubusercontent.com) echo "${PB_URL_RAW:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE}" ;;
     avatars.githubusercontent.com) echo "https://avatars.githubusercontent.com/u/1?v=4" ;;
     release-assets.githubusercontent.com) echo "https://release-assets.githubusercontent.com/" ;;
     objects.githubusercontent.com) echo "https://objects.githubusercontent.com/" ;;
@@ -39,7 +51,7 @@ pb_url() { # 域名
 #   对象存储（没有稳定公开文件，404 也说明边缘在服务）：objects / release-assets -> 200/206/301/302/404
 #   尽力（第三方表里的域名五花八门，401/403 只代表要鉴权）：其它 -> 再加 401/403
 # v3.6.0：release-assets 不再依赖「某个版本的附件 URL」——那种 URL 会随版本下架而 404，
-# 从而把「URL 失效」误判成「IP 死亡」并白换钉定。现在探测目标固定为服务根路径，404 即视为活。
+# 从而把「URL 失效」误判成「IP 死亡」并白换节点。现在探测目标固定为服务根路径，404 即视为活。
 pb_code_ok() { # 域名 响应码 -> 0 可接受
   case "$1" in
     raw.githubusercontent.com|avatars.githubusercontent.com)
@@ -60,7 +72,7 @@ pb_code_ok() { # 域名 响应码 -> 0 可接受
       case "$2" in 200|301|302) return 0 ;; *) return 1 ;; esac ;;
     api.github.com)
       # v1.7.2：/rate_limit 只认 200。实测 301 是重定向到 github.com 主站（不是 api 服务），
-      # 404 是 185.199/Fastly 段返回的 HTML 错误页——两者都不能当活，否则会钉上一个假节点。
+      # 404 是 185.199/Fastly 段返回的 HTML 错误页——两者都不能当活，否则会换上一个假节点。
       [ "$2" = "200" ] ;;
     *)
       case "$2" in 200|204|301|302|401|403|404) return 0 ;; *) return 1 ;; esac ;;
@@ -105,21 +117,143 @@ pb_classify() { # 响应码 耗时 速率KB/s
   esac
 }
 
-# Fastly 段的唯一判定来源。重构前三处各写一份：
-#   rotate.sh 的 is_fastly()、pick.sh 里抄的正则、gh520.sh 的 FB 候选表
-# 结论（v1.5.4 实测）：151.101.0.0/16 整段只适合 raw，钉到 avatars / objects 会掉。
-pb_is_fastly() { # ip -> 0 = Fastly 段
-  case "$1" in 151.101.*) return 0 ;; esac
-  case " $PB_FASTLY " in *" $1 "*) return 0 ;; esac
-  return 1
-}
-
 # 底层一次 curl。不指定 resolve 时按系统解析（会走 hosts）。
 pb_curl() { # url [超时] -> "响应码 字节数 耗时"
   to=${2:-$PB_TO}
   o=$(su 2000 -c "curl -s -o /dev/null -m $to --max-filesize 400000 -w '%{http_code} %{size_download} %{time_total}' '$1'" 2>/dev/null)
   [ -z "$o" ] && o="000 0 0"
   echo "$o"
+}
+
+# v3.7.1：统一「取内容」入口，根治「机制在跑、数据早停」。
+# 根因：全模块的取内容都写死 `su 2000 -c curl`（为了不让 root 命中 uid0 放行后直连被 SNI 阻断）。
+# 但 uid2000 的域名解析会失效——实测 2026-12-11 表外域名（含 520 三个源）全部 000@1ms，
+# 于是拉表 100% 失败，失败又被「保留旧表」吞掉，表龄冻结 1.5 小时而日志里只有一句「空响应」。
+# 这里不再依赖 uid2000 的解析能力，分三级取：
+#   1) uid2000 直连（原路径，最贴近用户真实流量）
+#   2) 解析类失败 → root 解析出 IP，再用 uid2000 + --resolve 重试（身份不变、路径不变，仍走模块规则）
+#   3) 仍失败且不是 GitHub 屏蔽域 → root 直连兜底（root 命中 uid0 放行，取第三方表足够）
+# 副作用需要注意：--resolve 只对 443 生效，非 443 的 URL 会落到第 3 级或直接失败。
+# 输出：PB_FETCH_VIA（uid2000 / uid2000-resolve(<ip>) / root-direct）、PB_FETCH_ERR（失败原因）
+pb_fetch() { # url outfile [超时] -> 0 成功（内容写入 $2）
+  _pf_u=$1; _pf_o=$2; _pf_t=${3:-25}
+  PB_FETCH_VIA=""; PB_FETCH_ERR=""
+  _pf_host=$(printf '%s' "$_pf_u" | sed -e 's#^[A-Za-z]*://##' -e 's#/.*##' -e 's#:.*##')
+
+  # v3.7.1 实现约束：uid2000 只能写「root 预建、其他用户可写」的目录。
+  # /data/adb/ghsni 是 root 私有（untraversable），/data/local/tmp 是 0771（可穿不可写）。
+  # 所以调用方必须在 /data/local/tmp 下预建 0777 目录并保证不被清扫，否则 curl -o 报
+  # (23) write error，看起来像网络故障。
+  _pf_go() { # $1=身份前缀(root|2000) $2=额外参数 -> 输出 "code|err"
+    if [ "$1" = "2000" ]; then
+      su 2000 -c "curl -s -S -L -m $_pf_t $2 -o '$_pf_o' -w '|%{http_code}' '$_pf_u' 2>&1"
+    else
+      curl -s -S -L -m "$_pf_t" $2 -o "$_pf_o" -w '|%{http_code}' "$_pf_u" 2>&1
+    fi
+  }
+  _pf_split() { # 从混合输出里取 code 与 err
+    _pf_code=$(printf '%s\n' "$1" | grep -o '|[0-9][0-9][0-9]$' | tail -n 1 | tr -d '|')
+    _pf_err=$(printf '%s\n' "$1" | grep -v '^|[0-9][0-9][0-9]$' | tr '\n' ' ' | cut -c1-140)
+  }
+
+  # 1) uid2000 直连（原路径，最贴近用户真实流量）
+  _pf_split "$(_pf_go 2000 '')"
+  if [ "$_pf_code" = "200" ] && [ -s "$_pf_o" ]; then
+    PB_FETCH_VIA=uid2000; return 0
+  fi
+
+  # 2) 只有解析类失败才换路。判据取 curl 原文（Could not resolve）；
+  #    stderr 被吞掉时以「000 且无错误文本」兜底认作解析失败——UDP 53 被劫持正是这种静默形态。
+  #    连接超时 / RST 不换路：换了也一样不通，只会把真实故障掩盖成「换条路就好了」。
+  _pf_res=0
+  case "$_pf_err" in *"Could not resolve"*) _pf_res=1 ;; esac
+  if [ "$_pf_res" = "0" ]; then
+    case "$_pf_code" in ''|'000') [ -z "$_pf_err" ] && _pf_res=1 ;; esac
+  fi
+  if [ "$_pf_res" = "1" ]; then
+    # root 解析出 IP 后，仍以 uid2000 身份 + --resolve 连接：身份与流量路径都不变，仍走模块规则
+    _pf_ip=$(curl -s -o /dev/null -m 5 -w '%{remote_ip}' "$_pf_u" 2>/dev/null)
+    case "$_pf_ip" in ''|*[!0-9.]*) _pf_ip="" ;; esac
+    if [ -n "$_pf_ip" ]; then
+      _pf_split "$(_pf_go 2000 "--resolve $_pf_host:443:$_pf_ip")"
+      if [ "$_pf_code" = "200" ] && [ -s "$_pf_o" ]; then
+        PB_FETCH_VIA="uid2000-resolve($_pf_ip)"; return 0
+      fi
+    fi
+  fi
+
+  # 2.5) v3.7.3：GitHub 域的第三级 —— jsDelivr（按 IP 指定）为主，自建反代为备。
+  #      实测（2026-12-11，手机端 uid2000 身份）：
+  #        cdn.jsdelivr.net    @104.16.179.112   200 / 2357B / 1.23s
+  #        cdn.jsdelivr.net    @104.16.180.112   200 / 2357B / 1.13s
+  #        fastly.jsdelivr.net @151.101.65.229   200 / 2357B / 1.20s
+  #        raw.githubusercontent.com 直连             10s 超时
+  #        自建 CF 反代        uid2000 无法解析该域；root 解析成 mihomo fake-IP 后超时
+  #      —— 所以 shell 侧只有 jsDelivr 这条能走；反代只对「走 mihomo 的应用流量」有效，
+  #         默认关闭（GHPROXY_ON=0），需要时再开，开了也只对浏览器流量有意义。
+  case "$_pf_host" in
+    github.com|*.github.com|*githubusercontent.com|*githubassets.com|github.io|codeload.github.com)
+      _pf_raw="$_pf_u"; _pf_perr=""
+      case "$_pf_raw" in
+        https://raw.githubusercontent.com/*)
+          _pf_rest=${_pf_raw#https://raw.githubusercontent.com/}
+          _pf_u1=${_pf_rest%%/*}; _pf_rest=${_pf_rest#*/}
+          _pf_r1=${_pf_rest%%/*}; _pf_rest=${_pf_rest#*/}
+          _pf_b1=${_pf_rest%%/*}; _pf_p1=${_pf_rest#*/}
+          if [ -n "$_pf_u1" ] && [ -n "$_pf_r1" ] && [ -n "$_pf_b1" ] && [ "$_pf_p1" != "$_pf_rest" ]; then
+            # jsDelivr 的 /gh/ 路径：repo 内文件，按 branch 取
+            for _pf_jd in ${GHPROXY_JD:-}; do
+              _pf_u="https://$_pf_jd/gh/$_pf_u1/$_pf_r1@$_pf_b1/$_pf_p1"
+              # 先按系统解析试一次（hosts 里若已有该域直接可用）
+              _pf_split "$(_pf_go 2000 '')"
+              if [ "$_pf_code" = "200" ] && [ -s "$_pf_o" ]; then
+                _pf_u="$_pf_raw"; PB_FETCH_VIA="jsdelivr($_pf_jd)"; return 0
+              fi
+              # 解析不到就逐个指定 IP 试（mihomo 的 fake-IP 环境下这是唯一可行方式）
+              for _pf_ji in ${GHPROXY_JD_IPS:-}; do
+                _pf_split "$(_pf_go 2000 "--resolve $_pf_jd:443:$_pf_ji")"
+                if [ "$_pf_code" = "200" ] && [ -s "$_pf_o" ]; then
+                  _pf_u="$_pf_raw"; PB_FETCH_VIA="jsdelivr($_pf_jd@$_pf_ji)"; return 0
+                fi
+              done
+              _pf_perr="jsDelivr ${_pf_jd} 全部 IP 失败"
+            done
+            _pf_u="$_pf_raw"
+          fi
+          ;;
+      esac
+      # 反代备用（默认关）：对 shell 不可达，只有应用流量能走
+      if [ -z "$PB_FETCH_VIA" ] && [ "${GHPROXY_ON:-0}" = "1" ] && [ -n "${GHPROXY_URL:-}" ]; then
+        _pf_u="${GHPROXY_URL%/}/$_pf_raw"
+        _pf_split "$(_pf_go 2000 '')"
+        if [ "$_pf_code" = "200" ] && [ -s "$_pf_o" ]; then
+          _pf_u="$_pf_raw"; PB_FETCH_VIA=proxy; return 0
+        fi
+        _pf_perr="${_pf_perr:-反代 ${_pf_code:-000}}"
+        _pf_u="$_pf_raw"
+      fi
+      [ -n "$_pf_perr" ] && PB_FETCH_ERR="$_pf_perr"
+      ;;
+  esac
+
+  # 3) root 直连兜底：只给非 GitHub 屏蔽域用。GitHub 域若回落 root，等于绕过分片直连，
+  #    结果是「取到了但取的是被阻断的那条路」，比失败更难查，故明确不回落。
+  case "$_pf_host" in
+    github.com|*.github.com|*githubusercontent.com|*githubassets.com|github.io|ghcr.io)
+      [ -z "$PB_FETCH_ERR" ] && PB_FETCH_ERR="${_pf_err:-HTTP ${_pf_code:-000}（GitHub 域不回落 root 直连）}"
+      ;;
+    *)
+      _pf_split "$(_pf_go root '')"
+      if [ "$_pf_code" = "200" ] && [ -s "$_pf_o" ]; then
+        PB_FETCH_VIA=root-direct; return 0
+      fi
+      PB_FETCH_ERR="${_pf_err:-HTTP ${_pf_code:-000}}"
+      ;;
+  esac
+
+  [ -z "$PB_FETCH_ERR" ] && PB_FETCH_ERR="HTTP ${_pf_code:-000}"
+  [ "$_pf_res" = "1" ] && [ -z "$PB_FETCH_VIA" ] && PB_FETCH_ERR="解析失败（uid2000 无法解析，root 也取不到）"
+  return 1
 }
 
 # 绑定指定 IP 探测（绕过 DNS）。release-assets 需要 -L 跟 302。
@@ -188,7 +322,7 @@ pb_check() { # 域名 ip [超时]  _d=$1; _ip=$2
 }
 
 # 稳定判活：连续 n 次（默认 2）、间隔 gap 秒（默认 3）都可用。
-# 对齐原 gh520 的 probe_gh_stable 与 rotate 的「3 次里过 2 次」。
+# 对齐原 gh520 的 probe_gh_stable「3 次里过 2 次」口径。
 # 注意：set -- 会覆盖函数的 $1/$2，所以域名与 IP 必须先存进 _d/_ip。
 pb_stable() { # 域名 ip [次数] [间隔]
   _d=$1; _ip=$2; n=${3:-2}; gap=${4:-3}
@@ -206,8 +340,8 @@ pb_stable() { # 域名 ip [次数] [间隔]
 # 临时路由 = 1 表示该 IP 不在重定向网段、本次补了 /32，调用方用完要撤（删表时用 pb_drop_route）
 pb_batch() { # 域名 ip...  （结果行写 stdout，中间文件放进程唯一目录）
   d=$1; shift
-  # v1.6.9：临时目录必须按进程隔离。pick.sh（rotate 调用）和 gh520.sh（哨兵/校验调用）
-  # 会并发跑 pb_batch，共用一个固定目录时互相 rm -rf、读串对方的中间结果，
+  # v1.6.9：临时目录必须按进程隔离。gh520.sh（哨兵/校验调用）会并发跑 pb_batch，
+  # 共用一个固定目录时互相 rm -rf、读串对方的中间结果，
   # 实测把 dyn 里的 Fastly IP（146.75.45.194）当成 github.com 候选写了进去。
   _pbdir="${PB_TMP:-/data/adb/ghsni/pb}.$$"
   rm -rf "$_pbdir"; mkdir -p "$_pbdir"
@@ -239,6 +373,21 @@ pb_batch() { # 域名 ip...  （结果行写 stdout，中间文件放进程唯�
     alive = (code_ok(code) && !slow) ? 1 : 0
     printf "%s|%d|%s|%.3f|%.1f|%d\n", ip, alive, code, t, spd, a
   }' | sort -t'|' -k2,2nr -k4,4n
+  # v3.7.5：临时 /32 由 pb_batch 自己收尾。以前把撤路由的责任推给调用方，
+  # 实测 gh520.sh check（每 120 秒一次）从头到尾没有 pb_drop_route，规则表里
+  # 积了 5 条无注释 /32（20.26.156.215 / 4.237.22.38 / 140.82.112.3 /
+  # 20.27.177.113 / 20.233.83.145），只增不减。
+  # 判据：added=1 才是本次补的；该 IP 若已在加速表 acc 里，路由必须留，
+  # 它归 dyn_apply 管，撤掉等于把对应域推回直连被 SNI 阻断。
+  if [ "${PB_KEEP_ROUTE:-0}" != "1" ]; then
+    cat "$_pbdir"/[0-9]* 2>/dev/null | awk '$5 == 1 {print $4}' | while read -r _rip; do
+      [ -z "$_rip" ] && continue
+      _keep=0
+      [ -n "$STATE_ACC" ] && [ -f "$STATE_ACC" ] && \
+        awk -v x="$_rip" '$2 == x {f = 1} END {exit !f}' "$STATE_ACC" 2>/dev/null && { _keep=1; }
+      [ "$_keep" = "1" ] || pb_drop_route "$_rip"
+    done
+  fi
   rm -rf "$_pbdir"
 }
 
@@ -273,7 +422,7 @@ pb_ipt_unlock() { rmdir "${GHSNI_TMP:-/data/local/tmp}/ghsni-ipt.lock.d" 2>/dev/
 
 pb_ensure_route() { # ip：0=本次补的 1=本来就有 2=补失败
   p=${CIPORT:-1081}
-  # v3.5.7：-C 判定与 -I 插入之间有窗口，两个并发调用（pinwatch 与 probe 并行）会各插一条，
+  # v3.5.7：-C 判定与 -I 插入之间有窗口，两个并发调用会各插一条，
   # 实测就是 C08「443 规则短命重复」的来源。这里用 mkdir 锁把判定+插入做成一步，
   # 插完再按全规格去重兜底一次（锁在别家/xtables 争用时拿不到就直接放行，不阻塞主流程）。
   pb_ipt_lock
@@ -303,10 +452,41 @@ pb_drop_route() { # ip
   pb_quic_pair_del "$1"
 }
 
+# v3.7.5：回收「没有注释、也不在加速表里」的 /32。
+# 这类规则只有 pb_ensure_route 会产生（dyn_apply 的带 --comment ghsni-dyn，直连放行带 ghsni-direct），
+# 正常应当在探测结束后撤掉。旧版 gh520 check 从不撤，实测积了 5 条：
+# 20.26.156.215 / 4.237.22.38 / 140.82.112.3 / 20.27.177.113 / 20.233.83.145。
+# 判据保守：带任何注释的一律不动；IP 出现在 acc 里的一律不动。
+# 某个 /32 是否仍在使用：加速表（每域主 IP）或本次解析的候选表（rs-map）里有它就保留。
+# 旧版只看 acc，于是 resolve 为候选 IP 补的 /32 每一轮都被当垃圾撤掉，下一轮再补回来，
+# 实测 3 小时 519 次「路由回收」——纯空转，还把规则表搅得忽有忽无。
+pb_route_keep() {
+  for _rk_f in "$STATE_ACC" ${STATE_DIR:-/data/adb/ghsni}/rs-map; do
+    [ -f "$_rk_f" ] || continue
+    awk -v x="$1" '{for (i = 1; i <= NF; i++) if ($i == x) {f = 1; exit}} END {exit !f}' "$_rk_f" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+pb_route_gc() {
+  p=${CIPORT:-1081}
+  iptables -w 2 -t nat -S OUTPUT 2>/dev/null \
+    | grep -F -- "--dport 443 -j REDIRECT --to-ports $p" \
+    | grep -v -- '--comment' \
+    | grep '/32' \
+    | awk '{for (i = 1; i <= NF; i++) if ($i == "-d") {print $(i + 1); break}}' \
+    | sed 's#/32$##' | sort -u | while read -r _gip; do
+      [ -z "$_gip" ] && continue
+      pb_route_keep "$_gip" && continue
+      pb_drop_route "$_gip"
+      pb_logf acc "路由回收：$_gip 不在加速表也不在解析表里，已撤掉其临时 /32"
+    done
+}
+
 # v3.5.4：443 /32 与 QUIC(UDP/443) 拦截必须成对维护。
-# 实测缺陷（C05 未覆盖 1 条）：钉定 151.101.112.133（Fastly）后 nat 里有了 443 REDIRECT，
+# 实测缺陷（C05 未覆盖 1 条）：为运行期新 IP 补 443 REDIRECT 后，
 # filter 里却没有对应的 UDP 拒绝——因为 QUIC 那套只认 GH_COVER 云端网段 + /data/adb/ghsni/dyn
-# 动态名单，而运行期新钉的 /32 走的是 pb_ensure_route 这条无注释路径，两处都不认。
+# 动态名单，而运行期新补的 /32 走的是 pb_ensure_route 这条无注释路径，两处都不认。
 # 现在插入/撤销 443 时同步维护同 IP 的 QUIC 拒绝；落在 GH_COVER 网段内的不重复补（静态已按网段拒过）。
 pb_quic_covered() { # ip → 1 表示落在 GH_COVER 网段内
   printf '%s\n' "${GH_COVER:-}" | tr '\n' ' ' | tr -s ' ' | awk -v ip="$1" '
@@ -408,7 +588,7 @@ pb_quic_reconcile() {
 }
 
 # ---- 公共小件（v2.1.7）----
-# 以下几件事以前在 rotate / gh520 / sentinel / hosts-conf 里各写一份，口径已经漂移过。
+# 以下几件事以前在多个脚本里各写一份，口径已经漂移过。
 # 现在只在这里留一份：日志前缀、名单匹配、窗口失败率、坏名单、原子改写。
 
 # 日志。TAG 取代各脚本自带的 [st] / [acc] / [dns]
@@ -480,7 +660,50 @@ ipt_uid0_ensure() { # 0=链序正确 1=已纠正 2=无需处理（没有本模�
   return 1
 }
 
-# 空格分隔名单匹配（PIN_AVOID / GHACC_GH_AVOID 都走这里）
+# 外模块跳转降位：别的模块会往 nat OUTPUT 头部插一条「-j 自己的链」，把所有出站 TCP 先交给它。
+# 实测 autoegress 的 AE_OUT 就插在 OUTPUT 第 1 行，末尾 -p tcp -j REDIRECT --to-ports 7892，
+# 于是本模块几十条 443 REDIRECT 永远轮不到执行，用户侧表现是「模块在跑、规则条数也对，
+# 但每个域都 1ms 内 000」——比规则全无更迷惑：验收只看条数，条数一直是满的。
+# 处理只动链序：把不属于本模块的「-j <链>」整条跳到链尾。别的链内容一个字不改。
+ipt_foreign_demote() {
+  # 节流：外部模块每轮都会把我们挤下去，抢一次它能立刻再挤回来。实测 3 小时 144 次删插，
+  # 纯 xtables 空转并把日志刷满，而功能上不抢也能通（反代出站在它链里有常备规则、
+  # 主站走 hosts）。默认 300s 内只抢一次；要立刻抢可以 ST_DEMOTE_GAP=0。
+  _fd_gap=${ST_DEMOTE_GAP:-300}
+  _fd_ts=${STATE_DIR:-/data/adb/ghsni}/.demote.ts
+  _fd_now=$(date +%s)
+  _fd_prev=$(cat "$_fd_ts" 2>/dev/null)
+  case "$_fd_prev" in ''|*[!0-9]*) _fd_prev=0 ;; esac
+  if [ $((_fd_now - _fd_prev)) -lt "$_fd_gap" ] 2>/dev/null; then
+    return 3
+  fi
+  _fd=0
+  iptables -w 2 -t nat -S OUTPUT 2>/dev/null | grep -E '^-A OUTPUT -j [A-Za-z0-9_]+$' | while read -r _fl; do
+    _fc=$(printf '%s\n' "$_fl" | awk '{print $4}')
+    case "$_fc" in ghsni*|GHSNI*) continue ;; esac
+    set -- $_fl
+    shift
+    iptables -w 2 -t nat -D "$@" 2>/dev/null || continue
+    iptables -w 2 -t nat -A "$@" 2>/dev/null && _fd=$((_fd + 1))
+  done
+  echo "$_fd_now" > "$_fd_ts" 2>/dev/null
+  return 0
+}
+
+# 链序总校验：uid0 例外在任何 REDIRECT 之前 + 没有任何外模块跳转压在本模块规则之上。
+ipt_order_guard() {
+  ipt_uid0_ensure >/dev/null 2>&1
+  _first=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '$2=="REDIRECT"{print $1; exit}')
+  [ -z "$_first" ] && return 2
+  _jump=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null \
+    | awk -v lim="$_first" '$1 < lim && $3 != "REDIRECT" && $3 != "RETURN" && $3 != "ACCEPT" && $3 != "" {print $1; exit}')
+  [ -z "$_jump" ] && return 0
+  ipt_foreign_demote
+  [ $? = 3 ] && return 0
+  return 1
+}
+
+# 空格分隔名单匹配（GHACC_GH_AVOID 都走这里）
 pb_in_list() { # "名单串" 值 -> 0 = 命中
   case " ${1:-} " in *" $2 "*) return 0 ;; esac
   return 1
@@ -495,7 +718,7 @@ pb_in_list() { # "名单串" 值 -> 0 = 命中
 #   blocked 网络侧按 SNI 精确拦截、客户端无解的域（v3.3.6）
 #         取证实测：同 IP 换 SNI=github.com 得 200、换 SNI=gist.github.com 得 000/0.12s RST，
 #         7 个候选 IP × 5 套分片（-s/-A/-d/-f/-o）全灭，root 直连同样 000 —— 不是模块的活。
-#         这类域不进核心组、不钉定、不算失败，只如实标注，内容走替代通路（api.github.com/gists、
+#         这类域不进核心组、不算失败，只如实标注，内容走替代通路（api.github.com/gists、
 #         gist.githubusercontent.com）。第 141 行起的「gist 网页打不开」仍是这个结论。
 # 分组表在 config.conf（DOM_CORE / DOM_ASSET / DOM_STATIC / DOM_TRACK / DOM_BLOCKED），这里只做查询。
 # 没配 config 时用内置默认值，确保单独 source probe.sh 也能判。
@@ -524,8 +747,8 @@ pb_group() { # 域名 -> core|asset|static|track|blocked|other
 }
 
 # 该域的失败是否算「致命」（需要换 IP）。
-# static / track 的失败不算：为一张头像换掉能用的钉定，是拿好节点换坏结果。
-# blocked 的失败也不算（v3.3.6）：SNI 定向拦截换 IP 也躲不开，算致命只会让 520 表反复重选。
+# static / track 的失败不算：为一张头像换掉能用的节点，是拿好节点换坏结果。
+# blocked 的失败也不算（v3.3.6）：SNI 定向拦截换 IP 也躲不开，算致命只会让加速表反复换节点。
 pb_fatal() { # 域名 -> 0 = 失败要处理
   case "$(pb_group "$1")" in
     static|track|blocked) return 1 ;;
@@ -542,18 +765,6 @@ pb_win() { # 文件 N 值(1|0|reset) -> 输出窗口内失败数
   _w="$_w$_v"
   _w=$(printf '%s' "$_w" | tail -c "$_n")
   printf '%s' "$_w" > "$_f" 2>/dev/null
-  printf '%s' "$_w" | tr -cd '0' | wc -c | tr -d ' '
-}
-pb_win_dom() { # 文件 N 域名 值 -> 输出该域名窗口内失败数（一文件多域名）
-  _f=$1; _n=$2; _d=$3; _v=$4
-  _w=$(awk -v d="$_d" '$1 == d {print $2}' "$_f" 2>/dev/null)
-  _w="${_w}${_v}"
-  _w=$(printf '%s' "$_w" | tail -c "$_n")
-  if [ -f "$_f" ]; then
-    awk -v d="$_d" -v w="$_w" '$1 != d {print} END {print d, w}' "$_f" > "$_f.t" 2>/dev/null && mv "$_f.t" "$_f"
-  else
-    printf '%s %s\n' "$_d" "$_w" > "$_f" 2>/dev/null
-  fi
   printf '%s' "$_w" | tr -cd '0' | wc -c | tr -d ' '
 }
 

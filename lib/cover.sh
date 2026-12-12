@@ -3,7 +3,7 @@
 #
 # 存在理由（v3.6.7 重构）：三族规则（nat 443 REDIRECT / filter UDP·443 REJECT /
 # mangle TCPMSS）原先只写在 service.sh 里，启动时按「当时的 GH_COVER」建一次。
-# 但 GH_COVER 是自更新的：任何短命令脚本（action / rotate / dns-sync）启动时
+# 但 GH_COVER 是自更新的：任何短命令脚本（action / gh520）启动时
 # 若发现缓存过期就会 meta_refresh，把新网段写进 /data/adb/ghsni/meta.cidrs。
 # 实测后果：缓存涨到 43 段，nat 仍只有启动时的 37 段，MSS 38 条 —— 新段既不接管
 # 443 也不做 MSS，GitHub 打到新段等于裸连；C01/C07 因此失败。
@@ -159,6 +159,90 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   return 0
 }
 
+# 反代出站统一走本模块的分片链路。
+#
+# 为什么要单独一条：nat 里的 443 重定向是「按 IP 枚举」的，只覆盖探测表里那些地址。
+# 反代拿到的却可能是任何 GitHub 边缘 IP（api 的 20.205.243.168、ghcr 的 20.205.243.164、
+# github.dev 的 20.43.x…）。这些地址没被枚举到，出站就落到另一套代理的兜底规则上，
+# 对端证书链当场对不上，日志是「x509: certificate signed by unknown authority」——
+# 用户看到的就是 api / 上传 / ghcr 一直 502。
+#
+# 落点不能盲目插 OUTPUT 第 1 条：装了外部代理模块时，它会把 OUTPUT 第 1 条占成
+# `-j <它的链>`（实测是 AE_OUT），链内兜底 `-p tcp -j REDIRECT --to-ports 7892`。
+# 包在 OUTPUT 里根本轮不到我们的规则，就已经被它重定向走了，所以插 OUTPUT 等于没插。
+#
+# 候选落点：外部代理模块的链（存在才用）+ OUTPUT 本身。
+# 两条都插，是因为启动时序不由我们决定：外部模块可能在我们之后才建链、
+# 才把 OUTPUT 第 1 条占成 -j AE_OUT，也可能反过来把我们插的规则一起 flush。
+# 双份 = 谁先谁后都有覆盖，多的那份用 -C 判重，不产生重复。
+ghrp_out_chains() {
+  iptables -t nat -S AE_OUT >/dev/null 2>&1 && echo AE_OUT
+  echo OUTPUT
+}
+
+ghrp_out_sync() {
+  _go_uid=${GHRP_UID:-2000}
+  _go_port=${CIPORT:-1081}
+  _go_rule="-m owner --uid-owner $_go_uid -p tcp -m tcp --dport 443 -j REDIRECT --to-ports $_go_port"
+  for _go_ch in $(ghrp_out_chains); do
+    iptables -w 2 -t nat -C "$_go_ch" $_go_rule 2>/dev/null || iptables -w 2 -t nat -I "$_go_ch" 1 $_go_rule 2>/dev/null
+  done
+  return 0
+}
+
+# 清理：两条链都过一遍，反代 uid 的规则一条不留。
+ghrp_out_purge() {
+  _gp_uid=${GHRP_UID:-2000}
+  for _gp_ch in AE_OUT OUTPUT; do
+    iptables -t nat -S "$_gp_ch" >/dev/null 2>&1 || continue
+    while iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -q -- "--uid-owner $_gp_uid "; do
+      _gp_x=$(iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -- "--uid-owner $_gp_uid " | head -n 1)
+      set -- $_gp_x; shift
+      iptables -w 2 -t nat -D "$@" 2>/dev/null || break
+    done
+  done
+  return 0
+}
+
+# Pages 子域接管：hosts 不支持通配，*.github.io 只能按 IP 段走。
+# 规则只匹配「应用 uid」区间，反代自己（uid 2000）不在内，
+# 否则反代出站会被重定向回自己形成回环。
+pages_rules_purge() {
+  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--comment ghsni-pages' | while read -r _pl; do
+    set -- $_pl; shift
+    iptables -t nat -D "$@" 2>/dev/null
+  done >/dev/null 2>&1
+}
+
+pages_rules_sync() {
+  _pr_port=${GHRP_PORT:-443}
+  _pr_uid=${GHRP_PAGES_UID:-10000-199999}
+  # 反代没开、没在听、或已降级直连时一条都不留：指到没人听的端口比不通更糟
+  if [ "${GHRP_PAGES:-0}" != "1" ] || [ "${GHRP_ENABLE:-0}" != "1" ] \
+     || [ "$(cat /data/adb/ghsni/fb 2>/dev/null)" = "direct" ] \
+     || ! netstat -tln 2>/dev/null | grep -q "127.0.0.1:$_pr_port "; then
+    pages_rules_purge
+    return 0
+  fi
+  type redir_anchor >/dev/null 2>&1 || return 1
+  _pr_n=0
+  for _pn in ${GHRP_PAGES_NETS:-}; do
+    iptables -t nat -C OUTPUT -p tcp -m owner --uid-owner "$_pr_uid" -d "$_pn" --dport 443 \
+      -m comment --comment ghsni-pages -j REDIRECT --to-ports "$_pr_port" 2>/dev/null && continue
+    _pp=$(redir_anchor 2>/dev/null); case "$_pp" in ''|*[!0-9]*) _pp=0 ;; esac
+    [ "$_pp" = "0" ] && break
+    iptables -t nat -I OUTPUT "$_pp" -p tcp -m owner --uid-owner "$_pr_uid" -d "$_pn" --dport 443 \
+      -m comment --comment ghsni-pages -j REDIRECT --to-ports "$_pr_port" 2>/dev/null && _pr_n=$((_pr_n + 1))
+  done
+  # 段被移出名单后，旧规则要跟着消失
+  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--comment ghsni-pages' | while read -r _pl; do
+    _pd=$(printf '%s\n' "$_pl" | sed -n 's/.*-d \([0-9][0-9.]*\/[0-9]*\) .*/\1/p')
+    printf '%s\n' ${GHRP_PAGES_NETS:-} | grep -qxF "$_pd" && continue
+    set -- $_pl; shift
+    iptables -t nat -D "$@" 2>/dev/null
+  done >/dev/null 2>&1
+  return 0
+}
 # 一眼可见的对账摘要（给 service.sh / action.sh 记日志用）
 cover_rules_status() {
   _cs_n=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- "--dport 443")

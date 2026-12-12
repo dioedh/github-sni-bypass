@@ -19,8 +19,12 @@
 #   since <时间戳>        本次切换时间
 #   sw <t1> <t2> ...      最近切换时间（用于限频，最多留 6 个）
 #   bad <名字> <时间戳>   校验失败的预设（24h 内不再尝试）
-MODDIR=${0%/*}
-[ "$MODDIR" = "$0" ] && MODDIR=/data/adb/modules/github-sni-bypass
+# 绝对化：用相对路径启动（cd 到模块目录后 sh ./service.sh）时 "${0%/*}" 是 "."，
+# 会让「按模块路径找进程」这类判断全部失效——实测哨兵被数成 0 个、重复实例清不掉。
+MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+[ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
+# 分层耗时观测：probe.sh 只定义函数，载入后才有 stg（未载入时调用方都用 type 守卫）
+[ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 [ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 
@@ -132,6 +136,8 @@ d_switch() { # 名字 [原因]
   old=$(cur_name)
   st_set cur "$n"
   st_set since "$(date +%s)"
+  # 分层耗时观测：每次切法变更留一行。重排分片表时按「真被用到 / 真救回来」排，而不是按历史习惯排
+  type stg >/dev/null 2>&1 && stg desync 0 "切法 ${old:-?} -> $n（$why）"
   # 记录最近切换时间（最多留 6 个）
   h=$(st_get sw)
   set -- $h $(date +%s); n_all=$#

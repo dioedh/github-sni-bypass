@@ -43,7 +43,10 @@ REPLACE="
 ##########################################################################################
 
 set_permissions() {
-  : # Remove this if adding to this function
+  # WebUI 的 CGI 必须可执行：busybox httpd 只对带执行位的文件走 CGI，
+  # 装成 0644 时 /cgi-bin/run.cgi 直接 404，页面打开后没有任何数据。
+  set_perm_recursive $MODPATH/page 0 0 0755 0644
+  set_perm $MODPATH/page/cgi-bin/run.cgi 0 0 0755
 
   # Note that all files/folders in magisk module directory have the $MODPATH prefix - keep this prefix on all of your files/folders
   # Some examples:
