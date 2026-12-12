@@ -1,3 +1,16 @@
+## v4.3.5 (203)
+- 三个不处理的域收口成明文记录，不再只是散落的注释
+  - `DOM_BLOCKED` 由 `gist.github.com` 扩为 `gist.github.com ssh.github.com`
+  - `ssh.github.com` 新入 blocked：2026-12-12 复测 7 个候选 IP × 443、3 个候选 IP × 22 端口，
+    全部不回 SSH banner，属协议层拦截；SSH 非 TLS，也进不了 HTTPS 反代
+  - `gist.github.com` 复测仍成立：解析 140.82.112.3 时首页 302/1.09s，`/discover` 与页面
+    直连一律 000/≈3.1s，跟随跳转 5 次全断，按 SNI + 路径拦截，不是 IP 问题
+  - `pipelines.actions.githubusercontent.com` 维持 `DOM_SERVICES_SKIP`：签名 URL 接管即坏，
+    表内 IP 又属微软共享段
+- 说明补到三处：`config.conf` 的分组注释、`probe.sh` 的 `pb_group` 注释、README「不处理的域」
+- `features.md` 新增一行「不可解域标注」（manual），并同步 README
+- `GHRP_DOMAINS` 仍 20 项，探测范围不变；本次只加分组记录与文档，不动运行逻辑
+
 ## v4.3.4 (202)
 - track 组并入解析轮的探测范围：`RS_DOM` 追加 `$DOM_TRACK`，组内补 `education.github.com`
   - 这两个域走「加速表取 IP → 实测 → 写真实 IP 到 hosts」的直连通路，不进反代、不占证书
