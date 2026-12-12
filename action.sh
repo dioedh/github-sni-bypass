@@ -160,6 +160,9 @@ else
 fi
 echo
 echo "=== GitHub 加速表（主域 IP 表） ==="
+if [ "$(sed -n 's/^GHACC=//p' "$MODDIR/config.conf" 2>/dev/null | head -1)" = "0" ]; then
+  echo "  已停用（GHACC=0）：受管域由反代直取，本表只在手动 sh gh520.sh sync 时更新"
+fi
 if [ -f /data/adb/ghsni/acc ]; then
   echo "  条数：$(wc -l < /data/adb/ghsni/acc)"
   ts=$(cat /data/adb/ghsni/acc-stamp 2>/dev/null)

@@ -11,12 +11,12 @@
 - **只管 GitHub 的流量**。iptables 只把 GitHub 网段（由 `api.github.com/meta` 自动更新）的出站 TCP 443 重定向到本地代理，其他网站的 443 完全不碰。
 - **TLS 分片过阻断**。策略 `-r 1+s:4`，在 ClientHello 的 SNI 位置切出 4 个 TLS 记录，让中间设备拼不出完整 SNI。
 - **hosts 自己写自己挂**。开机把加速表条目写进 `/data/adb/ghsni/hosts`，bind mount 到 `/system/etc/hosts`，写后 `chcon u:object_r:system_file:s0`。
-- **hosts 表自动更新**。每 2 小时拉一次加速表，补齐 `api` / `codeload` / `*.githubassets.com` 等主域。数据源是候选池（`GHACC_URLS`）：主源 `raw.hellogithub.com/hosts`（GitHub 加速表），拉不到或内容无效就顺序回落到 `gitlab.com/ineo6/hosts` 的 `next-hosts`（同一项目的 GitLab 镜像），再不行用 `godfather1103/github-hosts` 的第三方表，全挂才保留旧表。后两个的表结构都与主源相同，落表前照样走全量实测过滤。
+- **加速表默认停用（`GHACC=0`）**。受管域在 hosts 里统一落地 `127.0.0.1`、由反代按 hint 直取上游，第三方表拿到的真实 IP 已经没有落表路径；此前每 4 小时一轮「整表全量实测」正是模块里最大的一处连打。手动要表仍可 `sh gh520.sh sync`，拉取源（`GHACC_URLS` 候选池）与落表前的全量过滤逻辑原样保留。
 - **`github.com` 的 IP 不盲信**。采纳前做两次 TLS 建连（间隔 3 秒），之后按自适应节奏复检：正常 1 小时一次，出现失败就收紧到 5 分钟；不通过就按 `GHACC_GH_FALLBACK` 顺序换，失败过的 IP 进 `/data/adb/ghsni/acc-bad`，24 小时内直接跳过。
 - **表外的 GitHub IP 也管**。加速表里 release 附件（S3）、`github.blog`、pipelines、fastly CDN 这些域名指向的 IP 往往不在云端网段里，光靠网段规则等于裸连。`sync` 时把 hosts 里出现、但不在云端网段里的 GitHub 域名 IP 自动补成 `/32` 重定向规则（上限 `DYN_MAX=24` 条），hosts 一变就同步，下次重写时按新表增删。
-- **切法不是焊死的**。固定的段长和顺序本身就是稳定特征，链路侧按「分片形态」做指纹时换 IP 也没用，所以内置多套切法可轮换，切换前先在临时端口试起一次 ciadpi，起不来就把这条参数拉黑（见「分片切法轮换」）。
+- **切法不是焊死的**。固定的段长和顺序本身就是稳定特征，链路侧按「分片形态」做指纹时换 IP 也没用，所以内置多套切法可轮换，切换前先在临时端口试起一次 ciadpi，起不来就把这条参数拉黑（见「分片切法轮换」）。**默认关闭**（`ST_DESYNC=0`），形态固定为 `ARGS` 里的 `-r 1+s:4`；兜底要换时手动 `sh desync.sh next`。
 - **外发握手改写 MSS**。mangle 表给 GitHub 各网段的外发 SYN 改写 MSS，让第一段更短、握手跨段，值和开关都在配置里（见「MSS clamp」）。
-- **哨兵自愈**。进程或规则丢了自动拉起；探测连续失败进入阈值处置（重拉代理 / 进冷却），并按限速特征轮换切法（见下一节）。
+- **哨兵自愈**。进程或规则丢了自动拉起；探测连续失败进入阈值处置（重拉代理 / 进冷却）；切法轮换默认关闭，开启时按限速特征换（见下一节）。
 - **两个附带工具**。`gist.sh` 走 API 读写 gist（网页被按 SNI 阻断，打不开）；`clean.sh` 在模块目录被手动删掉后负责收尾。
 
 ## 原理

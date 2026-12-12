@@ -547,6 +547,21 @@ pb_log_cap() {
   return 0
 }
 
+# v4.3.6：长驻进程持有的日志单独处理。ghrp 把 -log 指向 ghrp.log 并长期持有该 fd，
+# 走上面的 mv 轮转会让它继续写旧 inode（新文件不涨、旧文件白占空间），所以只能原地截断。
+# 由 log_rotate 统一驱动，哨兵与 service 既有的调用点不需要新增。
+pb_log_cap_open() {
+  _gf=${GHLOG_PATH:-/data/adb/ghsni/ghrp.log}
+  [ -f "$_gf" ] || return 0
+  _gmax=${GHLOG_MAX:-8388608}
+  _gsz=$(wc -c < "$_gf" 2>/dev/null || echo 0)
+  [ "${_gsz:-0}" -le "$_gmax" ] 2>/dev/null && return 0
+  : > "$_gf" 2>/dev/null || return 0
+  chmod 666 "$_gf" 2>/dev/null
+  echo "$(date '+%F %T') [log] ghrp.log 达 ${_gsz} 字节（上限 ${_gmax}），已原地截断" >> "${LOG:-/data/adb/ghsni/log}"
+  return 0
+}
+
 # 兼容既有调用点（哨兵/服务里的 log_rotate 都并到同一实现）
-log_rotate() { pb_log_cap; }
+log_rotate() { pb_log_cap; pb_log_cap_open; }
 

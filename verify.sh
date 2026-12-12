@@ -52,14 +52,26 @@ fi
 n=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- '--dport 443')
 if [ "${n:-0}" -ge 10 ]; then p "规则条数|OK|" "$n 条 443 规则"; else p "规则条数|FAIL|" "只有 ${n:-0} 条，重定向不完整"; fi
 
-# 5) 加速表新鲜度（按 acc-stamp，刷新会更新 acc 的 mtime，不能拿它算龄）
-st=$(cat "$S/acc-stamp" 2>/dev/null)
-now=$(date +%s)
-if [ -n "$st" ] && [ "$now" -gt "$st" ] 2>/dev/null; then
-  age=$(( (now - st) / 60 ))
-  if [ "$age" -le 240 ]; then p "加速表龄|OK|" "${age} 分钟前更新（$(wc -l < "$S/acc") 条）"; else p "加速表龄|FAIL|" "${age} 分钟没更新，表已过期"; fi
+# 5) 加速表
+# v4.3.6：GHACC=0 起这张表不再刷新，判据换成「停用状态与受管域落地」——
+# 表停用了、域也没落到 hosts，才是真故障；只看到 acc-stamp 变旧就判 FAIL 是假失败。
+# GHACC=1 时行为与旧版一致，仍按 acc-stamp 校验表龄。
+if [ "$(sed -n 's/^GHACC=//p' "$MOD/config.conf" 2>/dev/null | head -1)" = "0" ]; then
+  _hd=$(grep -c '^127\.0\.0\.1 ' /system/etc/hosts 2>/dev/null)
+  if [ "${_hd:-0}" -ge 1 ]; then
+    p "加速表|OK|" "已停用（GHACC=0），受管域 ${_hd} 个由反代直取，不依赖该表"
+  else
+    p "加速表|FAIL|" "GHACC=0 但受管域没落到 hosts（${_hd:-0} 条），两条通路都没有"
+  fi
 else
-  p "加速表龄|FAIL|" "acc-stamp 缺失或不可读"
+  st=$(cat "$S/acc-stamp" 2>/dev/null)
+  now=$(date +%s)
+  if [ -n "$st" ] && [ "$now" -gt "$st" ] 2>/dev/null; then
+    age=$(( (now - st) / 60 ))
+    if [ "$age" -le 240 ]; then p "加速表|OK|" "${age} 分钟前更新（$(wc -l < "$S/acc") 条）"; else p "加速表|FAIL|" "${age} 分钟没更新，表已过期"; fi
+  else
+    p "加速表|FAIL|" "acc-stamp 缺失或不可读"
+  fi
 fi
 
 # 6) 解析纠正层

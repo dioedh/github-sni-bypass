@@ -1,6 +1,6 @@
 id=github-sni-bypass
 name=GitHub SNI Bypass (ciadpi)
-version=v4.3.5
-versionCode=203
+version=v4.3.6
+versionCode=204
 author=Delete&
 description=本地跑 ciadpi 分片 + 本地反代复用连接，绕开 GitHub 的 SNI 阻断与页面慢；只接管 GitHub 目标，不占 VPN 槽、不经第三方、不做 MITM。

@@ -1,8 +1,8 @@
 {
-  "version": "v4.3.5",
-  "versionCode": 203,
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v4.3.5/github-sni-bypass-v4.3.5.zip",
-  "sha256": "d4ecc27f3bd0f1693576f57f6ad91698a60a462c24e46aed7b83f8ddee7b5a23",
-  "zipSize": 3056998,
-  "changelog": "v4.3.5：三个不处理的域收口成明文记录 —— gist.github.com（按 SNI + 页面路径拦截：解析到可用 IP 时首页 302，页面与 /discover 一律约 3 秒被断）、ssh.github.com（22 与 443 在多个候选 IP 上都不回 SSH banner，SSH 非 TLS 也走不了 HTTPS 反代）、pipelines.actions.githubusercontent.com（签名 URL，接管即坏）；后两者分别归 blocked 组与 services 组，失败不算致命、不触发换 IP；受管名单仍 20 项，只加记录不动运行逻辑。\nv4.3.4：track 组并入解析轮（补 education，alive 已在内），走「加速表取 IP → 实测 → 写真实 IP」直连通路，不进反代、不占证书；选路改为两级，表与直连都通时按表来，但表须达到 max(10KB/s, 本轮最快者 1/4)，不达标这一轮只用直连，表是唯一探通者时仍用它；明确排除 pipelines（微软共享段，/32 会连带劫持同段其它流量）。\nv4.3.3：受管名单 23→20，撤 alive、education、pipelines 三个收益倒挂项，保留 pkg-containers、github-registry-files、render；无代码改动。"
+  "version": "v4.3.6",
+  "versionCode": 204,
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v4.3.6/github-sni-bypass-v4.3.6.zip",
+  "sha256": "98f3ae9a7608ff2df0286062b6b59d6afa03bf63893d7bbf5ab4b33de48ae345",
+  "zipSize": 3058092,
+  "changelog": "v4.3.6：关掉两处已无收益的动作，补上 ghrp.log 无上限增长的漏洞。GHACC 1→0（受管域已全部指向 127.0.0.1，第三方表的真实 IP 没有落表路径，只剩每 4 小时一轮整表全量实测，是模块里最大的一处连打；手动 sh gh520.sh sync 仍可用）；ST_DESYNC 1→0（反代上游按 hint 直连、不经 ciadpi，切法轮换只剩兜底价值，换形态恰是按分片指纹最易被抓的时机，兜底要换手动 sh desync.sh next）；新增 GHLOG_MAX（默认 8MB）与 pb_log_cap_open，对进程长期持有 fd 的 ghrp.log 只原地截断、不 mv 轮转（实测该文件已涨到 98MB 无人回收）；log_rotate 收敛为一处驱动；verify 第 5 项改名为「加速表」，GHACC=0 验「表已停用且受管域已落到 hosts」。\nv4.3.5：三个不处理的域收口成明文记录 —— gist.github.com（按 SNI + 页面路径拦截）、ssh.github.com（22 与 443 都不回 banner，SSH 非 TLS 进不了 HTTPS 反代）、pipelines.actions.githubusercontent.com（签名 URL，接管即坏）；后两者分别归 blocked 组与 services 组，失败不算致命、不触发换 IP。\nv4.3.4：track 组并入解析轮，走「加速表取 IP → 实测 → 写真实 IP」直连通路，不进反代、不占证书；选路改为两级，表须达到 max(10KB/s, 本轮最快者 1/4)，不达标只用直连。"
 }

@@ -1,3 +1,16 @@
+## v4.3.6 (204)
+- 关掉两处已经不产生收益的动作，并补上 `ghrp.log` 无上限增长的漏洞
+  - `GHACC` 1→0：受管域在 hosts 里统一落地 `127.0.0.1`，第三方表的真实 IP 已无落表路径
+    （`gh520.sh` 自己也跳过 `127.0.0.1` 行），只剩每 4 小时一轮「整表全量实测」，
+    而这是模块里最大的一处连打。手动 `sh gh520.sh sync` 仍可用，拉取与过滤逻辑原样保留
+  - `ST_DESYNC` 1→0：反代上游按 hint 直连，不经 ciadpi 1081，切法轮换只剩兜底价值；
+    换形态恰好是「按分片指纹」最易被抓的时机。兜底要换时手动 `sh desync.sh next`
+  - 新增 `GHLOG_MAX`（默认 8 MB）与 `pb_log_cap_open`：`ghrp` 长期持有日志 fd，
+    mv 轮转会写旧 inode，只能原地截断。实测 2026-12-12 该文件已涨到 98 MB 无人回收
+- `log_rotate` 收敛为一处驱动：主日志走 `pb_log_cap`（mv 留 `.1`），`ghrp.log` 走 `pb_log_cap_open`（截断）
+- `verify.sh` 第 5 项改名「加速表」：`GHACC=0` 验「表已停用且受管域已落到 hosts」，`GHACC=1` 仍验表龄
+- `features.md` 同步三行（加速表、TLS 分片、新增日志上限），README 两处行为描述改为默认关闭
+
 ## v4.3.5 (203)
 - 三个不处理的域收口成明文记录，不再只是散落的注释
   - `DOM_BLOCKED` 由 `gist.github.com` 扩为 `gist.github.com ssh.github.com`
