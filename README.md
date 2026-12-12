@@ -35,6 +35,16 @@
 - 反代直取：带 CA 校验经反代取到主页
 - hosts接管：受管域在 hosts 里指向本机
 
+## 不处理的域
+
+有三个 GitHub 域本模块不碰，原因是拦截发生在网络侧，客户端换 IP、换分片、走反代都躲不开：
+
+- `gist.github.com` —— 按 SNI 加页面路径定向拦截。解析到可用 IP 时首页能返回 302，但页面与 `/discover` 一律约 3 秒被断。要读写 Gist 走 `api.github.com/gists` 和 `gist.githubusercontent.com`，模块自带的 `gist.sh` 就是这条通路。
+- `ssh.github.com` —— 协议层拦截，22 与 443 端口在多个候选 IP 上都不回 SSH banner；SSH 不是 TLS，也进不了 HTTPS 反代。克隆请用 `https://` 地址。
+- `pipelines.actions.githubusercontent.com` —— Actions 的 artifact 上传端点，URL 带签名，接管后签名即失效；它也不在探测范围内，避免误伤。
+
+这三个域在分组表里分别记为 blocked 与 services，失败不计入模块的失败率，也不会触发换 IP——为它们反复换节点只会把能用的节点换掉。
+
 ## 使用
 
 刷入模块后开机生效，无需任何配置；浏览器直接访问 GitHub 即可。需要查看状态或做兜底操作时，点模块的「操作」按钮，会直接在浏览器里打开页面。
