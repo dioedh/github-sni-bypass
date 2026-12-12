@@ -715,11 +715,18 @@ pb_in_list() { # "名单串" 值 -> 0 = 命中
 #   asset  raw / objects / release-assets / media —— 挂了内容拿不到，计入窗口失败率
 #   static avatars / user-images / camo / githubassets —— 只是图标样式，失败只记录
 #   track  遥测域，不关注
-#   blocked 网络侧按 SNI 精确拦截、客户端无解的域（v3.3.6）
-#         取证实测：同 IP 换 SNI=github.com 得 200、换 SNI=gist.github.com 得 000/0.12s RST，
-#         7 个候选 IP × 5 套分片（-s/-A/-d/-f/-o）全灭，root 直连同样 000 —— 不是模块的活。
+#   blocked 网络侧定向拦截、客户端无解的域（v3.3.6 起，v4.3.5 收口为三个）
+#         gist.github.com：同 IP 换 SNI=github.com 得 200、换 SNI=gist.github.com 得
+#           000/0.12s RST；7 个候选 IP × 5 套分片全灭，root 直连同样 000。
+#           2026-12-12 复测：解析 140.82.112.3 时首页 302/1.09s，/discover 与页面直连
+#           000/≈3.1s，follow 跳转 5/5 断 —— 仍成立，按 SNI + 路径拦，不是 IP 问题。
+#         ssh.github.com：2026-12-12 复测 7 个候选 IP × 443、3 个候选 IP × 22 端口，
+#           全部不回 SSH banner（协议层拦截）；SSH 非 TLS，走不了 HTTPS 反代。
+#         pipelines.actions.githubusercontent.com：归 DOM_SERVICES_SKIP，签名 URL，
+#           接管即坏，理由见 config.conf 的 services 段。
 #         这类域不进核心组、不算失败，只如实标注，内容走替代通路（api.github.com/gists、
-#         gist.githubusercontent.com）。第 141 行起的「gist 网页打不开」仍是这个结论。
+#         gist.githubusercontent.com；SSH 克隆改用 https）。第 141 行起的「gist 网页打不开」
+#         仍是这个结论。
 # 分组表在 config.conf（DOM_CORE / DOM_ASSET / DOM_STATIC / DOM_TRACK / DOM_BLOCKED），这里只做查询。
 # 没配 config 时用内置默认值，确保单独 source probe.sh 也能判。
 pb_group() { # 域名 -> core|asset|static|track|blocked|other
