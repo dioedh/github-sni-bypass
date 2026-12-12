@@ -27,3 +27,4 @@
 | 证书免维护 | manual | 根与叶子均按 100 年签发，不需要续签
 | 分层观测 | manual | 启动各阶段（ciadpi / 反代 / 规则对账 / 全程）、每域解析选路、切法变更的耗时写进 `/data/adb/github-sni-bypass/log/stage.log`；只记不改，`STAGE_LOG=0` 可关 |
 | 受管域兜底 | manual | 反代在线时按 `GHRP_DOMAINS` 全额落地 `127.0.0.1`，某域本轮未探通也不会从 `hosts` 消失；非受管域未命中先沿用上一轮 IP，连续 `RS_HOLD_MAX` 轮不通才丢弃 |
+| 不可解域标注 | manual | `gist.github.com`、`ssh.github.com` 归 blocked 组（网络侧按 SNI / 协议拦截，换 IP、分片、反代均无效），不算失败也不触发换 IP；`pipelines.actions.githubusercontent.com` 归 services 组排除（签名 URL，接管即坏）。三者都有替代通路，见 README「不处理的域」 |
