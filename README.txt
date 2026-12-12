@@ -125,6 +125,8 @@ iptables -t mangle -A OUTPUT -d <网段> -p tcp --dport 443 \
 | avatars.githubusercontent.com | ✅ 200 |
 | github.githubassets.com | ✅ |
 | gist.github.com | ❌ 按 SNI 单独拦截，页面打不开；内容走 `gist.githubusercontent.com` 或 `api.github.com/gists` |
+| ssh.github.com | ❌ 协议层拦截，22 与 443 端口在多个候选 IP 上都不回 SSH banner；SSH 非 TLS，走不了 HTTPS 反代，克隆请用 `https://` |
+| pipelines.actions.githubusercontent.com | ❌ 归 services 组排除：artifact 上传端点，URL 带签名，接管即坏；表内 IP 又属微软共享段 |
 
 吞吐参考（真机）：956KB 文件首次 409KB/s、第二次 115KB/s（连续拉会递减）；3 路并发 773 / 649 / 180KB/s，聚合约 1.6MB/s。小文件看着只有几 KB/s 是握手占比造成的假象。
 
