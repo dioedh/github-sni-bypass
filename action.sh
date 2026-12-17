@@ -7,6 +7,8 @@
 REPO_URL="https://github.com/dioedh/github-sni-bypass"
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 [ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
+# lib/proc.sh：判活/取命令行的唯一实现（proc_alive / proc_args）。
+[ -f "$MODDIR/lib/proc.sh" ] && . "$MODDIR/lib/proc.sh"
 # 点「操作」= 入口：起本机 httpd 托管 page/，再用浏览器打开。没有别的 UI 入口。
 # 只监听 127.0.0.1，CGI 只认白名单 op；页面关掉后心跳断，10 分钟内自毁，不留常驻进程。
 # httpd 与 TTL 监视器必须**脱离启动它的 shell**，否则管理器点完「操作」、
@@ -83,8 +85,8 @@ case "$1" in
     echo "  $REPO_URL/releases"
     exit 0 ;;
   clean|cache)
-    rm -f /data/adb/ghsni/probe /data/adb/ghsni/acc-bad
-    echo "已清空：探测缓存、加速表坏名单（代理与 iptables 规则不受影响）"
+    rm -f /data/adb/ghsni/probe
+    echo "已清空：探测缓存（代理与 iptables 规则不受影响）"
     exit 0 ;;
 esac
 # 点「操作」直接打开页面；要看纯文本状态用 sh action.sh status（脚本内部诊断用，不是 UI 入口）
@@ -105,13 +107,13 @@ else
   echo "未运行"
 fi
 
-echo "=== 分片切法（v1.6.5） ==="
-if [ "${ST_DESYNC:-1}" = "1" ] && [ -f "$MODDIR/desync.sh" ]; then
-  echo "  当前：$(sh "$MODDIR/desync.sh" tail)（名字 $(cat /data/adb/ghsni/desync 2>/dev/null | awk '$1=="cur"{print $2}')）"
-  echo "  最近切换：$(cat /data/adb/ghsni/desync 2>/dev/null | awk '$1=="sw"{$1="";print}')"
-  echo "  手切：sh desync.sh next / set <名字>；看全部：sh desync.sh show"
+echo "=== 反代 ghrp（127.0.0.1:443 + [::1]:443 双栈） ==="
+_ghpid=$(pidof ghrp 2>/dev/null)
+if [ -n "$_ghpid" ]; then
+  _ghl=$(awk '$2=="0100007F:01BB" && $4=="0A"{c++} END{print c+0}' /proc/net/tcp 2>/dev/null)
+  echo "  pid=$_ghpid 监听443=${_ghl:-0}"
 else
-  echo "  已关闭（ST_DESYNC=0），用 config 里的 ARGS"
+  echo "  未运行"
 fi
 
 echo "=== MSS clamp（v1.6.5） ==="
@@ -141,8 +143,10 @@ fi
 echo "=== 哨兵 ==="
 if [ -f /data/adb/ghsni/st.pid ]; then
   p=$(cat /data/adb/ghsni/st.pid 2>/dev/null)
-  if [ -n "$p" ] && kill -0 "$p" 2>/dev/null \
-     && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q 'sentinel.sh'; then
+  # 判活走 proc_alive（stat 短读），取命令行走 proc_args（有界读）——都不再把
+  # /proc/<pid>/cmdline 直接喂给 tr：进程中途退出时 tr 会无限重试 read()（v5.5.8 修）。
+  if [ -n "$p" ] && proc_alive "$p" \
+     && proc_args "$p" 2>/dev/null | grep -q 'sentinel.sh'; then
     echo "运行中 pid=$p interval=${ST_INTERVAL:-3600}s 阈值=${ST_FAILS:-3} 次"
   else
     echo "未运行（pid 文件残留或已被其它进程复用，重启模块会重新拉起）"
@@ -151,29 +155,15 @@ else
   echo "未运行"
 fi
 
-echo "=== 解析纠正 ==="
+echo "=== 落地反代 ==="
 if grep -q '>>> ghsni resolve >>>' /system/etc/hosts 2>/dev/null; then
-  echo "hosts：已接管 GitHub 域名，指向实测可用 IP（$(grep -c . /data/adb/ghsni/rs-map 2>/dev/null) 条）"
-  sed 's/^/  /' /data/adb/ghsni/rs-map 2>/dev/null | head -n 8
+  echo "hosts：受管域指向本机回环 127.0.0.1 与 ::1（v4 $(grep -c '^127\.0\.0\.1 ' /data/adb/ghsni/rs-hosts 2>/dev/null) 条 / v6 $(grep -c '^::1 ' /data/adb/ghsni/rs-hosts 2>/dev/null) 条）"
+  sed 's/^/  /' /data/adb/ghsni/rs-hosts 2>/dev/null | head -n 8
 else
-  echo "hosts：未接管（域名交给系统 DNS；系统 DNS 被污染时 GitHub 会打不开）"
+  echo "hosts：未接管（保持系统基线，本轮不回写真实 IP 直连）"
 fi
 echo
-echo "=== GitHub 加速表（主域 IP 表） ==="
-if [ "$(sed -n 's/^GHACC=//p' "$MODDIR/config.conf" 2>/dev/null | head -1)" = "0" ]; then
-  echo "  已停用（GHACC=0）：受管域由反代直取，本表只在手动 sh gh520.sh sync 时更新"
-fi
-if [ -f /data/adb/ghsni/acc ]; then
-  echo "  条数：$(wc -l < /data/adb/ghsni/acc)"
-  ts=$(cat /data/adb/ghsni/acc-stamp 2>/dev/null)
-  [ -n "$ts" ] && echo "  最后更新：$(date -d "@$ts" '+%F %T' 2>/dev/null || echo "$ts")"
-  grep -E '^github\.com |^api\.github\.com ' /data/adb/ghsni/acc | sed 's/^/  /'
-else
-  echo "  未同步（sh gh520.sh sync）"
-fi
-
-echo
-echo "=== 状态表条目（11 张） ==="
+echo "=== 状态表条目 ==="
 show_tbl() {
   if [ -e "$2" ]; then
     echo "  $1：$(grep -c . "$2" 2>/dev/null) 条"
@@ -181,15 +171,41 @@ show_tbl() {
     echo "  $1：无"
   fi
 }
-show_tbl "加速表"      /data/adb/ghsni/acc
-show_tbl "加速表坏IP"  /data/adb/ghsni/acc-bad
-show_tbl "加速表源"    /data/adb/ghsni/acc-src
-show_tbl "加速表时间"  /data/adb/ghsni/acc-stamp
-show_tbl "主站窗口"    /data/adb/ghsni/gh-win
+show_tbl "落地hosts"  /data/adb/ghsni/rs-hosts
 show_tbl "动态规则"    /data/adb/ghsni/dyn
 show_tbl "探测缓存"    /data/adb/ghsni/probe
-show_tbl "切法状态"    /data/adb/ghsni/desync
 show_tbl "MSS值"       /data/adb/ghsni/mss-val
+show_tbl "hint候选"    /data/adb/ghsni/hint-all
+show_tbl "v4网段"      /data/adb/ghsni/meta.cidrs
+show_tbl "v6网段"      /data/adb/ghsni/meta6.cidrs
+
+echo "=== CA 信任 ==="
+_ch=$(cat /data/adb/ghsni/ca/hash 2>/dev/null)
+_ca=0
+if [ -n "$_ch" ]; then
+  for _cx in /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts; do
+    if [ -f "$_cx/$_ch" ]; then
+      [ "$(head -c 27 "$_cx/$_ch" 2>/dev/null)" = "-----BEGIN CERTIFICATE-----" ] && _ca=1
+      break
+    fi
+  done
+fi
+[ "$_ca" = "1" ] && echo "  系统库：已入库 $_ch" || echo "  系统库：缺失或格式不符"
+_cu=$(/system/bin/app_process64 -Djava.class.path="$MODDIR/bin/cert-helper.dex" / CertHelper status /data/adb/ghsni/ca/ca.crt 2>/dev/null | sed -n 's/^alias=//p' | head -n1)
+[ -n "$_cu" ] && echo "  用户库：已登记 $_cu" || echo "  用户库：未登记"
+_ffd=$(sed -n 's/^FF_PREFS_DIR=//p' "$MODDIR/config.conf" 2>/dev/null | head -n1 | tr -d '"')
+_ffk=$(sed -n 's/^FF_PREF_KEY=//p' "$MODDIR/config.conf" 2>/dev/null | head -n1 | tr -d '"')
+_ffn=0
+_ffoff=""
+for _ffl in "$_ffd"/*.xml; do
+  [ -f "$_ffl" ] || continue
+  grep -q "name=\"$_ffk\"" "$_ffl" 2>/dev/null || continue
+  _ffn=$((_ffn + 1))
+  grep -q "name=\"$_ffk\" value=\"true\"" "$_ffl" 2>/dev/null || _ffoff="$_ffoff ${_ffl##*/}"
+done
+if [ "$_ffn" -eq 0 ]; then echo "  火狐第三方根：未安装"
+elif [ -z "$_ffoff" ]; then echo "  火狐第三方根：已开启（$_ffn 个库）"
+else echo "  火狐第三方根：未开启（$_ffoff）"; fi
 
 echo "=== 最近日志 ==="
 tail -8 /data/adb/ghsni/log 2>/dev/null

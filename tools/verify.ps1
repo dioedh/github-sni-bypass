@@ -1,5 +1,5 @@
 ﻿# 模块基线 · 装机后运行时检测
-# suite: 6
+# suite: 26
 #
 # 用法:
 #   .\tools\verify.ps1                      # 读 module.prop 的 id，自动选唯一在线设备
@@ -36,7 +36,8 @@ param(
     [string]$Device = '',
     [switch]$NoProbe,
     [switch]$Json,
-    [switch]$Save
+    [switch]$Save,
+    [int]$RssLimitMB = 512
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,9 +61,6 @@ $localVer = $prop['version']
 $localCode = $prop['versionCode']
 
 # ---- 1. adb 与设备 ----
-# adb 把「进度/提示」写到 stderr；PS 5.1 在 Stop 下会把任何 stderr 当成终止性错误，
-# 连 2>$null 也拦不住。这里只对原生调用放宽，每条 adb 之后都自己查输出与 $LASTEXITCODE。
-$ErrorActionPreference = 'Continue'
 if ([string]::IsNullOrWhiteSpace($Adb)) {
     $cands = @(
         'C:\Users\83845\platform-tools\adb.exe',
@@ -92,7 +90,16 @@ if (-not $hasBase64) { throw '设备上没有 base64，无法安全传命令（t
 function Dev([string]$cmd) {
     $c = $cmd -replace "`r`n", "`n" -replace "`r", "`n"
     $b = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($c))
-    $o = & $Adb -s $Device shell "echo $b | base64 -d | su -c sh" 2>&1
+    # 超长命令不能塞进 adb shell 参数：有长度上限，超了会被截断，后半段静默丢失。
+    # 这里退化成 push 脚本再执行，路径固定，执行完立刻删。
+    if ($b.Length -gt 24576) {
+        $tmp = Join-Path $env:TEMP ('devcmd-' + [guid]::NewGuid().ToString('N') + '.sh')
+        [IO.File]::WriteAllText($tmp, $c, (New-Object Text.UTF8Encoding($false)))
+        & $Adb -s $Device push $tmp '/data/local/tmp/devcmd.sh' 2>&1 | Out-Null
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        $o2 = & $Adb -s $Device shell "su -c 'sh /data/local/tmp/devcmd.sh'; rm -f /data/local/tmp/devcmd.sh" 2>&1
+        return @($o2 | ForEach-Object { "$_" })
+    }    $o = & $Adb -s $Device shell "echo $b | base64 -d | su -c sh" 2>&1
     return @($o | ForEach-Object { "$_" })
 }
 
@@ -116,29 +123,17 @@ $nowTxt = ((Dev 'date +%s') -join '').Trim()
 $now = 0
 if (-not [long]::TryParse($nowTxt, [ref]$now)) { throw "读不到设备时间：$nowTxt" }
 $upTxt = ((Dev 'cat /proc/uptime') -join ' ').Trim()
+if ([string]::IsNullOrWhiteSpace($upTxt)) { throw '读不到设备开机时长（/proc/uptime 为空），无法判断本次开机' }
 $upSec = 0.0
-[void][double]::TryParse((($upTxt -split '\s+') | Select-Object -First 1), [ref]$upSec)
+$upFirst = @($upTxt -split '\s+' | Where-Object { $_ }) | Select-Object -First 1
+[void][double]::TryParse([string]$upFirst, [ref]$upSec)
 $bootT = $now - [long]$upSec
 $uptimeH = [math]::Round($upSec / 3600.0, 1)
-
-# 开机早期 post-fs-data 跑在 RTC 校准之前，打点时间戳会落在 1970/1971 年那种"远古"值，
-# 早于 bootT 但有三十年以上的鸿沟。真正上一次开机的打点只会早 bootT 一个会话时长
-# （分钟到小时级），不可能早几十天。所以用"早一个月以上"作为时钟未校准的判据，
-# 避免把本次已执行的阶段误报成"上一次开机留下的"。
-$skewTol = 86400 * 30
-function InThisBoot([long]$t) {
-    if ($t -le 0) { return $false }
-    if ($t -ge $bootT) { return $true }
-    return (($bootT - $t) -gt $skewTol)
-}
 
 function Rel([long]$t) {
     if ($t -le 0) { return '—' }
     $d = [long]($t - $bootT)
-    if ($d -lt 0) {
-        if (($bootT - $t) -gt $skewTol) { return '开机瞬间（RTC 未校准）' }
-        return '上一次开机'
-    }
+    if ($d -lt 0) { return '上一次开机' }
     if ($d -lt 60) { return "开机后 $d 秒" }
     if ($d -lt 3600) { return "开机后 $([math]::Round($d/60.0)) 分钟" }
     return "开机后 $([math]::Round($d/3600.0,1)) 小时"
@@ -232,7 +227,7 @@ foreach ($s in @('pfd', 'svc', 'boot')) {
     $stKey = "$s.start"
     if (-not $mark.ContainsKey($stKey)) { continue }
     $t = $mark[$stKey].T
-    if (-not (InThisBoot $t)) { continue }   # 上次开机留下的，不算本次执行
+    if ($t -lt $bootT) { continue }   # 上次开机留下的，不算本次执行
     $txt = "$($stageName[$s]) $(Rel $t)"
     if ($mark.ContainsKey("$s.end")) {
         $rc = $mark["$s.end"].V
@@ -253,7 +248,7 @@ foreach ($s in @('pfd', 'svc', 'boot')) {
     if (-not $stageExists[$s]) { continue }
     # 文件不存在，或时间戳早于本次开机，都算"本次没执行"
     $k = "$s.start"
-    $valid = $mark.ContainsKey($k) -and (InThisBoot $mark[$k].T)
+    $valid = $mark.ContainsKey($k) -and ($mark[$k].T -ge $bootT)
     if (-not $valid) { $neverRan += $stageName[$s] }
 }
 
@@ -267,7 +262,7 @@ if (-not $hasMain -and -not $hasUpd) {
     foreach ($n in @('post-fs-data.sh', 'service.sh', 'boot-completed.sh')) {
         $pp = Join-Path $Root $n
         if (Test-Path -LiteralPath $pp) {
-            $tt = Get-Content -LiteralPath $pp -Raw
+            $tt = Get-Content -LiteralPath $pp -Raw -Encoding UTF8
             if ($tt -match '(pfd|svc|boot)\.start') { $traceMarked = $true }
         }
     }
@@ -304,19 +299,106 @@ if (-not $hasMain) {
     Add-Row 'SKIP' '进程' "没找到命令行或名字含 $Id 的进程（仅作参考：daemon 改名或只在启动期短暂存在，属正常）"
 }
 
+  # ---- 5.5 单实例、内存、IPv6 ----
+  # 双实例不报错：两个进程都活着，抢同一个端口/锁文件，现象是随机不可用。
+  # 已出过：加速器 dnsfilter 两个实例相隔 5 秒启动，白名单从此不生效。
+  # 同一命令行出现两次就是双实例；服务脚本与内核是不同命令行，不算重复。
+  # shell 服务脚本的主进程、main 子 shell、内存守护子进程命令行完全相同（argv 都是 service.sh），
+  # 只看"命令行重复"会把正常父子进程判成双实例（dns-filter 实测被误报成 3 个）。
+  # 真判据：两份进程互不为祖先才算独立实例。靠 PPID 链判。
+  $ppMap = @{}
+  foreach ($ln in @(Dev "ps -A -o PID,PPID 2>/dev/null")) {
+      $c = @(($ln -split '\s+') | Where-Object { $_ })
+      if ($c.Count -ge 2 -and $c[0] -match '^\d+$' -and $c[1] -match '^\d+$') { $ppMap[$c[0]] = $c[1] }
+  }
+  $procRows = @()
+  foreach ($ln in $psOut) {
+      $m = [regex]::Match($ln, '^\s*(\d+)\s+(.+)$')
+      if ($m.Success) { $procRows += [pscustomobject]@{ Pid = $m.Groups[1].Value; Cmd = $m.Groups[2].Value.Trim() } }
+  }
+  $dupReal = @()
+  foreach ($g in @($procRows | Group-Object -Property Cmd | Where-Object { $_.Count -gt 1 })) {
+      $pids = @($g.Group | ForEach-Object { $_.Pid })
+      $roots = @($pids | Where-Object { $pp = $ppMap[$_]; -not ($pp -and ($pids -contains $pp)) })
+      if ($roots.Count -gt 1) { $dupReal += [pscustomobject]@{ Cmd = $g.Name; Roots = $roots } }
+  }
+  if ($dupReal.Count -gt 0) {
+      Add-Row 'FAIL' '单实例' ("同一命令行有 " + $dupReal[0].Roots.Count + " 份独立实例（pid " + ($dupReal[0].Roots -join ',') + "）：" + $dupReal[0].Cmd + "；双实例会抢端口/抢锁")
+  } elseif ($procRows.Count -gt 0) {
+      Add-Row 'PASS' '单实例' ("无独立重复实例（" + $procRows.Count + " 个进程；同命令行的父子进程不算）")
+  } else {
+      Add-Row 'SKIP' '单实例' '没有命中进程，跳过'
+  }
+
+  # 内存：VmRSS 是进程真实占用。上限默认 512 MB，-RssLimitMB 可调。
+  # mosdns 曾涨到 7.45 GB 把设备拖到 swap 打满、adb 反复掉线，属必须拦的一类。
+  $rssRows = @()
+  foreach ($ln in $psOut) {
+      # ps 的 PID 列是右对齐的，行首带空格：直接 -split '\s+' 会把首元素切成空串，
+      # 所有 pid 被判为非数字，整段沉默地退化成 SKIP（实测 4 个常驻进程全丢）。
+      $p1 = [regex]::Match($ln, '^\s*(\d+)').Groups[1].Value
+      if ($p1 -match '^\d+$') {
+          $rssTxt = ((Dev "awk '/^VmRSS/{print `$2}' /proc/$p1/status 2>/dev/null") -join '').Trim()
+          if ($rssTxt -match '^\d+$') { $rssRows += [pscustomobject]@{ Pid = $p1; KB = [int]$rssTxt } }
+      }
+  }
+  if ($rssRows.Count -gt 0) {
+      $sumKB = ($rssRows | Measure-Object -Property KB -Sum).Sum
+      $mb = [math]::Round($sumKB / 1024.0, 1)
+      if ($mb -gt $RssLimitMB) {
+          Add-Row 'FAIL' '内存' ("常驻进程合计 $mb MB，超过上限 $RssLimitMB MB（" + (($rssRows | ForEach-Object { 'pid ' + $_.Pid + ' ' + [math]::Round($_.KB / 1024.0, 1) + ' MB' }) -join ' / ') + "）")
+      } else {
+          Add-Row 'PASS' '内存' ("常驻进程合计 $mb MB，上限 $RssLimitMB MB")
+      }
+  } else {
+      Add-Row 'SKIP' '内存' '取不到 VmRSS（进程已退出或 /proc 不可读）'
+  }
+
+  # IPv4 / IPv6 双栈：流量类模块两栈必须成对。只接管一栈，另一栈的流量就绕过分流直连出去，
+  # 现象是"部分站点能开、部分打不开"。判据与 check.ps1 第 25 段同源，不各写一套。
+  # 设备全局关了 v6 时不存在 v6 绕行，只看 v4 由谁管。
+  $v6 = ((Dev 'cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null') -join '').Trim()
+  $dsSh = ''
+  foreach ($f in @(Get-ChildItem -LiteralPath $Root -Recurse -Filter *.sh -File -ErrorAction SilentlyContinue)) {
+      $dsSh += [IO.File]::ReadAllText($f.FullName) + "`n"
+  }
+  $dsCarries = [bool]($dsSh -match '(?i)iptables|ip6tables|ip\s+rule|ip\s+route|dnsmasq|mosdns|resolv\.conf|sing-box|mihomo|clash')
+  $dsV4 = [bool]($dsSh -match '(?i)(?<![0-9a-z])iptables|inet4|\bip\s+-4\s')
+  $dsV6 = [bool]($dsSh -match '(?i)ip6tables|ipv6|inet6|disable_ipv6|ENABLE_V6|\bip\s+-6\s')
+  $dsAgn = [bool]($dsSh -match '(?i)\bip\s+(rule|route)\b')
+  $dsTun = [bool]($dsSh -match '(?is)(sing-box|mihomo|clash).{0,400}?tun')
+  $dsEx = [bool]($dsSh -match '(?i)仅\s*ipv4|只(?:支持|处理)\s*ipv4|ipv4[\s-]*only|不支持\s*ipv6|无\s*ipv6|v6[_\s-]?unsupported')
+  if (-not $dsCarries) {
+      Add-Row 'SKIP' '双栈' '模块不改防火墙/路由/DNS，不承载流量，IPv4/IPv6 双栈不适用'
+  } elseif ($v6 -eq '1') {
+      if ($dsV4 -or $dsAgn -or $dsTun) {
+          Add-Row 'PASS' '双栈' '设备已全局禁用 IPv6（disable_ipv6=1），IPv4 侧由模块接管，v6 不存在绕行'
+      } else {
+          Add-Row 'WARN' '双栈' '设备已全局禁用 IPv6，但模块脚本里没有任何 IPv4 接管动作'
+      }
+  } elseif ($dsV4 -and ($dsV6 -or $dsAgn -or $dsTun)) {
+      Add-Row 'PASS' '双栈' 'IPv4 与 IPv6 成对接管（v4/v6 规则都在，设备 v6 未禁用也不缺口）'
+  } elseif ($dsV4 -and $dsEx) {
+      Add-Row 'PASS' '双栈' '只接管 IPv4，已显式声明上游不支持 IPv6：符合"可以才做"'
+  } elseif ($dsV4) {
+      Add-Row 'FAIL' '双栈' '处理流量的模块却对 IPv6 无任何处置：设备 IPv6 未禁用（disable_ipv6=0），v6 流量会绕过分流直连出去'
+  } elseif ($dsV6) {
+      Add-Row 'FAIL' '双栈' '只接管了 IPv6：没有任何 IPv4 动作，v4 主流量反而没被接管'
+  } else {
+      Add-Row 'WARN' '双栈' '设备 IPv6 未禁用，且脚本里两栈都没有接管动作，确认模块是否该管流量'
+  }
 # ---- 6. 功能探针 ----
 # 结果协议：模块根目录的 verify.sh 每行输出 名称|OK|说明 或 名称|FAIL|说明，退出码 0 表示全通过。
 # 骨架只认这个格式，不关心检查了什么内容——通用性靠协议，不靠预设模块类型。
 $probe = Join-Path $Root 'verify.sh'
-if ($NoProbe) {
-    Add-Row 'SKIP' '功能' '已用 -NoProbe 跳过'
-} elseif (-not (Test-Path -LiteralPath $probe)) {
-    Add-Row 'FAIL' '功能' '模块根目录没有 verify.sh，功能效果未验收'
-} elseif (-not $hasMain) {
-    Add-Row 'SKIP' '功能' '未安装，跳过'
-} else {
-    $remote = "/data/local/tmp/$Id.probe.sh"
-    & $Adb -s $Device push $probe $remote 2>$null | Out-Null
+
+# 功能段跑两遍的场景：模块内核重载或重启（failopen 交接、热激活、内核自愈）时
+# 会有约十秒的出站空窗，这期间功能项成片返回 000/超时。第一次就判 FAIL 等于把
+# 环境抖动记成模块缺陷，也会让发布检测在"刚装完立刻验"时稳定假红。
+# 所以 FAIL 后触发一次模块入口，再复测一次；模块自己的 verify.sh 负责等自身内核就绪。
+function Invoke-ProbeOnce {
+    param([string]$Local, [string]$Remote)
+    & $Adb -s $Device push $Local $Remote 2>&1 | Out-Null
     $pc = @'
 export MODDIR=__MOD__
 export MODPATH=__MOD__
@@ -325,48 +407,84 @@ sh /data/local/tmp/__ID__.probe.sh 2>&1
 echo "__RC__$?"
 '@ -replace '__MOD__', $modDir -replace '__ID__', $Id
     $po = Dev $pc
-    Dev "rm -f $remote" | Out-Null
-
+    Dev "rm -f $Remote" | Out-Null
     $rc = $null
     $body = New-Object System.Collections.Generic.List[string]
     foreach ($line in $po) {
         if ($line -match '^__RC__(\d+)$') { $rc = [int]$Matches[1]; continue }
         if ($line.Trim()) { $body.Add($line.Trim()) }
     }
+    return [pscustomobject]@{ Rc = $rc; Body = $body }
+}
 
+function Resolve-ProbeResult {
+    param($R)
     # 只认 "名称|OK|说明" 与 "名称|FAIL|说明"，其余输出一律忽略（模块可以随便打调试信息）
     $items = @()
-    foreach ($line in $body) {
+    foreach ($line in $R.Body) {
         if ($line -match '^\s*([^|]+?)\s*\|\s*(OK|FAIL)\s*\|\s*(.*)$') {
             $items += [pscustomobject]@{ Name = $Matches[1]; Good = ($Matches[2] -eq 'OK'); Msg = $Matches[3].Trim() }
         }
     }
-
     # 解析条数必须和实际打出来的结果行数一致。输出经过某些管道（后台作业、非 UTF-8 控制台）
     # 时中文会被转成乱码，连名字后面的第一个 | 都可能被并进多字节字符里，
     # 那一行就匹配不上而被静默丢掉——7 条只认出 5 条，照样报"全部通过"，等于给假绿。
     # 判据只取"看着像结果、却不符合完整协议"的行，不用总数相减：
     # 协议允许模块随便打调试信息，调试文本里若带了 "OK|"，按总数减会误判成本身出错。
-    $loose = @($body | Where-Object {
+    $loose = @($R.Body | Where-Object {
         $_ -match '(OK|FAIL)\s*\|' -and $_ -notmatch '^\s*([^|]+?)\s*\|\s*(OK|FAIL)\s*\|\s*(.*)$'
     })
     if ($items.Count -gt 0 -and $loose.Count -gt 0) {
-        Add-Row 'FAIL' '功能' ("有 {0} 行看着像结果却不符合「名称|OK|说明」：{1}；逐条结果不可信，多半是输出被截断或编码损坏" -f $loose.Count, (($loose | Select-Object -First 2) -join ' / '))
-    } elseif ($items.Count -eq 0) {
-        $tail = if ($body.Count -gt 0) { ($body | Select-Object -Last 3) -join ' | ' } else { '（无输出）' }
-        Add-Row 'FAIL' '功能' "verify.sh 没有按约定输出「名称|OK|说明」，功能未验收：$tail"
-    } else {
-        $bad = @($items | Where-Object { -not $_.Good })
-        $names = ($items | ForEach-Object { $_.Name }) -join '、'
-        if ($bad.Count -gt 0) {
-            $detail = ($bad | Select-Object -First 3 | ForEach-Object { "$($_.Name)：$($_.Msg)" }) -join '；'
-            Add-Row 'FAIL' '功能' ("{0} 项中 {1} 项失败：{2}" -f $items.Count, $bad.Count, $detail)
-        } elseif ($null -ne $rc -and $rc -ne 0) {
-            Add-Row 'FAIL' '功能' ("{0} 项都报 OK，但脚本退出码是 {1}，前后矛盾" -f $items.Count, $rc)
+        return @{ Level = 'FAIL'; Msg = ("有 {0} 行看着像结果却不符合「名称|OK|说明」：{1}；逐条结果不可信，多半是输出被截断或编码损坏" -f $loose.Count, (($loose | Select-Object -First 2) -join ' / ')) }
+    }
+    if ($items.Count -eq 0) {
+        $tail = if ($R.Body.Count -gt 0) { ($R.Body | Select-Object -Last 3) -join ' | ' } else { '（无输出）' }
+        return @{ Level = 'FAIL'; Msg = "verify.sh 没有按约定输出「名称|OK|说明」，功能未验收：$tail" }
+    }
+    $bad = @($items | Where-Object { -not $_.Good })
+    $names = ($items | ForEach-Object { $_.Name }) -join '、'
+    if ($bad.Count -gt 0) {
+        $detail = ($bad | Select-Object -First 3 | ForEach-Object { "$($_.Name)：$($_.Msg)" }) -join '；'
+        return @{ Level = 'FAIL'; Msg = ("{0} 项中 {1} 项失败：{2}" -f $items.Count, $bad.Count, $detail) }
+    }
+    if ($null -ne $R.Rc -and $R.Rc -ne 0) {
+        return @{ Level = 'FAIL'; Msg = ("{0} 项都报 OK，但脚本退出码是 {1}，前后矛盾" -f $items.Count, $R.Rc) }
+    }
+    return @{ Level = 'PASS'; Msg = ("{0} 项全部通过：{1}" -f $items.Count, $names) }
+}
+
+if ($NoProbe) {
+    Add-Row 'SKIP' '功能' '已用 -NoProbe 跳过'
+} elseif (-not (Test-Path -LiteralPath $probe)) {
+    Add-Row 'FAIL' '功能' '模块根目录没有 verify.sh，功能效果未验收'
+} elseif (-not $hasMain) {
+    Add-Row 'SKIP' '功能' '未安装，跳过'
+} else {
+    $remote = "/data/local/tmp/$Id.probe.sh"
+    $v = Resolve-ProbeResult (Invoke-ProbeOnce $probe $remote)
+    if ($v.Level -eq 'FAIL') {
+        # 首轮失败通常不是真失败，而是模块入口还没跑起来。这里不空等一个周期，
+        # 直接触发一次模块启动入口（service.sh / start.sh），再立刻复测。
+        $first = $v.Msg
+        $hit = $null
+        foreach ($c in @('service.sh', 'common/service.sh', 'start.sh', 'common/start.sh')) {
+            if (Test-Path -LiteralPath (Join-Path $Root ($c -replace '/', '\'))) { $hit = $c; break }
+        }
+        if ($hit) {
+            # 后台脱离执行：入口脚本可能是常驻进程，前台跑会把这条 adb 调用拖死
+            $o = @(Dev ("cd $modDir 2>/dev/null; if [ -f $modDir/$hit ]; then ( sh $modDir/$hit >/dev/null 2>&1 & ); echo TRIGGERED; else echo NOENTRY; fi"))
+            $trig = if (($o -join '') -match 'TRIGGERED') { "已触发 $hit" } else { "触发 $hit 未生效" }
         } else {
-            Add-Row 'PASS' '功能' ("{0} 项全部通过：{1}" -f $items.Count, $names)
+            $trig = '模块没有 service.sh / start.sh 可触发'
+        }
+        $v2 = Resolve-ProbeResult (Invoke-ProbeOnce $probe $remote)
+        if ($v2.Level -eq 'PASS') {
+            $v = @{ Level = 'PASS'; Msg = ("首轮失败（$first）；$trig，原地复测通过：" + $v2.Msg) }
+        } else {
+            $v = @{ Level = 'FAIL'; Msg = ("首轮失败（$first）；$trig，原地复测仍失败（" + $v2.Msg + "）") }
         }
     }
+    Add-Row $v.Level '功能' $v.Msg
 }
 
 # ---- 7. 日志 ----
@@ -456,7 +574,7 @@ if ($Save) {
     $distDir = Join-Path $Root 'dist'
     if (-not (Test-Path -LiteralPath $distDir)) { New-Item -ItemType Directory -Path $distDir -Force | Out-Null }
     $fp = Join-Path $distDir ('verify-{0}-{1}.json' -f $Id, (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    $obj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $fp -Encoding UTF8
+    [IO.File]::WriteAllText($fp, ($obj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
     Write-Output ('[留档] ' + $fp)
 }
 

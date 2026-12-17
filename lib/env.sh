@@ -9,9 +9,11 @@
 # （否则新网段既不接管 443 也不做 MSS）。对账函数在 lib/cover.sh，
 # 所以 cover.sh 必须在 meta.sh 之前载入；cover.sh 又依赖 probe.sh 的锚点。
 
-[ -n "$MODDIR" ] || # 绝对化：用相对路径启动（cd 到模块目录后 sh ./service.sh）时 "${0%/*}" 是 "."，
-# 会让「按模块路径找进程」这类判断全部失效——实测哨兵被数成 0 个、重复实例清不掉。
-MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+if [ -z "$MODDIR" ]; then
+  # 绝对化：用相对路径启动（cd 到模块目录后 sh ./service.sh）时 "${0%/*}" 是 "."，
+  # 会让「按模块路径找进程」这类判断全部失效——实测哨兵被数成 0 个、重复实例清不掉。
+  MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+fi
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
 
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
@@ -22,11 +24,21 @@ MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/lib/state.sh" ] && . "$MODDIR/lib/state.sh" && state_migrate
 
 # 探测层与规则层都只定义函数、不执行动作，先载入不会产生副作用
+[ -f "$MODDIR/lib/ratelimit.sh" ] && . "$MODDIR/lib/ratelimit.sh"
 [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 [ -f "$MODDIR/lib/cover.sh" ] && . "$MODDIR/lib/cover.sh"
 [ -f "$MODDIR/lib/hint.sh" ] && . "$MODDIR/lib/hint.sh"
+[ -f "$MODDIR/lib/ghrp.sh" ] && . "$MODDIR/lib/ghrp.sh"
 
 # 自更新层：算出 GH_COVER / GH_META_SRC / GH_META_AGE，并在覆盖变化时对账规则
 [ -f "$MODDIR/lib/meta.sh" ] && . "$MODDIR/lib/meta.sh" && meta_load
+
+# 纯净度门：依赖上面 meta 算出的 GH_COVER / GH_V6_COVER 作权威段集
+[ -f "$MODDIR/lib/purity.sh" ] && . "$MODDIR/lib/purity.sh"
+
+# 火狐信任层：证书装配/巡检 + shared_prefs 与 Gecko 开关。只定义函数，载入无副作用。
+# 必须挂在这里：service.sh（开机）与 sentinel.sh（周期巡检）都要用 ff_trust，
+# 各入口自己 . 一遍就会出现两处定义漂移（v4.9.1 之前 service.sh 就自带一份）。
+[ -f "$MODDIR/lib/fftrust.sh" ] && . "$MODDIR/lib/fftrust.sh"
 
 export MODDIR

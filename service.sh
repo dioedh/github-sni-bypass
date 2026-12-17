@@ -4,6 +4,8 @@
 # 骨架规范要求优先用 MMT 注入的 MODDIR，只有没注入时才自己算。
 [ -n "$MODDIR" ] || MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
+# 权限由进程 umask 决定，不靠调用方的默认值（adb/su 侧常见 000：mkdir 建 777、>> 建 666）
+umask 022
 # 骨架打点：执行段靠这两个文件判断，缺了装上去测不出跑没跑（不要删）
 # 打点写在 /data/adb/<id>/run，不能写模块目录：升级是整目录替换，写在里面会随包一起被换掉，
 # tools\verify.ps1 第 [3] 项就永远读不到 svc.start。
@@ -19,35 +21,23 @@ log() { type pb_log_cap >/dev/null 2>&1 && pb_log_cap; echo "$(date '+%F %T') $*
 # 本地反代：只听 127.0.0.1，出站直连真实 IP，不经任何第三方。
 # 必须降权到普通 uid：nat 表里 uid0 是 RETURN 例外，root 出站是裸连，
 # 等于绕过本模块的分片链路，反代就白跑了。
-start_ghrp() {
-  [ "${GHRP_ENABLE:-0}" = "1" ] || { log "反代未开启（GHRP_ENABLE=0）"; return 0; }
-  [ -x "$MODDIR/bin/ghrp" ] || { log "ERROR 反代二进制缺失，跳过"; return 1; }
-  _gp=${GHRP_PORT:-443}
-  chmod 711 /data/adb/ghsni 2>/dev/null
-  : >> /data/adb/ghsni/ghrp.log 2>/dev/null; chmod 666 /data/adb/ghsni/ghrp.log 2>/dev/null
-  for p in $(pidof ghrp); do kill -9 "$p" 2>/dev/null; done
-  _i=0
-  while [ $_i -lt 15 ] && [ -n "$(pidof ghrp)" ]; do sleep 0.2; _i=$((_i+1)); done
-  _gp_hint=$(hint_get 2>/dev/null)
-  nohup "$MODDIR/bin/ghrp" -addr "127.0.0.1:$_gp" -ca /data/adb/ghsni/ca \
-    -log /data/adb/ghsni/ghrp.log -uid 2000 \
-    -allow "${GHRP_ALLOW:-github.com,githubusercontent.com,githubassets.com,github.dev,ghcr.io}" \
-    -pass="${GHRP_PASSTHROUGH:-1}" \
-    -hint "$_gp_hint" \
-    -seed "${GHRP_SEED:-140.82.112.3 140.82.112.4 140.82.113.3 140.82.113.4 140.82.114.3 140.82.114.4 20.205.243.166}" \
-    </dev/null >/dev/null 2>&1 &
-  _i=0
-  while [ $_i -lt 30 ]; do
-    netstat -tln 2>/dev/null | grep -q "127.0.0.1:$_gp" && break
-    sleep 0.1; _i=$((_i+1))
-  done
-  if netstat -tln 2>/dev/null | grep -q "127.0.0.1:$_gp"; then
-    log "ghrp started pid=$(pidof ghrp) port=$_gp"
-    return 0
-  fi
-  log "ERROR ghrp 未监听 $_gp，hosts 保持真实 IP"
-  return 1
-}
+# ghrp 启停唯一实现在 lib/ghrp.sh（开机拉起与哨兵热重启共用同一份参数拼法），
+# 由 lib/env.sh 载入段 source；这里不再本地定义。
+
+# ---- 火狐用户库信任 ----
+# 证书层（装配 + 巡检 + 进程快照对账）唯一实现在 lib/fftrust.sh：ff_ca_audit / ff_ca_install / ff_trust。
+# 搬走的理由：用户库只写 per-user 目录（与手动安装同口径，不写 legacy keychain 全局库），
+# 且用户库会被系统在重启/切换用户/清凭据时重建，只靠开机装一次会长时间假绿；
+# 巡检入口要同时给 service.sh（开机）和 sentinel.sh（周期）用，留在 service.sh 里哨兵调不到。
+
+
+# 火狐第三方根开关：把 FF_PREFS_DIR 下凡含 FF_PREF_KEY 的库全部幂等置 true。
+# 火狐运行中不写：SharedPreferences 走内存缓存，退出时回写磁盘，运行中改会被覆盖甚至损坏文件。
+# 写入前后保留原属主/权限/SELinux 隔离 category，否则火狐读不到（丢了 app_data_file 的 c 标签等于目录隔离失效）。
+# 火狐退出后补写：服务启动时火狐正在跑的话，上面只能跳过。
+# ff_pref / ff_pref_js / ff_pref_watch 的实现全部在 lib/fftrust.sh（唯一真源），
+# 看护进程本体是独立入口 lib/ffwatch.sh —— 必须有自己的 argv，否则每热重启就多留一个
+# 同 argv 的壳，撞单实例判据还白耗电。
 
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 [ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
@@ -56,54 +46,123 @@ CIPORT=${CIPORT:-1081}
 # v3.7.0：开机先回收死垃圾。上次会话被强杀（SIGKILL）时 probe 的
 # 工作目录来不及自清，一天下来能留几十项。
 type state_gc >/dev/null 2>&1 && state_gc
+type rl_gc >/dev/null 2>&1 && rl_gc
+type neg_gc >/dev/null 2>&1 && neg_gc
+type doh_gc >/dev/null 2>&1 && doh_gc
 ARGS_BASE=${ARGS_BASE:-"-E -i 127.0.0.1"}
-# v1.6.5：分片参数改由 desync.sh 提供（切法轮换）。ST_DESYNC=0 时才用 config 里的整串 ARGS
-if [ "${ST_DESYNC:-1}" = "1" ] && [ -f "$MODDIR/desync.sh" ]; then
-  TAIL=$(sh "$MODDIR/desync.sh" tail 2>/dev/null)
-  [ -z "$TAIL" ] && TAIL="-r 1+s:4"
-  ARGS="$ARGS_BASE -p $CIPORT $TAIL"
-else
-  ARGS=${ARGS:-"$ARGS_BASE -p $CIPORT -r 1+s:4"}
-fi
+# 出站切法唯一真源在 config.conf 的 ST_CIADPI_EXTRA：
+#   -r 1+s:4  TLS record 在 SNI 处切断并分 4 段重发（常规分片）
+#   -o 1+s:1  SNI 段走 OOB（带外）乱序发送；实测这是 gist.github.com 这类
+#             「SNI 被抽样 RST」的域唯一能过的通道（-f/-d 单纯假包/乱序实测无效）
+ARGS=${ARGS:-"$ARGS_BASE -p $CIPORT ${ST_CIADPI_EXTRA:--r 1+s:4 -o 1+s:1}"}
 
-# v1.5.7：握手参数自适应。ciadpi 自带 -A：检测到 torst / redirect / ssl_err 时就地换 desync
+# 握手参数自适应。ciadpi 自带 -A：检测到 reset / redirect / ssl_err 时就地换分片
 # 参数（-s / -f / -o 之类轮着试），-u 把试出来的参数按 IP 缓存住，避免每次都重试。
 if [ "${ST_ARG_AUTO:-0}" = "1" ]; then
   ARGS="$ARGS -A ${ST_ARG_AUTO_SPEC:-t,r,s,n} -L ${ST_ARG_AUTO_MODE:-2} -T ${ST_ARG_AUTO_T:-5} -u ${ST_ARG_AUTO_CACHE:-3600}"
 fi
 
-# v1.4.9：service.sh 加互斥。它开头会「杀掉所有 ciadpi 再启动」，
-# 两个实例撞在一起时，先起的那个刚起来就被后来的杀掉，后来的又抢不到端口，
-# 结果是两头空（日志里表现为「ERROR ciadpi 启动失败」+ 几秒没代理）。
-# v1.5.1：抢锁改成「建目录」——mkdir 是原子的，不会出现两个实例同时看到「没锁」
-# 再把 pid 写进同名文件（给排查和体检看）。.d 目录存在就代表锁被占。
-LOCK=${GHSNI_TMP:-/data/local/tmp}/ghsni-svc.lock
-LOCKD="$LOCK.d"
-if ! mkdir "$LOCKD" 2>/dev/null; then
-  lp=$(cat "$LOCK" 2>/dev/null)
-  if [ -n "$lp" ] && [ -r "/proc/$lp/cmdline" ] && \
-     tr '\0' ' ' < "/proc/$lp/cmdline" 2>/dev/null | grep -q 'service\.sh'; then
-    log "另一个 service.sh 正在跑（pid=$lp），本次直接退出（exit 3）"
-    exit 3
-  fi
-  # 残留锁（上个实例被 kill -9）：清掉再抢一次
-  rm -rf "$LOCKD"; rm -f "$LOCK"
-  if ! mkdir "$LOCKD" 2>/dev/null; then
-    log "抢锁失败（另一个实例刚抢到），本次退出（exit 3）"
-    exit 3
-  fi
-fi
-echo $$ > "$LOCK"
-trap 'rm -f "$LOCK"; rmdir "$LOCKD" 2>/dev/null' EXIT INT TERM
-
+# ---- 系统证书库：选主之前先装配 ----
+# 为什么在选主门之前：deploy 热启动触发的那次 service.sh 走的是「主进程在位且服务已就绪」
+# 分支，直接 exit 3，后面所有步骤都不执行——实测证书装配段因此一次没跑到，系统库继续空着，
+# 带校验的 curl 依旧 000。装配是幂等的（已生效时两次 ls 就返回），放在门之前不会拖慢启动，
+# 却保证「让位退出 / 热重启 / 正常启动」三种结局下证书都在位。实现唯一在 lib/cacert.sh。
 chmod 755 "$MODDIR/bin/ciadpi" 2>/dev/null
+chmod 755 "$MODDIR/bin/ghrp" 2>/dev/null
+if [ -f "$MODDIR/lib/cacert.sh" ]; then
+  . "$MODDIR/lib/cacert.sh"
+  ca_install_all || log "WARN 系统证书库装配未完成，详见 /data/adb/ghsni/ghrp-ca.log"
+fi
+
+# 单实例：按 PID 选主，与 sentinel.sh（v3.9.1）同一套判据。
+# v4.8.6 退役 mkdir 锁：它有两个真漏洞，2026-12-16 实测三个 service.sh 并存
+# （25017 / 27391 / 9673，ghrp 被反复重建，443 出现拒绝连接窗口，验收 000）：
+#   1) EXIT trap 写死在共享路径上、不校验持有者，先退出的实例会把活实例的锁目录删掉，
+#      于是新实例又进得来；trap 还会被子 shell 继承，任一子进程退出同样删锁；
+#   2) mkdir 成功到 echo $$ 之间有几毫秒空窗，这期间 LOCKD 在、LOCK 无内容，
+#      后来的实例会判成「残锁」直接 rm -rf 再抢。
+# 判定式没有抢占窗口。进程归属（谁能被算成「本模块的 service.sh」）唯一实现在
+# lib/proc.sh：只按绝对路径 grep 会漏掉 `cd $MODDIR && sh ./service.sh` 起的实例，
+# 实测 30392 / 30946 两份就是这么并存的。取同模块实例里最小的 pid 当主：
+# 比我小就是已在运行（exit 3），只有全比我大（重复/残留）时我才接管并清掉它们。
+[ -f "$MODDIR/lib/proc.sh" ] && . "$MODDIR/lib/proc.sh"
+_me=$$
+_pids=$(svc_pids "$MODDIR" 2>/dev/null | tr '\n' ' ')
+
+# 停机入口：deploy 热启动前调用，按同一套归属规则停掉所有本模块实例（不看 pid 顺序）。
+# 单独做成子命令而不是让 deploy 自己 pkill，是为了避免两处各写一份归属判据漂移。
+# 必须放在选主之前：否则新 pid 更小时会先被判成「已在运行」直接 exit 3，什么也停不掉。
+if [ "${1:-}" = "--stop" ]; then
+  for _p in $_pids; do kill -9 "$_p" 2>/dev/null; done
+  # 常驻进程也归本入口停：svc_pids 只认 cmdline 含 service.sh 的脚本实例，看不见
+  # $MODDIR/bin/ghrp 与 $MODDIR/bin/ciadpi。deploy 热启动靠在 --stop 之后选主接管，
+  # 若只停脚本实例，_svc_ready 仍判「ciadpi + ghrp 在 + 443 规则在」为就绪 → exit 3 让位，
+  # 旧 ghrp 带着旧二进制继续跑（实测 v5.1.7 装完 pidof ghrp 仍是 18177、bin/ghrp 已是新指纹）。
+  # 归属按 cli 里出现本模块二进制的绝对路径判，不按进程名模糊匹配（本机另有同名二进制）。
+  # 读取走 lib/proc.sh 的 proc_args：旧写法 `tr '\0' ' ' < /proc/<pid>/cmdline` 在
+  # 进程于 -r 检查后退出时会让 tr 无限重试 read()，实测空转 12 分钟吃满一个核（v5.5.8 修）。
+  # 先 proc_sh_like 预筛 comm：全量 proc_args 扫 1069 进程 = 16s，预筛后 2s（v5.5.9）。
+  for _pd in /proc/[0-9]*; do
+    _pp=${_pd#/proc/}
+    [ "$_pp" = "$$" ] && continue
+    proc_sh_like "$_pp" || continue
+    _pcl=$(proc_args "$_pp") || continue
+    case "$_pcl" in
+      *"$MODDIR/bin/ghrp"*|*"$MODDIR/bin/ciadpi"*|*"$MODDIR/sentinel.sh"*)
+        kill -9 "$_pp" 2>/dev/null ;;
+    esac
+  done
+  for _p in $(pidof ghrp 2>/dev/null); do kill -9 "$_p" 2>/dev/null; done
+  for _p in $(pidof ciadpi 2>/dev/null); do kill -9 "$_p" 2>/dev/null; done
+  # 停机即清热文件：/data/local/tmp 是 shell_data_file，残留下来任何应用都能读到这份上游快照。
+  # 清理放在停机入口，而不是等卸载，是为了「停了就不该留」——卸载也会走这里一次。
+  rm -f /data/local/tmp/ghsni-hint 2>/dev/null
+  log "service.sh --stop：已按归属判据停 $(printf '%s' "$_pids" | wc -w) 个实例（调用方 pid=$$）"
+  exit 0
+fi
+
+# 选主三态门（v5.0.9 根因修复）。旧口径只比 pid 年龄：更老的实例哪怕卡死、半启动、
+# 残留子壳，新实例也直接 exit 3 —— 现场实测 6 份残留而 ghrp 进程为空，链路静默躺倒。
+# 现在先判「在场 peer 是不是真把服务带起来了」，再决定让位还是接管：
+#   1) 有 peer 还在启动窗口内（< SVC_BUSY_MAX 秒）：别打断正在启动的主进程，让位 exit 3；
+#   2) 窗口外但服务真就绪（ciadpi/ghrp 在、443 规则在）：健康主进程在位，让位 exit 3；
+#   3) 窗口外且服务未就绪：peer 是卡死/孤儿，清掉再接管。
+SVC_BUSY_MAX=${SVC_BUSY_MAX:-60}
+_svc_ready() {
+  [ -n "$(pidof ciadpi 2>/dev/null)" ] || return 1
+  [ "${GHRP_ENABLE:-1}" = "0" ] && return 0
+  [ -n "$(pidof ghrp 2>/dev/null)" ] || return 1
+  [ "$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "--to-ports $CIPORT")" -gt 0 ]
+}
+_busy=0
+for _p in $_pids; do
+  [ "$_p" = "$_me" ] && continue
+  [ -d "/proc/$_p" ] || continue
+  _age=$(svc_peer_age "$_p" 2>/dev/null)
+  case "${_age:-}" in ''|*[!0-9]*) _age=99999 ;; esac
+  [ "$_age" -lt "$SVC_BUSY_MAX" ] && _busy=1
+done
+if [ -n "$_pids" ]; then
+  if [ "$_busy" = "1" ]; then
+    log "service.sh 另有实例处于启动窗口内（${SVC_BUSY_MAX}s），本次让位退出（pid=$$）"
+    exit 3
+  fi
+  if _svc_ready; then
+    log "service.sh 主进程在位且服务已就绪，本次退出（pid=$$）"
+    exit 3
+  fi
+  log "在场 peer 已超出启动窗口但服务未就绪，判定为卡死/残留，接管清理（pid=$$）"
+  for _p in $_pids; do
+    [ "$_p" = "$_me" ] && continue
+    kill -9 "$_p" 2>/dev/null
+  done
+fi
 
 # ---- 分层耗时观测的起点（只读时间，不改变任何分支）----
 # probe.sh 只定义函数，先载入才能用 pb_now_ms / stg
 [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 _SVC_BOOT0=$(pb_now_ms 2>/dev/null || echo 0)
 _svc_now() { pb_now_ms 2>/dev/null || echo 0; }
-_svc_mark() { echo "$_SVC_BOOT0"; }
 
 # v1.4.5：开机顺手清一次超长日志（哨兵 tick 里也会调）
 if [ -f "$MODDIR/hosts-conf.sh" ]; then
@@ -144,13 +203,7 @@ _i=0
 while [ $_i -lt 15 ] && [ -n "$(pidof ciadpi)" ]; do sleep 0.2; _i=$((_i+1)); done
 
 # 启动透明代理
-# v2.4.0：清掉被中断的 pb_batch 临时目录。pb_batch 正常结束会自删，但进程被 kill -9
-# 或检测中途断开时来不及，会留下 /data/adb/ghsni/pb.<pid> 累积占用。
-# 此刻哨兵尚未拉起、不会并发探测，删是安全的。
-rm -rf "${GHSNI_TMP:-/data/local/tmp}"/.ghsni-pb.* 2>/dev/null
-# v3.7.5：pb_batch 的中间目录在 v3.1 之后迁到了状态目录（${PB_TMP:-/data/adb/ghsni/pb}.$$），
-# 上面那条只清旧位置，真实残留一直没人清。这里按新位置补一条。
-rm -rf "${STATE_DIR:-/data/adb/ghsni}"/pb.* 2>/dev/null
+rm -f "${STATE_DIR:-/data/adb/ghsni}"/pb.* 2>/dev/null || true
 _t_ci=$(_svc_now)
 "$MODDIR/bin/ciadpi" $ARGS -D -w "$PIDFILE"
 # v3.0.6：等 pidfile 落地且进程活着再往下走，最多 3s（原来固定睡 2s）。
@@ -165,7 +218,7 @@ done
 if [ -z "$(pidof ciadpi)" ]; then
   log "ERROR ciadpi 启动失败（端口 $CIPORT 可能被占用，或 bin/ciadpi 不可执行）"
   # v2.3.0：代理起不来时绝不能把重定向留着——443 全指到无人监听的端口会瞬间被拒，比不通更糟。
-  # 摘干净并标 direct，GitHub 回落纯直连；哨兵会在 ST_FB_TRY_EVERY 后再试拉起。
+  # 摘干净死端口规则，待哨兵下一轮重建主路径（不回纯直连）。
   [ -f "$MODDIR/fallback.sh" ] && sh "$MODDIR/fallback.sh" drop >/dev/null 2>&1
   exit 1
 fi
@@ -175,8 +228,13 @@ echo proxy > /data/adb/ghsni/fb 2>/dev/null
 
 # 反代要在 ciadpi 之后起：它自己的出站也走 ciadpi 的分片链路。
 _t_gh=$(_svc_now)
-start_ghrp
+ghrp_start
 [ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _t_gh )) "反代启动"
+
+# 系统证书库已在选主门之前装配（见文件上部「选主之前先装配」），此处不再重复调用。
+
+# 把本地 CA 登记进 Conscrypt 用户库，供火狐企业根读取（系统库那条轨另由 lib/cacert.sh 装）
+ff_trust
 
 # 重建 iptables 规则（幂等）
 # v3.6.7：三族规则（nat 443 / QUIC / MSS）整体搬进 lib/cover.sh 的唯一实现对账，
@@ -204,14 +262,12 @@ fi
 # 不能卡在启动路径上。旧版本挂上去的 hosts 覆盖由 resolve.sh 自己处理（渲染前先 umount）。
 if [ -f "$MODDIR/resolve.sh" ]; then
   . "$MODDIR/resolve.sh"
-  ( sh "$MODDIR/resolve.sh" sync ) >> "$LOG" 2>&1 &
+  ( sh "$MODDIR/resolve.sh" sync boot ) >> "$LOG" 2>&1 &
 fi
 
 # v1.4.3：补上不在 GH_COVER 的 GitHub IP（/32 动态规则）
 if [ -f "$MODDIR/hosts-conf.sh" ]; then
   . "$MODDIR/hosts-conf.sh"
-  # v3.3.6：先清测速残留规则，再同步动态网段——残留会排在 uid0 之前，root 出站被拽进代理
-  race_cleanup
   dyn_apply
   log "iptables: 动态 /32 规则 $(cat /data/adb/ghsni/dyn 2>/dev/null | wc -l) 条"
   # v3.4.4：清孤儿——旧格式（无 comment）遗留、状态文件里又不认识的 /32 443 规则。
@@ -220,7 +276,7 @@ if [ -f "$MODDIR/hosts-conf.sh" ]; then
   # v3.5.1：GH_COVER 是多行字符串，必须单行化再给 awk（裸换行会让 awk 报 newline in string，
   # 归属判定恒假 → 落在云端网段里的动态 /32 被误当孤儿删掉）
   _cfl=$(cidr_flat 2>/dev/null || printf '%s\n' $GH_COVER | tr '\n' ' ')
-  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -v -- '--comment ghsni-dyn' | grep -v -- '--comment ghsni-race' | grep -v -- '--comment ghsni-pages' | while read -r _ol; do
+  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -v -- '--comment ghsni-dyn' | while read -r _ol; do
     _od=$(printf '%s\n' "$_ol" | sed -n 's/.*-d \([0-9][0-9.]*\/[0-9]*\) .*/\1/p')
     [ -n "$_od" ] || continue
     printf '%s\n' "$_keep" | grep -qxF "$_od" && continue
@@ -266,12 +322,6 @@ if type cover_rules_sync >/dev/null 2>&1; then
   cover_rules_sync force
   type ghrp_out_sync >/dev/null 2>&1 && ghrp_out_sync
   log "iptables: 动态项并入后 $(cover_rules_status 2>/dev/null)"
-  if type pages_rules_sync >/dev/null 2>&1; then pages_rules_sync; fi
-fi
-
-# 后台同步 GitHub 加速表（超过 GHACC_MAX_AGE 才拉，未同步过则立刻拉）
-if [ "${GHACC:-1}" = "1" ] && [ -f "$MODDIR/gh520.sh" ]; then
-  sh "$MODDIR/gh520.sh" maybe >/dev/null 2>> "$LOG" &
 fi
 
 # 启动哨兵；GHSNI_NO_SENTINEL 由哨兵自己重跑 service.sh 时设置，避免递归拉起
@@ -294,28 +344,12 @@ fi
 
 # v3.3.9：启动预热。ciadpi 的 -A 结果按 IP 缓存（-u 3600），但缓存冷启动是空的：
 # 用户第一次访问某个目标 IP 时，ciadpi 才现场试参，静默丢弃要等满 -T 秒，
-# 用户看到的就是「点开发布页先转半天」。这里在规则就绪后逐域打一发，
-# 把每个目标 IP 的可用参数提前探出来写进缓存，之后用户点击直接命中。
-# 顺序执行（并发会让 ciadpi 同时试参，反而互相拖慢），全程后台，不影响启动。
+# 用户看到的就是「点开发布页先转半天」。规则就绪后逐域打一发，把每个目标 IP 的
+# 可用参数提前探出来写进缓存，之后用户点击直接命中。
+# v5.0.9：预热本体拆到 lib/warmup.sh 独立入口（独立 argv + 目录锁），
+# 不再用继承 service.sh argv 的内联子壳，避免撞单实例判据。
 if [ "${ST_WARMUP:-1}" = "1" ] && [ -z "$GHSNI_NO_SENTINEL" ]; then
-  (
-    sleep 6
-    _wu_t=${ST_WARMUP_T:-8}
-    _wu_ok=0
-    _wu_bad=""
-    _wu_list="github.com api.github.com raw.githubusercontent.com avatars.githubusercontent.com objects.githubusercontent.com release-assets.githubusercontent.com codeload.github.com github.githubassets.com user-images.githubusercontent.com camo.githubusercontent.com media.githubusercontent.com pkg-containers.githubusercontent.com collector.github.com github.io githubstatus.com api.individual.githubcopilot.com"
-    for _wd in $_wu_list; do
-      _wc=$(su 2000 -c "curl -s -o /dev/null -m $_wu_t -w '%{http_code} %{time_total}' https://$_wd/" 2>/dev/null)
-      case "$_wc" in
-        2*|3*|4*) _wu_ok=$((_wu_ok + 1)) ;;
-        *) _wu_bad="$_wu_bad $_wd(${_wc%% *})" ;;
-      esac
-    done
-    log "预热：$_wu_ok 个域已把 -A 参数写进 IP 缓存${_wu_bad:+；仍不通：$_wu_bad}"
-    # v3.6.7：预热证据另存一个戳。日志按大小轮转（ghsni.log → .1），
-    # 一次轮转就把「预热已跑」这条唯一证据切走，检测侧只能看到"没预热"。
-    printf '%s %s\n' "$(date +%s 2>/dev/null)" "$_wu_ok" > /data/adb/ghsni/warm.stamp 2>/dev/null
-  ) &
+  nohup sh "$MODDIR/lib/warmup.sh" </dev/null >>"$LOG" 2>&1 &
 fi
 [ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _SVC_BOOT0 )) "启动全程（到 svc.end）"
 date +%s > "$RUNDIR/svc.end" 2>/dev/null

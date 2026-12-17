@@ -1,0 +1,1912 @@
+// ghrp —— 本地 TLS 反向代理（Android/arm64 版，按 4.3.6 行为重建并在其上对齐现役口径）
+// 受管域在 hosts 里指向 127.0.0.1，本进程用自签叶子证书完成握手，
+// 再以直连（或经本地 SOCKS5/ciadpi）的方式向上游真实 IP 发起独立 TLS 连接。
+//
+// 与 Windows 蓝本的两处差异（均由现役进程实测口径定死，不许改动语义）：
+//   1) -uid 不再忽略：root 拉起后在 loadCA 之后、监听之前 Setgroups→Setgid→Setuid，
+//      与现役进程 Uid/Gid=2000、CapEff=0 一致；
+//   2) 内置兜底表从写死 5 域改为 11 域「段族 × 末位族」运行期展开，不写死单个 IP。
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/md5" //nolint:gosec // OpenSSL 的 subject_hash_old 口径就按 MD5 定义，只用来生成文件名
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// rotLog 是带尺寸上限的日志写入器：超过上限就把当前文件改名为 .1 后重开，
+// 避免 ghrp.log 无限增长（实测曾到 98MB）。
+type rotLog struct {
+	mu   sync.Mutex
+	path string
+	max  int64
+	f    *os.File
+	size int64
+}
+
+func newRotLog(path string, max int64) *rotLog {
+	r := &rotLog{path: path, max: max}
+	r.open()
+	return r
+}
+
+func (r *rotLog) open() {
+	f, err := os.OpenFile(r.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	if st, err := f.Stat(); err == nil {
+		r.size = st.Size()
+	}
+	r.f = f
+}
+
+func (r *rotLog) rotateLocked() {
+	if r.f != nil {
+		r.f.Close()
+		r.f = nil
+	}
+	_ = os.Remove(r.path + ".1")
+	if err := os.Rename(r.path, r.path+".1"); err != nil {
+		// 改名失败（被杀软/索引占用）时继续写原文件，至少不丢日志
+		r.open()
+		return
+	}
+	r.size = 0
+	r.open()
+}
+
+func (r *rotLog) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.f == nil {
+		r.open()
+		if r.f == nil {
+			return 0, os.ErrClosed
+		}
+	}
+	if r.size > 0 && r.size+int64(len(p)) > r.max {
+		r.rotateLocked()
+	}
+	n, err := r.f.Write(p)
+	r.size += int64(n)
+	return n, err
+}
+
+type proxy struct {
+	allowed  []string
+	seed     []string
+	direct   []string
+	cliHint  map[string][]string
+	hintMu   sync.RWMutex
+	hintPath string
+	roots    *x509.CertPool
+	upALPN   []string
+	certMu   sync.Mutex
+	certs    map[string]*tls.Certificate
+	caCert   *x509.Certificate
+	caKey    *ecdsa.PrivateKey
+	resMu    sync.Mutex
+	resCache map[string]resEntry
+	// edgeMu 保护 edges 与 pref —— 选路状态只有这一份真源。
+	//
+	// 结构缺陷（v5.2.8 重构）：旧实现有三张选路表，两种键：
+	//   pref[host] → ip   按域记（对）
+	//   lat[ip]    → ms   按 IP 记（错）
+	//   fail[ip]   → 时刻 按 IP 记（错）
+	// 而一条边缘能不能用，是 (域, IP) 二元组的属性，不是 IP 自己的属性——
+	// 实测同一条 2606:50c0:8000::133，对 raw 是 404/0.68s，对 avatars 是 000/5s；
+	// 同一条 185.199.111.153，对 avatars 是 000/3.05s，对 raw 却是可用的。
+	// 三张表口径不一致的后果：
+	//   ① raw 在 8000::133 上成功一次，lat 就把它记成全局 680ms，于是 avatars 也去直取它，
+	//      落空后旧版还会把这条 IP 全局拉黑 10 分钟 —— 连本来能用的 raw 一起拖死；
+	//   ② 坏边缘表落盘只写 "IP\t时刻"，重启后更无从区分是哪个域用坏的。
+	// 于是出现「同一个域一会通一会不通、raw 时快时慢」，前后台都对不上。
+	// 现在合成一张 map，键固定为 host|ip，延迟、判死、选中三件事只在这里存。
+	edgeMu sync.Mutex
+	edges  map[string]*edgeState
+	pref   map[string]string
+	// edgePath 是坏边缘表的落盘位置（留空=只在内存）。失败表原先只活在进程里，
+	// 而本模块每次启停、哨兵每次重建都会重启 ghrp（实测日志里 188 次启动），
+	// 内存表随进程一起消失，同一批坏 IP 立刻又被选中：实测 20.205.243.168 一个 IP
+	// 被降级 16 次、20.247.166.65 10 次，跨了十几次重启。落盘后重启不再清记忆。
+	edgePath string
+	// edgeWrites 记录落盘追加次数，每 64 次做一次整体裁剪，避免文件无限增长。
+	edgeWrites int
+	// 出站 Transport 按域分开建，重放时只作废该域的空闲连接。
+	// 共享一个 Transport 时 CloseIdleConnections 是实例级的，会把这个 Transport 上
+	// 所有 host 的空闲连接一起关掉——页面并发几十个资源，一条撞坏边缘就把其余域
+	// 已建好的连接全废掉，每个请求都要重走 TCP+TLS（经 ciadpi 分片每次数百 ms 起）。
+	upMu sync.Mutex
+	ups  map[string]*http.Transport
+	// 扫描层（v5.4.3）：探测全在后台，请求侧只查表。移植自 FastGithub 的
+	// GithubScanService + GithubContextCollection，结构见 scanner.go。
+	scan *scanIndex
+	// kickMu / kickAt 防抖：同一域 30s 内只唤醒一次补扫，避免页面并发几十连接刷爆后台。
+	kickMu sync.Mutex
+	kickAt map[string]time.Time
+	// 官方网段（候选的唯一权威真源）：官方优先、镜像兜底、12h 刷新，见 meta.go。
+	metaMu     sync.RWMutex
+	metaNets   []v4net
+	metaGroups map[string][]v4net
+	metaExact4 []string
+	metaExact6 []string
+	metaSrc    string
+	metaAt     time.Time
+}
+
+// edgeState 是「某个域 × 某条边缘 IP」的实测状态，键为 host|ip（见 proxy.edges 注释）。
+type edgeState struct {
+	ms     int64     // 最近一次握手成功耗时（毫秒），0 表示没有可用实测
+	exp    time.Time // ms 的有效期，过期即作废重新测
+	deadAt time.Time // 判死时刻，零值表示未判死
+}
+
+type resEntry struct {
+	ips []string
+	exp time.Time
+}
+
+var (
+	certDir  string
+	caFile   string
+	keyFile  string
+	frontMap = map[string]string{}
+	socksAdr string
+	upALPN   = []string{"h2", "http/1.1"}
+	leafKey  *ecdsa.PrivateKey
+	// dialSem 是全局拨号闸，容量 dialMax。拨号握手在飞数超过上限的候选排队等令牌，
+	// 排队不占单条 3s 拨号预算；请求被前台取消时立即退出等待，不留在队列里。
+	dialSem = make(chan struct{}, dialMax)
+)
+
+const (
+	dialPerIP = 3 * time.Second
+	raceN     = 6 // 每波并发握手的候选条数
+	// raceWaves 只封顶，不固定：真实波次由候选条数决定（见 raceWavesFor）。
+	// 旧值固定 2 是 v5.2.8 的真缺陷：候选池铺全后资源域有 36 条（v6 12 + v4 24），
+	// 固定 2 波只试到 8 条，活位若排在后面就永远试不到，整域被判「全部候选失败」，
+	// 现场就是 release-assets 6.5s 才失败、avatars 12s 超时。现在按候选数派生波次，
+	// 让活位一定落在某波里。
+	raceWaves = 4
+	// raceDialRetry 是第 2 波及以后的单条拨号预算。首波用 dialPerIP（3s）给足余量，
+	// 后续波已经是在「首波全败」之后赌，正常边缘 200-400ms 就出结果，没必要每条占满 3s：
+	// 收紧到 1.2s 才能让 36 条候选在浏览器耐心内走完。
+	raceDialRetry = 1200 * time.Millisecond
+
+// edgeVerifyTo 是「竞速胜出后验首响应」的单次预算（v5.4.1 起）。
+// 为什么必须有这一关：raceUpstream 的胜出判据只有 TLS 握手成功，而握得上不等于这条边缘
+// 在服务这个前端——实测 185.199.108.133 对 objects 握手 233ms 后一个字节不回、
+// 185.199.108.154 对 favicons 回 500。旧实现要等真正请求撞上 ResponseHeaderTimeout(5s)
+// 才判坏边缘、再换边缘重放最多 3 次，前台就是 12.0s 挂死（验收里 githubapp/dev 恒
+// `000 12.003s`、private-user-images `404 10.7s` 都是这笔账）。校验前移后，坏边缘在选路
+// 当场就被判死，不会再进连接池，首屏不会为它等十秒。
+edgeVerifyTo = 2 * time.Second
+	latTTL        = 10 * time.Minute
+	resTTL        = 10 * time.Minute
+	// dialMax 是全局同时在飞的「建连 + TLS 握手」上限。旧版每域 raceN×raceWaves
+	// 各自并发、全局没有闸：11 个资源域一起被火狐拉起时，几十条握手同时在飞，把本机
+	// 端口、连接表和 ciadpi 分片通道打满，候选在自己 3s 窗口内超时，被误判成坏边缘
+	// （实测反复验证过的活边缘 2606:50c0:8000::154 整族被拉黑）。
+	//
+	// v5.2.6 根因：闸只有 5，而 dialUpstream 每个新连接都拉 raceN×raceWaves 竞速，
+	// 想拿 4 条令牌 → 浏览器并发一开，请求全在排队等令牌，就绪被拖进 8 秒
+	// （现场实测 raw 就绪=7.957s，总=10.591s）。现在拨号侧先走「已知好 IP 单条直取」，
+	// 稳态每域只占 1 条令牌，闸抬到 12 才够 11 域并发；竞速只在首次或好 IP 已死时发生，
+	// 此时 4 条一波仍在 12 以内，不再把后续请求堵死。
+	dialMax    = 12
+	// ipFailTTL 是「一条边缘被证明不能用」的记忆时长。旧值 60s 太短：实测
+	// 20.205.243.168 对 github.com / codeload 恒回 400（TCP 只要 205ms），60 秒一到它
+	// 又凭速度回到首波，于是每次开主站都先吃一次 Bad Request。抬到 10 分钟，让它在
+	// 下一轮快照重建（哨兵 120s 一轮）之前都进不了候选。
+	ipFailTTL  = 10 * time.Minute
+	// fastMaxMs 是「已知好 IP 直取」的可接受上限：超过它说明这条边缘已经劣化，
+	// 本次仍用已建好的连接，但撤掉偏好，让下一轮竞速换一条更快的。
+	fastMaxMs = 1200
+)
+
+// ---------- 内置兜底：段族 × 末位族 ----------
+//
+// hosts 把受管域全指向 127.0.0.1，系统解析拿不到真实地址，二进制自身必须有一份兜底。
+// 候选生成（纯动态，v5.7.0）：官方 /32 与 /128 精确地址 + 官方大段 × 实测学习末位
+// coreNets/azFam 与逐域 case）是“经验值表”，只有人跟着现场改才不失效，与“一劳永逸”
+// 相反。地址面完全由官方 meta（12h、官方优先）与 shell 实时 DoH 解析驱动。
+func (p *proxy) candidates(host string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(ips []string) {
+		for _, ip := range ips {
+			if ip == "" || seen[ip] {
+				continue
+			}
+			seen[ip] = true
+			out = append(out, ip)
+		}
+	}
+
+	// ② 官方权威段：精确地址 + 大段×学习末位（过滤不制造空池，见 filterGitHub）。
+	add(p.filterGitHub(p.candidatesMeta(host)))
+	return out
+}
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:8766", "监听地址（只允许本机回环）")
+	allow := flag.String("allow", "github.com,githubusercontent.com,githubassets.com,github.dev,ghcr.io", "允许代理的域名后缀，逗号分隔")
+	caDir := flag.String("ca", "/data/adb/ghsni/ca", "CA 与缓存目录")
+	logFile := flag.String("log", "", "日志文件（留空输出到 stderr）")
+	hint := flag.String("hint", "", "启动时由模块带进来的「域名 IP」结果，分号分隔")
+	hintFile := flag.String("hintfile", "", "运行期热重载的上游快照文件（mtime 变化即原地换池，不重启进程）")
+	seed := flag.String("seed", "", "github.com 系的最后兜底上游 IP，空格或逗号分隔")
+	initOnly := flag.Bool("init", false, "只生成/读取 CA 并打印落位信息，不启动服务")
+	probeHost := flag.String("probe", "", "自检：直连该域名并打印对端证书与校验结果后退出")
+	showRoots := flag.Bool("roots", false, "自检：打印可用根证书数量后退出")
+	showTable := flag.Bool("table", false, "自检：打印受管域兜底候选（段族展开结果）后退出")
+	alpn := flag.String("alpn", "h2,http/1.1", "出站 ALPN，逗号分隔")
+	uidFlag := flag.Int("uid", 0, "降权到该 uid（root 拉起时生效；0 表示不降权，Windows 版语义保留）")
+	pass := flag.Bool("pass", true, "未知 SNI 直通：不在许可后缀的域名原样转发")
+	ffront := flag.String("front", "", "SNI 前置：域名=替身SNI，逗号分隔")
+	fsocks := flag.String("socks", "", "出站走本地 SOCKS5（如 ciadpi 127.0.0.1:1081）")
+	fdirect := flag.String("direct", "", "直连域名（后缀匹配）：这些域先直连，失败再走 SOCKS")
+	edgeFail := flag.String("edgefail", "", "坏边缘表的落盘文件（留空则只在内存；降权进程写不进 /data/adb，故落在 /data/local/tmp）")
+	domains := flag.String("domains", "", "受管域名清单（逗号分隔），真源是 config.conf 的 GHRP_DOMAINS")
+	flag.Parse()
+
+	// 受管域清单只认 -domains：config.conf 的 GHRP_DOMAINS 是唯一真源，启动脚本原样传进来。
+	// 二进制里不再抄一份，所以这里为空就是调用方漏传，直接拒绝启动而不是悄悄用默认表。
+	// 例外：-init 只生成/读取 CA 并打印指纹（cacert.sh 用它装配系统证书库），全程不碰域清单，
+	// 对它是必需参数就会把证书装配打死——v5.3.2 现场就是每次 -init 都 FATAL，系统库一张都没装进。
+	managedDomains := splitList(*domains)
+	if len(managedDomains) == 0 && !*initOnly {
+		fatal("缺少 -domains：受管域清单的真源是 config.conf 的 GHRP_DOMAINS，必须由启动脚本传入")
+	}
+
+	certDir = *caDir
+	caFile = filepath.Join(certDir, "ca.crt")
+	keyFile = filepath.Join(certDir, "ca.key")
+	upALPN = splitList(*alpn)
+	frontMap = parseFront(*ffront)
+	socksAdr = strings.TrimSpace(*fsocks)
+
+	// 自检口：把受管域的兜底展开结果原样打印出来，用于核对「段族 × 末位族」有没有落进二进制。
+	// 判据要求可自证（§14），所以不靠 strings 猜，直接问进程。
+	if *showTable {
+		// 否则打印出来的是“还没起床”的空表，自证会失真。
+		tp := &proxy{}
+		tp.ensureMeta(context.Background())
+		for _, h := range managedDomains {
+			ips := tp.candidates(h)
+			fmt.Printf("%s\t%d\t%s\n", h, len(ips), strings.Join(ips, ","))
+		}
+		return
+	}
+
+	if *logFile != "" {
+		if err := os.MkdirAll(filepath.Dir(*logFile), 0o755); err == nil {
+			log.SetOutput(newRotLog(*logFile, 8<<20))
+		}
+	}
+	log.SetFlags(log.LstdFlags)
+
+	p := &proxy{allowed: splitList(*allow), seed: splitList(*seed), direct: splitList(*fdirect), cliHint: parseHint(*hint), hintPath: strings.TrimSpace(*hintFile), edgePath: strings.TrimSpace(*edgeFail),
+		certs: map[string]*tls.Certificate{}, resCache: map[string]resEntry{}, pref: map[string]string{}, edges: map[string]*edgeState{}}
+	// 扫描层要在降权之前建好（补扫时读状态目录是 root 权限），但扫描本身在后台线程跑。
+	p.scan = newScanIndex()
+	p.kickAt = map[string]time.Time{}
+	if err := p.loadCA(); err != nil {
+		fatal("CA 初始化失败: %v", err)
+	}
+	// 出站校验用的根池必须在 -probe / -roots / 服务三个入口之前就装好，
+	// 否则 -probe 拿空池去验上游证书，必然报 unknown authority。
+	p.roots = loadRoots(filepath.Join(certDir, "store"))
+	if *initOnly {
+		// CA_HASH_NAME 是脚本与二进制的唯一契约：post-fs-data.sh 按这一行拿系统库文件名。
+		// 缺了这行，脚本在解析处直接 abort，整条系统库挂载一次都不会执行（v5.0.9 现场事故）。
+		// 改键名必须同步改 post-fs-data.sh，tools\check.local.ps1 有断言守着。
+		fmt.Printf("CA=%s\nKEY=%s\nSUBJECT=%s\nNOTAFTER=%s\nCA_HASH_NAME=%s\n",
+			caFile, keyFile, p.caCert.Subject.CommonName, p.caCert.NotAfter.Format("2006-01-02"), certHashName(p.caCert))
+		return
+	}
+	if *showRoots {
+		fmt.Printf("ROOTS=%d\n", len(p.roots.Subjects()))
+		return
+	}
+	if *probeHost != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		c, ip, err := p.dialUpstream(ctx, *probeHost)
+		if err != nil {
+			fmt.Printf("PROBE=FAIL %s %v\n", *probeHost, err)
+			os.Exit(1)
+		}
+		cs := c.(*tls.Conn).ConnectionState()
+		fmt.Printf("PROBE=OK %s ip=%s tls=%d\n", *probeHost, ip, cs.Version)
+		c.Close()
+		return
+	}
+	if *hint != "" {
+		log.Printf("hint 载入 %d 个域名", len(p.cliHint))
+	}
+	p.ups = map[string]*http.Transport{}
+	// 坏边缘表要在降权之前载入：root 阶段读得到 /data/adb 与 /data/local/tmp，
+	// 载入后统一把落盘文件放开到可写，否则降权到 uid 2000 之后 append 会 EACCES，
+	// 落盘就变成「只读一次、之后永不更新」的空架。
+	p.loadEdgeFail()
+	// 冷启时不载入就等于把整个大段候选面归零。
+	// 监听必须在降权之前：443 是特权端口，降到 uid 2000 后再 bind 会 EPERM。
+	// 现役进程实测口径就是「root 先绑 443，再降权，然后 CapEff=0 只做转发」。
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		fatal("监听失败: %v", err)
+	}
+	// 权威段（官方优先、镜像兜底、12h）：必须等 443 起来之后再拉——受管域在 hosts 里
+	// 指向 127.0.0.1，拉取本身要经本进程自己的反代出站，监听未起时拉必然失败。
+	// 放后台：两源各 10s 上限，不许挡住首屏。
+	go p.ensureMeta(context.Background())
+	// 双栈监听：受管域在 hosts 里同时指向 127.0.0.1 与 ::1。火狐的 AAAA 查询拿的是真实
+	// IPv6（2606:50c0::），只监听 IPv4 时浏览器按 Happy Eyeballs 会挑那条 IPv6 裸连
+	// Fastly——绕过反代、绕开坏边缘保护，实测 raw 走 v6 要 3.84s，资源域整页转圈十几秒。
+	// IPv6 回环必须一起接住；绑不上直接 fatal：hosts 已经指了 ::1，缺这个监听等于把
+	// 一半请求打空，静默降级比启动失败更难查。
+	_port := ""
+	if _, pt, e := net.SplitHostPort(*addr); e == nil {
+		_port = pt
+	} else {
+		fatal("监听地址解析失败（-addr 需要 host:port 形式）: %v", e)
+	}
+	ln6, err6 := net.Listen("tcp6", net.JoinHostPort("::1", _port))
+	if err6 != nil {
+		fatal("IPv6 回环监听失败（hosts 已把受管域指到 ::1，缺它会整片连不上）: %v", err6)
+	}
+	// 降权：CA 私钥是 0600、只有 root 能读，所以必须放在 loadCA 之后；
+	// 端口已绑好，此后出站与转发都在 uid 2000 下跑。
+	// -init / -probe / -roots 三个自检口在脚本里以 root 跑，不降权。
+	if err := demote(*uidFlag); err != nil {
+		fatal("降权失败: %v", err)
+	}
+	ch := make(chan net.Conn, 64)
+	go p.acceptLoop(ln, ch, *pass)
+	go p.acceptLoop(ln6, ch, *pass)
+	// 两条后台扫描线（对应 FastGithub 的两个 HostedService）：
+	// 全量扫描先跑一轮再按 2h 间隔；结果复扫每 1min 只复扫已可用集合。
+	sctx, scancel := context.WithCancel(context.Background())
+	defer scancel()
+	go p.scanAllLoop(sctx, managedDomains)
+	go p.scanResultLoop(sctx)
+	// 快照热重载：哨兵重写 -hintfile 后这里 20s 内原地换池，不 kill 进程、不断在途连接。
+	if p.hintPath != "" {
+		go p.watchHint(p.hintPath, 20*time.Second)
+	}
+	srv := &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
+	log.Printf("ghrp 启动：监听 %s + %s（双栈），允许后缀 %v，CA 到期 %s", *addr, ln6.Addr(), p.allowed, p.caCert.NotAfter.Format("2006-01-02"))
+	if err := srv.Serve(&chanListener{ch: ch, addr: ln.Addr()}); err != nil {
+		fatal("服务退出: %v", err)
+	}
+}
+
+// ---------- 监听与 SNI 分流 ----------
+
+type chanListener struct {
+	ch   chan net.Conn
+	addr net.Addr
+}
+
+func (l *chanListener) Accept() (net.Conn, error) {
+	c, ok := <-l.ch
+	if !ok {
+		return nil, errors.New("closed")
+	}
+	return c, nil
+}
+func (l *chanListener) Close() error   { return nil }
+func (l *chanListener) Addr() net.Addr { return l.addr }
+
+type prefixConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c *prefixConn) Read(b []byte) (int, error) { return c.r.Read(b) }
+
+func (p *proxy) acceptLoop(ln net.Listener, ch chan net.Conn, passthru bool) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go p.handleConn(c, ch, passthru)
+	}
+}
+
+func (p *proxy) handleConn(raw net.Conn, ch chan net.Conn, passthru bool) {
+	_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
+	hello, sni, err := readHello(raw)
+	if err != nil || sni == "" {
+		raw.Close()
+		return
+	}
+	if !p.isAllowed(sni) {
+		if passthru {
+			p.rawPassthrough(raw, hello, sni)
+		} else {
+			raw.Close()
+		}
+		return
+	}
+	cert, err := p.leafFor(sni)
+	if err != nil {
+		log.Printf("签发叶子失败 %s: %v", sni, err)
+		raw.Close()
+		return
+	}
+	cfg := &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}
+	pc := &prefixConn{Conn: raw, r: io.MultiReader(bytes.NewReader(hello), raw)}
+	tc := tls.Server(pc, cfg)
+	if err := tc.Handshake(); err != nil {
+		raw.Close()
+		return
+	}
+	_ = tc.SetDeadline(time.Time{})
+	ch <- tc
+}
+
+func (p *proxy) rawPassthrough(raw net.Conn, hello []byte, sni string) {
+	defer raw.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	up, err := dialTarget(ctx, sni, "443")
+	if err != nil {
+		return
+	}
+	defer up.Close()
+	if _, err := up.Write(hello); err != nil {
+		return
+	}
+	go func() { io.Copy(up, raw); up.Close() }()
+	io.Copy(raw, up)
+}
+
+func (p *proxy) isAllowed(host string) bool {
+	host = strings.ToLower(host)
+	for _, s := range p.allowed {
+		if host == s || strings.HasSuffix(host, "."+s) {
+			return true
+		}
+	}
+	return false
+}
+
+// readHello 读到完整 ClientHello 并取出 SNI（返回已读字节，供后续复用）。
+func readHello(c net.Conn) ([]byte, string, error) {
+	buf := make([]byte, 0, 4096)
+	tmp := make([]byte, 1024)
+	for len(buf) < 16384 {
+		n, err := c.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+			if sni, ok := parseSNI(buf); ok {
+				return buf, sni, nil
+			}
+		}
+		if err != nil {
+			return buf, "", err
+		}
+	}
+	return buf, "", errors.New("ClientHello 过大或缺少 SNI")
+}
+
+func parseSNI(b []byte) (string, bool) {
+	if len(b) < 5 || b[0] != 0x16 {
+		return "", false
+	}
+	recLen := int(b[3])<<8 | int(b[4])
+	if len(b) < 5+recLen {
+		return "", false
+	}
+	h := b[5 : 5+recLen]
+	if len(h) < 4 || h[0] != 1 {
+		return "", false
+	}
+	hsLen := int(h[1])<<16 | int(h[2])<<8 | int(h[3])
+	if len(h) < 4+hsLen {
+		return "", false
+	}
+	body := h[4 : 4+hsLen]
+	if len(body) < 34 {
+		return "", false
+	}
+	i := 34
+	if i >= len(body) {
+		return "", false
+	}
+	sidLen := int(body[i])
+	i += 1 + sidLen
+	if i+2 > len(body) {
+		return "", false
+	}
+	csLen := int(body[i])<<8 | int(body[i+1])
+	i += 2 + csLen
+	if i >= len(body) {
+		return "", false
+	}
+	compLen := int(body[i])
+	i += 1 + compLen
+	if i+2 > len(body) {
+		return "", false
+	}
+	extLen := int(body[i])<<8 | int(body[i+1])
+	i += 2
+	end := i + extLen
+	if end > len(body) {
+		end = len(body)
+	}
+	for i+4 <= end {
+		et := int(body[i])<<8 | int(body[i+1])
+		el := int(body[i+2])<<8 | int(body[i+3])
+		i += 4
+		if i+el > end {
+			break
+		}
+		if et == 0 && el >= 3 {
+			d := body[i : i+el]
+			nl := int(d[3])<<8 | int(d[4])
+			if 5+nl <= len(d) {
+				return string(d[5 : 5+nl]), true
+			}
+		}
+		i += el
+	}
+	return "", false
+}
+
+// ---------- CA 与叶子证书 ----------
+
+// loadRoots 装出站校验用的根池。
+//
+// 为什么要读 ca/store，而不是只靠 x509.SystemCertPool：
+// Android 上没有 /etc/ssl/certs 这套路径，Go（CGO 关闭）拿到的系统池是空的——
+// 实测同一个二进制在设备上 ROOTS=0，上游一律报 unknown authority；
+// 而模块已把 /system/etc/security/cacerts 拷进 ca/store（现役二进制 -roots 报 ROOTS=146）。
+// 所以这里两路合并：先取系统池（Windows 等平台有），再逐个吃 store 里的证书文件；
+// 同一份根池给 -roots / -probe / 服务三个入口用，三处口径不许分叉。
+func loadRoots(storeDir string) *x509.CertPool {
+	pool, _ := x509.SystemCertPool()
+	if pool == nil {
+		pool = x509.NewCertPool()
+	}
+	ents, err := os.ReadDir(storeDir)
+	if err != nil {
+		return pool
+	}
+	for _, e := range ents {
+		if e.IsDir() {
+			continue
+		}
+		b, rerr := os.ReadFile(filepath.Join(storeDir, e.Name()))
+		if rerr != nil {
+			continue
+		}
+		// Android 的 cacerts 是 PEM（带 "# Issuer:" 注释头）；个别环境给 DER，两条都收。
+		if pool.AppendCertsFromPEM(b) {
+			continue
+		}
+		if c, perr := x509.ParseCertificate(b); perr == nil {
+			pool.AddCert(c)
+		}
+	}
+	return pool
+}
+
+// certHashName 返回 Android 系统证书库认的文件名（<subject_hash_old>.0）。
+// 口径不是"整张证书的 MD5"，而是 OpenSSL -subject_hash_old：
+// MD5(DER 编码的 Subject) 前 4 字节按小端拼成 uint32，再补足 8 位小写十六进制。
+// 两个开源实现互证（zchee/mitmproxy-go internal/magisk/magisk.go、
+// enowdev/antares internal/intercept/trust.go），算法一致。
+// 现存 ab6d7867.0 与 `openssl x509 -subject_hash_old` 输出一致，可作回归基准。
+func certHashName(c *x509.Certificate) string {
+	d := md5.Sum(c.RawSubject)
+	v := uint32(d[0]) | uint32(d[1])<<8 | uint32(d[2])<<16 | uint32(d[3])<<24
+	return fmt.Sprintf("%08x.0", v)
+}
+
+func (p *proxy) loadCA() error {
+	if err := os.MkdirAll(certDir, 0o755); err != nil {
+		return err
+	}
+	if b, err := os.ReadFile(caFile); err == nil {
+		kb, kerr := os.ReadFile(keyFile)
+		if kerr == nil {
+			cb, _ := pem.Decode(b)
+			kb2, _ := pem.Decode(kb)
+			if cb != nil && kb2 != nil {
+				cert, err := x509.ParseCertificate(cb.Bytes)
+				if err == nil {
+					k, err := x509.ParseECPrivateKey(kb2.Bytes)
+					if err == nil {
+						p.caCert, p.caKey = cert, k
+						leafKey, _ = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+						return nil
+					}
+				}
+			}
+		}
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	tpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "github-sni-bypass Local Root"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().AddDate(100, 0, 0),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
+	if err != nil {
+		return err
+	}
+	cert, _ := x509.ParseCertificate(der)
+	p.caCert, p.caKey = cert, key
+	leafKey, _ = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		return err
+	}
+	kb, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb}), 0o600)
+}
+
+func (p *proxy) leafFor(sni string) (*tls.Certificate, error) {
+	p.certMu.Lock()
+	defer p.certMu.Unlock()
+	if c, ok := p.certs[sni]; ok {
+		return c, nil
+	}
+	if leafKey == nil {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		leafKey = k
+	}
+	serial, _ := rand.Int(rand.Reader, big.NewInt(1<<62))
+	tpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: sni},
+		DNSNames:     []string{sni},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().AddDate(10, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, p.caCert, &leafKey.PublicKey, p.caKey)
+	if err != nil {
+		return nil, err
+	}
+	c := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: leafKey}
+	p.certs[sni] = c
+	return c, nil
+}
+
+// ---------- 上游选路 ----------
+
+// hosts 已把受管域指向 127.0.0.1，系统解析拿不到真实 IP 时，绕过 hosts 直接问外部 DNS。
+// resolve 是请求路径唯一的候选来源，只查扫描表（对应 FastGithub GithubRequestResolver
+// → GithubScanService.FindFastAddress）。请求路径从此不再做任何现场探测。
+// 唯一的例外是冷启动：该域还没扫过一轮时回落到 poolFor 模板池，避免首次开机全站不可用；
+// 一旦扫过（含扫完整族但全不可用），就只返回表里的结果，空即空，由 dialUpstream 秒级失败
+// 并唤醒后台补扫——不许把 36 条盲试重新算进浏览器等待时间。
+func (p *proxy) resolve(host string) []string {
+	// 资源族（Fastly 承载的 19 个 usercontent/githubassets 域）同样走「查表」，
+	// 但它的表由一条**专门的判据**探出来（见 scanner.go probeHTTPS 的 isFastlyFamily 分支）：
+	// 只把「连不上」和「回 Pages 没有这个站点」判死，任何状态码都算活——因为这一族
+	// 的根路径本来就可能回 400/404/500，拿状态码判死会把整表扫空。
+	// 为什么不能「什么都不探、纯直连」：Fastly 的 v6 边缘会抖（实测同一 IP 十分钟前
+	// 200/0.55s、随后 000/8s），不探就不知道这一刻哪条活，首撞吃满 TCP_TO×两波＝5~8s。
+	if ips := p.scan.fastList(host, 3); len(ips) > 0 {
+		return ips
+	}
+	// 表里没有可用条目时，先由 fastList 交「上轮已验活」；这里再兜一层模板池，
+	// 只为了让「表空」不至于变成秒回 502 的全站黑屏——FastGithub 遇到表空是 DNS 失败
+	// 由上层的下一次查询重来，我们的 hosts 钉死 127.0.0.1 没有这个上层，只能自己给一条
+	// 有界尝试（竞速两波封顶）。真正的主力仍然是上面的表。
+	return p.poolFor(host)
+}
+
+// poolFor 是候选池的唯一来源：hint 本轮实测 > 内置段族 > seed > 系统解析。
+// 只允许扫描层与冷启动引导期调用；请求路径直接用它就会退化成「现场盲试 36 条」。
+func (p *proxy) poolFor(host string) []string {
+	p.resMu.Lock()
+	if e, ok := p.resCache[host]; ok && time.Now().Before(e.exp) {
+		ips := append([]string{}, e.ips...)
+		p.resMu.Unlock()
+		return ips
+	}
+	p.resMu.Unlock()
+
+	seen := map[string]bool{}
+	var out []string
+	add := func(ip string) {
+		ip = strings.TrimSpace(ip)
+		if ip == "" || seen[ip] {
+			return
+		}
+		seen[ip] = true
+		out = append(out, ip)
+	}
+	// 首波顺序仍要看：竞速首波取前 raceN 条，谁进首波决定首撞耗时，但不再决定生死
+	// （首波全死时还有第二波；旧串行口径才是前几条死位就把整域判死）。
+	// Fastly 族（资源域/静态域）v4 呈间歇可用、v6 为稳态活位：两者都进首波，各占一半。
+	// 因此这两族「内置 v6 家族起头、hint 后置」，其余域维持「hint（本轮实测）优先」。
+	if !isFastlyFamily(host) {
+		for _, ip := range p.hintFor(host) {
+			add(ip)
+		}
+	}
+	for _, ip := range p.candidates(host) {
+		add(ip)
+	}
+	if isFastlyFamily(host) {
+		for _, ip := range p.hintFor(host) {
+			add(ip)
+		}
+	}
+	if isGitHubWeb(host) {
+		for _, ip := range p.seed {
+			add(ip)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	if ips, err := net.DefaultResolver.LookupIPAddr(ctx, host); err == nil {
+		for _, a := range ips {
+			if a.IP.To4() == nil {
+				continue
+			}
+			s := a.IP.String()
+			// hosts 已把受管域指向 127.0.0.1，必须排除，否则自环
+			if s == "127.0.0.1" || s == "0.0.0.0" {
+				continue
+			}
+			add(s)
+		}
+	}
+	// 先过官方网段归属，再进缓存：缓存里必须是过滤后的结果，否则下一次命中缓存
+	// 又会把被丢掉的假答案放回来（等于没过滤）。
+	out = p.filterGitHub(out)
+	p.resMu.Lock()
+	p.resCache[host] = resEntry{ips: out, exp: time.Now().Add(resTTL)}
+	p.resMu.Unlock()
+	return out
+}
+
+// edgeKey 是选路状态的唯一键：(域, IP)。可用性属于二元组，不属于 IP 本身。
+func edgeKey(host, ip string) string { return host + "|" + ip }
+
+// edgeOf 取一条 (域,IP) 的实测状态，没有就返回零值。
+func (p *proxy) edgeOf(host, ip string) edgeState {
+	p.edgeMu.Lock()
+	defer p.edgeMu.Unlock()
+	if st, ok := p.edges[edgeKey(host, ip)]; ok && st != nil {
+		return *st
+	}
+	return edgeState{}
+}
+
+// noteEdgeOK 记一次成功握手：写入该 (域,IP) 的实测耗时并清掉判死标记。
+// ms<=0 表示只清判死、不改延迟记录。
+func (p *proxy) noteEdgeOK(host, ip string, ms int64) {
+	k := edgeKey(host, ip)
+	now := time.Now()
+	p.edgeMu.Lock()
+	st := p.edges[k]
+	if st == nil {
+		st = &edgeState{}
+		p.edges[k] = st
+	}
+	if ms > 0 {
+		st.ms = ms
+		st.exp = now.Add(latTTL)
+	}
+	st.deadAt = time.Time{}
+	p.edgeMu.Unlock()
+}
+
+// markEdgeDead 判死一条 (域,IP)，并落盘记住是哪个域用坏的。
+func (p *proxy) markEdgeDead(host, ip string) {
+	if ip == "" {
+		return
+	}
+	k := edgeKey(host, ip)
+	now := time.Now()
+	p.edgeMu.Lock()
+	st := p.edges[k]
+	if st == nil {
+		st = &edgeState{}
+		p.edges[k] = st
+	}
+	st.deadAt = now
+	p.edgeMu.Unlock()
+	p.saveEdgeFail(host, ip, now)
+}
+
+// edgeDead 判断某条 (域,IP) 是否还在判死期内。
+func (p *proxy) edgeDead(host, ip string) bool {
+	p.edgeMu.Lock()
+	defer p.edgeMu.Unlock()
+	st, ok := p.edges[edgeKey(host, ip)]
+	if !ok || st == nil || st.deadAt.IsZero() {
+		return false
+	}
+	return time.Since(st.deadAt) < ipFailTTL
+}
+
+// loadEdgeFail 启动时把落盘的坏边缘表读回内存。过期条目直接丢弃。
+// 为什么必须落盘：内存表随进程消失，而本模块启停/哨兵重建会反复重启 ghrp
+// （实测日志 188 次启动），每次重启都从零开始重新踩同一批坏边缘，
+// 前台表现就是页面一直在转圈、资源域偶发整片加载不出来。
+// 落盘格式是 host\tip\t时间戳 —— 旧版只写 ip，重启后分不清是哪个域用坏的，
+// 一条对 raw 可用的 IP 会被全域拉黑。
+func (p *proxy) loadEdgeFail() {
+	if p.edgePath == "" {
+		return
+	}
+	b, err := os.ReadFile(p.edgePath)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	n := 0
+	p.edgeMu.Lock()
+	for _, ln := range strings.Split(string(b), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		f := strings.SplitN(ln, "\t", 3)
+		if len(f) != 3 || f[0] == "" || f[1] == "" {
+			continue
+		}
+		ts, perr := strconv.ParseInt(f[2], 10, 64)
+		if perr != nil {
+			continue
+		}
+		t := time.Unix(ts, 0)
+		if now.Sub(t) >= ipFailTTL {
+			continue
+		}
+		k := edgeKey(f[0], f[1])
+		st := p.edges[k]
+		if st == nil {
+			st = &edgeState{}
+			p.edges[k] = st
+		}
+		if st.deadAt.IsZero() || t.After(st.deadAt) {
+			st.deadAt = t
+		}
+		n++
+	}
+	p.edgeMu.Unlock()
+	if n > 0 {
+		log.Printf("坏边缘表已从磁盘载入 %d 条（按域避让，重启后继续生效）", n)
+	}
+	p.rewriteEdgeFail()
+}
+
+// rewriteEdgeFail 用内存表整体重写落盘文件：只留未过期条目，控制体积。
+func (p *proxy) rewriteEdgeFail() {
+	if p.edgePath == "" {
+		return
+	}
+	now := time.Now()
+	var sb strings.Builder
+	n := 0
+	p.edgeMu.Lock()
+	for k, st := range p.edges {
+		if st == nil || st.deadAt.IsZero() || now.Sub(st.deadAt) >= ipFailTTL {
+			continue
+		}
+		host, ip, ok := strings.Cut(k, "|")
+		if !ok || host == "" || ip == "" {
+			continue
+		}
+		sb.WriteString(host)
+		sb.WriteString("\t")
+		sb.WriteString(ip)
+		sb.WriteString("\t")
+		sb.WriteString(strconv.FormatInt(st.deadAt.Unix(), 10))
+		sb.WriteString("\n")
+		n++
+	}
+	p.edgeMu.Unlock()
+	if n == 0 {
+		_ = os.Remove(p.edgePath)
+		return
+	}
+	tmp := p.edgePath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(sb.String()), 0o644); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, p.edgePath); err != nil {
+		return
+	}
+	// 放开写权限：文件在 root 阶段建立，而追加写在降权（uid 2000）之后，
+	// 不放开的话 append 会 EACCES，坏边缘表就永远停在启动那一刻的旧内容。
+	// 内容只是「域 + IP + 时间戳」，不含敏感信息，放在 /data/local/tmp 里可接受。
+	_ = os.Chmod(p.edgePath, 0o666)
+}
+
+// saveEdgeFail 把一条新降级的 (域,IP) 追加落盘，每 64 条整体裁剪一次。
+func (p *proxy) saveEdgeFail(host, ip string, t time.Time) {
+	if p.edgePath == "" || ip == "" || host == "" {
+		return
+	}
+	f, err := os.OpenFile(p.edgePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o666)
+	if err != nil {
+		// 权限被 root 阶段卡成 0644 时补一次 chmod 再重试，避免落盘静默停摆。
+		if chErr := os.Chmod(p.edgePath, 0o666); chErr == nil {
+			f, err = os.OpenFile(p.edgePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o666)
+		}
+		if err != nil {
+			return
+		}
+	}
+	_, _ = f.WriteString(host + "\t" + ip + "\t" + strconv.FormatInt(t.Unix(), 10) + "\n")
+	_ = f.Close()
+	p.edgeMu.Lock()
+	p.edgeWrites++
+	needTrim := p.edgeWrites%64 == 0
+	p.edgeMu.Unlock()
+	if needTrim {
+		p.rewriteEdgeFail()
+	}
+}
+
+func (p *proxy) forget(host string) {
+	p.resMu.Lock()
+	delete(p.resCache, host)
+	p.resMu.Unlock()
+}
+
+// hintFor 读启动快照。加锁是因为 -hintfile 会在运行期原地换池（见 watchHint），
+// 而 resolve 在每条连接里都可能读这张表；无锁读 map 会直接触发 runtime 的并发写检测。
+func (p *proxy) hintFor(host string) []string {
+	p.hintMu.RLock()
+	defer p.hintMu.RUnlock()
+	return append([]string{}, p.cliHint[host]...)
+}
+
+// swapHint 用新快照整体替换内存池，并清掉解析缓存——不清的话，旧 IP 还能再被用 resTTL 那么久，
+// 换池就变成「过十分钟才生效」。
+func (p *proxy) swapHint(m map[string][]string) {
+	p.hintMu.Lock()
+	p.cliHint = m
+	p.hintMu.Unlock()
+	p.resMu.Lock()
+	p.resCache = map[string]resEntry{}
+	p.resMu.Unlock()
+}
+
+// watchHint 盯着 -hintfile 的 mtime，变了就原地换池。
+// 根因：旧口径下哨兵判「快照陈旧」只能 kill 进程再拉起（lib/sentinel.sh），
+// 那一杀会把正在传输的连接全部 Reset（实测 3.2s 断连、20 次里 6 次失败）。
+// 二进制自己会重载快照后，哨兵只需要重写文件，不必再重启任何进程。
+func (p *proxy) watchHint(path string, every time.Duration) {
+	// 不用 os.Stat 判变更：降权到 uid2000 后，SELinux 域与 root 不同，
+	// stat 可能直接 EACCES（实测 su 2000 下 stat 就是 Permission denied），
+	// 那样「mtime 没变」会永远成立，热重载静默失效。这里改读内容比对，并把错误留痕。
+	var last string
+	var lastErr string
+	for range time.Tick(every) {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			if err.Error() != lastErr {
+				lastErr = err.Error()
+				log.Printf("热重载快照读取失败 %s: %v", path, err)
+			}
+			continue
+		}
+		lastErr = ""
+		cur := string(b)
+		if cur == last {
+			continue
+		}
+		m := parseHint(cur)
+		if len(m) == 0 {
+			log.Printf("热重载快照为空，保留旧池（%s）", path)
+			continue
+		}
+		last = cur
+		p.swapHint(m)
+		log.Printf("快照热重载完成：%d 个域名（未重启进程）", len(m))
+	}
+}
+
+// isFastlyFamily 判断一个域是否走 Fastly 共享段（资源域与静态域）。
+// 这两族的候选顺序另有口径：内置 v6 家族优先，见 resolve 里的注释。
+func isFastlyFamily(host string) bool {
+	switch host {
+	case "raw.githubusercontent.com",
+		"objects.githubusercontent.com",
+		"release-assets.githubusercontent.com",
+		"avatars.githubusercontent.com",
+		"gist.githubusercontent.com",
+		"github.githubassets.com":
+		return true
+	}
+	return false
+}
+
+func isGitHubWeb(host string) bool {
+	return host == "github.com" || strings.HasSuffix(host, ".github.com")
+}
+
+func (p *proxy) dialUpstream(ctx context.Context, host string) (net.Conn, string, error) {
+	ips := p.resolve(host)
+	if f := frontFor(host); f != host {
+		for _, ip := range p.resolve(f) {
+			dup := false
+			for _, x := range ips {
+				if x == ip {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				ips = append(ips, ip)
+			}
+		}
+	}
+	// 上次在该域成功的 IP 即使这一轮扫描表没给，也要留在候选里：
+	// 否则后台复扫把某条判死后，已知能用的落地 IP 会一起丢，表现就是「一阵能上一阵不能」。
+	good := p.prefOf(host)
+	if good != "" {
+		found := false
+		for _, x := range ips {
+			if x == good {
+				found = true
+				break
+			}
+		}
+		if !found {
+			ips = append([]string{good}, ips...)
+		}
+	}
+	if len(ips) == 0 {
+		// 扫描表里该域一条可用边缘都没有，且没有历史选中值：秒级失败并把补扫交给后台，
+		// 绝不让浏览器陪着试 36 条。
+		p.kickScan(host)
+		return nil, "", fmt.Errorf("扫描表里该域暂无可用边缘: %s（已触发后台补扫）", host)
+	}
+	// 候选排序只走这一个入口：按 (域,IP) 实测历史升序、按域过滤判死、hint 层优先。
+	ips = p.rankEdges(host, ips)
+	var lastErr error
+	directHost := false
+	for _, d := range p.direct {
+		if strings.TrimSpace(d) != "" && host == strings.TrimSpace(d) {
+			directHost = true
+			break
+		}
+	}
+	// 快速通道：该域上次已握手成功的那条 IP，直接单条拨号，不竞速。
+	// 根因（v5.2.6）：旧实现每个新连接都拉 raceN×raceWaves 竞速，浏览器一页几十连接
+	// 就同时要几十×4 个拨号令牌，全部挤在 dialSem 上排队，就绪被拖到 8 秒
+	// （现场 raw 就绪=7.957s）。稳态下这一条已知好 IP 就够用，只有它拨不通
+	// （该域上已被判死或真挂了）才回落到竞速重选，把「正常浏览」和「重新选路」拆开。
+	if !directHost && good != "" && !p.edgeDead(host, good) {
+		tFast := time.Now()
+		tc, err := p.upstreamTLS(ctx, good, host, false, 0)
+		fastMs := time.Since(tFast).Milliseconds()
+		if err == nil {
+			p.noteEdgeOK(host, good, fastMs)
+			if fastMs <= fastMaxMs {
+				log.Printf("上游 %s:443 建连（%s，已知好 IP 直取 %dms）", good, host, fastMs)
+				return tc, good, nil
+			}
+			// 成功但明显偏慢（实测同一 v6 边缘连用 5 次会从 190ms 退化到 3.5s，
+			// 随后 i/o timeout）：本次照用这条已建好的连接，但撤掉选中位，
+			// 让下一次新连接去竞速换一条更快的边缘，不让自己锁死在劣化链路上。
+			log.Printf("已知好 IP %s 在 %s 上偏慢（%dms），本次照用、下次重选", good, host, fastMs)
+			p.dropPref(host, good)
+			return tc, good, nil
+		}
+		if ctx.Err() == nil {
+			p.markEdgeDead(host, good)
+		}
+		log.Printf("已知好 IP %s 在 %s 上拨号失败：%v，回落竞速", good, host, err)
+		p.dropPref(host, good)
+	}
+	// 并发竞速：一波内多条候选同时握手，首个成功者胜出。
+	// 旧的串行口径（3 条 × 3s）里，若前几条正落在当刻死位，整个域就判死，
+	// 而同一时刻排在后面的活位一次都没被试到（raw/release-assets 曾 12s 000 即此因）。
+	//
+	// 波次按候选条数派生（不是固定 2 波），保证活位一定落在某一波里；
+	// 首波给足 dialPerIP，后续波收紧到 raceDialRetry——首波已经证明「慢的都不可用」，
+	// 再让每条占满 3s 只会把整域拖到十几秒。
+	waves := raceWavesFor(len(ips))
+	for wave := 0; wave < waves; wave++ {
+		perDial := dialPerIP
+		if wave > 0 {
+			perDial = raceDialRetry
+		}
+		lo := wave * raceN
+		if lo >= len(ips) {
+			break
+		}
+		hi := lo + raceN
+		if hi > len(ips) {
+			hi = len(ips)
+		}
+		tc, ip, err := p.raceUpstream(ctx, ips[lo:hi], host, directHost, perDial)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		log.Printf("上游 %s:443 建连（%s）", ip, host)
+		// 竞速只证明了「握得上」。这里再验一次首响应码：不合格就当场判死这条 (域,IP)，
+		// 直接进下一波竞速，不把坏边缘交给请求阶段去等 5s 超时 + 3 次重放。
+		if !p.verifyEdgeFirstResponse(ctx, host, ip, directHost) {
+			if ctx.Err() == nil {
+				p.markEdgeDead(host, ip)
+				log.Printf("竞速胜出但首响应不合格（%s）：%s，已判坏边缘并继续下一波", ip, host)
+			}
+			lastErr = errors.New("边缘首响应不合格")
+			continue
+		}
+		p.setPref(host, ip)
+		return tc, ip, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("上游无可用 IP")
+	}
+	p.forget(host)
+	p.kickScan(host)
+	log.Printf("上游 %s 全部候选失败（%d 个），已丢弃解析缓存", host, len(ips))
+	return nil, "", lastErr
+}
+
+// prefOf 取该域当前选中的边缘。
+func (p *proxy) prefOf(host string) string {
+	p.edgeMu.Lock()
+	defer p.edgeMu.Unlock()
+	return p.pref[host]
+}
+
+// setPref 记下该域选中的边缘。
+func (p *proxy) setPref(host, ip string) {
+	if host == "" || ip == "" {
+		return
+	}
+	p.edgeMu.Lock()
+	p.pref[host] = ip
+	p.edgeMu.Unlock()
+}
+
+// dropPref 撤掉该域的选中位——只在「撤掉的正是当前那条」时生效，避免并发下
+// 一个迟到的失败把别人刚选好的新边缘也一并撤掉。
+func (p *proxy) dropPref(host, ip string) {
+	p.edgeMu.Lock()
+	if p.pref[host] == ip {
+		delete(p.pref, host)
+	}
+	p.edgeMu.Unlock()
+}
+
+// rankEdges 是唯一的候选排序入口，键口径与 edges 一致（域+IP）。
+//
+// 借鉴 sing-box urltest（SagerNet/sing-box，protocol/group/urltest.go 的
+// URLTestGroup.Select 与 common/urltest 包，MulanPSL-2.0）：它的做法是不给每个候选
+// 记一堆分散的全局状态，而是按「这个目标 × 这个出口」维护一份实测延迟历史，
+// 选路只读这一份历史，并留 tolerance 容差防抖。这里照这个口径重写：
+//
+//   - 第一条判据是「这个域在这条 IP 上实测过多少毫秒」，不是「这条 IP 全局多快」；
+//   - 判死也按 (域,IP) 记，一个域用坏了不牵连别的域（旧版按 IP 拉黑，raw 被 avatars 拖死）。
+//
+// 两条分层是既有正确约束，保留下来：
+//
+//	第一层：本轮 hint 实测给出的候选段——这些是照着域测过的，可以抢首波；
+//	第二层：内置兜底族与 DNS 解析值——它们 TCP 建连只要 205ms 却回 400
+//	        （实测 20.205.243.168 对 github.com 恒 400），跨来源按时延重排会让坏边缘
+//	        每轮都夺魁，前台就是整站 Bad Request，所以整层固定在 hint 层之后。
+func (p *proxy) rankEdges(host string, ips []string) []string {
+	if len(ips) < 2 {
+		return ips
+	}
+	hint := p.hintFor(host)
+	in := make(map[string]bool, len(hint))
+	for _, x := range hint {
+		if x != "" {
+			in[x] = true
+		}
+	}
+	now := time.Now()
+	p.edgeMu.Lock()
+	ms := make(map[string]int64, len(ips))
+	dead := make(map[string]bool, len(ips))
+	for _, ip := range ips {
+		st, ok := p.edges[edgeKey(host, ip)]
+		if !ok || st == nil {
+			continue
+		}
+		if st.ms > 0 && !st.exp.IsZero() && now.Before(st.exp) {
+			ms[ip] = st.ms
+		}
+		if !st.deadAt.IsZero() && now.Sub(st.deadAt) < ipFailTTL {
+			dead[ip] = true
+		}
+	}
+	p.edgeMu.Unlock()
+
+	// hint 层按「候选表开头那段连续属于 hint 的」界定，与原口径一致。
+	n := 0
+	for n < len(ips) && in[ips[n]] {
+		n++
+	}
+	if n < 2 {
+		return sortByMs(append([]string{}, ips...), ms, dead)
+	}
+	head := sortByMs(append([]string{}, ips[:n]...), ms, dead)
+	return append(head, sortByMs(append([]string{}, ips[n:]...), ms, dead)...)
+}
+
+// sortByMs 层内排序：有该域实测耗时的按升序在前，无实测的保持原序在后；
+// 判死期内的剔除，但整段都被剔空时退回整段——判死可能是父请求被取消造成的误判
+// （实测一次页面切换的取消就能把整族边缘同时记坏），宁可多试一条，
+// 也不能让整个域落到「无候选可用」。
+func sortByMs(ips []string, ms map[string]int64, dead map[string]bool) []string {
+	if len(ips) < 2 {
+		return ips
+	}
+	alive := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if !dead[ip] {
+			alive = append(alive, ip)
+		}
+	}
+	if len(alive) == 0 {
+		alive = ips
+	}
+	sort.SliceStable(alive, func(i, j int) bool {
+		mi, oi := ms[alive[i]]
+		mj, oj := ms[alive[j]]
+		if oi != oj {
+			return oi
+		}
+		if oi && oj {
+			return mi < mj
+		}
+		return false
+	})
+	return alive
+}
+
+// raceWavesFor 按候选条数派生波次数，封顶 raceWaves。
+// 一域候选可能有 36 条（v6 12 + v4 24），固定 2 波（8 条）会让排在后面的活位永远试不到。
+func raceWavesFor(n int) int {
+	if n <= 0 {
+		return 1
+	}
+	w := (n + raceN - 1) / raceN
+	if w > raceWaves {
+		w = raceWaves
+	}
+	return w
+}
+
+// raceUpstream 对一批候选并发完成「建连 + TLS 握手」，首个成功者胜出。// 判活口径必须是 TLS 握手而不是 TCP connect：本网络对同一 IP 是 sni=raw 通、sni=github.com 断，
+// 只测 TCP 会把「TCP 通但 TLS 死」误判成活位。落败者关闭连接、记入 fail 表，
+// 胜者与次快者的实测耗时写进 lat 表供下一轮排序。
+func (p *proxy) raceUpstream(ctx context.Context, ips []string, host string, directHost bool, perDial time.Duration) (*tls.Conn, string, error) {
+	type res struct {
+		tc  *tls.Conn
+		ip  string
+		ms  int64
+		err error
+	}
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch := make(chan res, len(ips))
+	for _, ip := range ips {
+		go func(ip string) {
+			t0 := time.Now()
+			var tc *tls.Conn
+			var err error
+			if directHost {
+				// 这类域经 ciadpi 分片会把 TLS 握手打断（release-assets 实测），先直连；
+				// 直连失败再回落到 SOCKS，不放弃原链。
+				tc, err = p.upstreamTLS(rctx, ip, host, true, perDial)
+				if tc == nil {
+					log.Printf("上游 %s 直连失败（%s）：%v，回落到 SOCKS", ip, host, err)
+				}
+			}
+			if tc == nil {
+				tc, err = p.upstreamTLS(rctx, ip, host, false, perDial)
+			}
+			ch <- res{tc: tc, ip: ip, ms: time.Since(t0).Milliseconds(), err: err}
+		}(ip)
+	}
+	var lastErr error
+	for i := 0; i < len(ips); i++ {
+		r := <-ch
+		if r.tc != nil {
+			// 实测耗时记在 (域,IP) 上——同一个 IP 在不同域上的耗时与可用性都不同，
+			// 写进全局 IP 表会让别的域也照这条排序（旧版结构缺陷，见 proxy.edges 注释）。
+			p.noteEdgeOK(host, r.ip, r.ms)
+			cancel() // 其余候选立即放弃，不再吃流量
+			// 收尾：迟到者（含此刻已取消但已建成的连接）一律关闭，防止泄漏
+			left := len(ips) - i - 1
+			if left > 0 {
+				go func(left int) {
+					for j := 0; j < left; j++ {
+						if rr := <-ch; rr.tc != nil {
+							rr.tc.Close()
+						}
+					}
+				}(left)
+			}
+			log.Printf("上游 %s:443 建连（%s，竞速 %d 条取最快 %dms）", r.ip, host, len(ips), r.ms)
+			return r.tc, r.ip, nil
+		}
+		if r.err != nil {
+			lastErr = r.err
+			// 只有「父请求还活着」时的候选失败才算上游的错。
+			// 火狐切页/超时会让请求 ctx 取消，cancel 会连带打断这一波的全部候选——
+			// 实测 21:32 一次取消就把 Fastly 整族 4 条（含活边缘 8000::154）同时记成坏，
+			// 黑了 10 分钟；落盘之后这种误判还会跨重启存活，比原先内存表更糟。
+			if ctx.Err() == nil {
+				p.markEdgeDead(host, r.ip)
+			}
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("上游候选全部握手失败")
+	}
+	return nil, "", lastErr
+}
+
+// upstreamTLS 完成一次“建连 + TLS 握手”。direct 为 true 时绕过 SOCKS。
+// budget 是这一枪的单条拨号预算，0 表示用默认 dialPerIP（首波口径）。
+func (p *proxy) upstreamTLS(ctx context.Context, ip, host string, direct bool, budget time.Duration) (*tls.Conn, error) {
+	// 全局拨号闸：等令牌不算进单条拨号预算；请求被前台取消就退出等待，不留队。
+	select {
+	case dialSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-dialSem }()
+	if budget <= 0 {
+		budget = dialPerIP
+	}
+	dctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	var raw net.Conn
+	var err error
+	if direct {
+		raw, err = (&net.Dialer{}).DialContext(dctx, "tcp", net.JoinHostPort(ip, "443"))
+	} else {
+		raw, err = dialTarget(dctx, ip, "443")
+	}
+	if err != nil {
+		return nil, err
+	}
+	tc := tls.Client(raw, &tls.Config{ServerName: frontFor(host), RootCAs: p.roots, MinVersion: tls.VersionTLS12, NextProtos: upALPN})
+	if herr := tc.HandshakeContext(dctx); herr != nil {
+		tc.Close()
+		return nil, herr
+	}
+	return tc, nil
+}
+
+// verifyEdgeFirstResponse 在竞速胜出的当场验一次真实首响应码（v5.4.1）。
+// 用一条独立短连接，出站路径与竞速一致（directHost 先直连、失败回落 SOCKS）；
+// 只协商 http/1.1——出站 ALPN 是 h2,http/1.1，协商到 h2 会把明文请求读成乱码。
+// 判据与请求期的 isBadEdge 对齐：协议级错误码 400/405/501 判坏；严格主域根路径 4xx 判坏；
+// 其余（2xx/3xx、资源域 404、Fastly 的 403/404 业务答案）都算「这条边缘在服务这个前端」。
+func (p *proxy) verifyEdgeFirstResponse(ctx context.Context, host, ip string, directHost bool) bool {
+	dctx, cancel := context.WithTimeout(ctx, edgeVerifyTo)
+	defer cancel()
+	var raw net.Conn
+	var err error
+	if directHost {
+		raw, err = (&net.Dialer{}).DialContext(dctx, "tcp", net.JoinHostPort(ip, "443"))
+		_ = err
+	}
+	if raw == nil {
+		raw, err = dialTarget(dctx, ip, "443")
+		_ = err
+	}
+	if raw == nil {
+		return false
+	}
+	tc := tls.Client(raw, &tls.Config{
+		ServerName: frontFor(host),
+		RootCAs:    p.roots,
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+	})
+	defer tc.Close()
+	if herr := tc.HandshakeContext(dctx); herr != nil {
+		return false
+	}
+	_ = tc.SetDeadline(time.Now().Add(edgeVerifyTo))
+	req := "GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: ghrp-verify\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+	if _, werr := io.WriteString(tc, req); werr != nil {
+		return false
+	}
+	code := readStatusCode(tc)
+	if code == 0 || badEdgeStatus(code) {
+		return false
+	}
+	if _, isCore := coreHost(host); isCore && code >= 400 && code < 500 {
+		return false
+	}
+	return true
+}
+
+// readStatusCode 只读响应首行里的三位状态码，不读正文——正文会拖慢校验且没有判据价值。
+func readStatusCode(r io.Reader) int {
+	line := make([]byte, 0, 32)
+	b := make([]byte, 1)
+	for i := 0; i < 32; i++ {
+		n, rerr := r.Read(b)
+		if n == 0 || rerr != nil {
+			break
+		}
+		if b[0] == '\n' {
+			break
+		}
+		if b[0] != '\r' {
+			line = append(line, b[0])
+		}
+	}
+	s := string(line)
+	if !strings.HasPrefix(s, "HTTP/") {
+		return 0
+	}
+	sp := strings.IndexByte(s, ' ')
+	if sp < 0 || sp+4 > len(s) {
+		return 0
+	}
+	v := 0
+	for _, ch := range []byte(s[sp+1 : sp+4]) {
+		if ch < '0' || ch > '9' {
+			return 0
+		}
+		v = v*10 + int(ch-'0')
+	}
+	return v
+}
+
+// dialTarget 直连或经 SOCKS5 建到目标 IP:port。
+// SOCKS5 链路（ciadpi 分片）只承载 IPv4：本实现的 socks5 协商用 ATYP=1（IPv4 地址），
+// v6 目标发进去必被拒。所以 v6 目标一律直连——这是链路本身的固有限制，不是兜底：
+// 非 directHost 的资源域候选里大量是 v6（hint 实测 Fastly v4 在国内基本不可用），
+// 若把 v6 塞给 SOCKS 会整族失败，竞速里 v6 候选等于白试。
+func dialTarget(ctx context.Context, ip, port string) (net.Conn, error) {
+	d := &net.Dialer{}
+	if socksAdr == "" || net.ParseIP(ip).To4() == nil {
+		return d.DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
+	}
+	c, err := d.DialContext(ctx, "tcp", socksAdr)
+	if err != nil {
+		return nil, err
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		c.SetDeadline(dl)
+	}
+	if err := socks5(c, ip, port); err != nil {
+		c.Close()
+		return nil, err
+	}
+	c.SetDeadline(time.Time{})
+	return c, nil
+}
+
+func socks5(c net.Conn, ip, port string) error {
+	if _, err := c.Write([]byte{5, 1, 0}); err != nil {
+		return err
+	}
+	b := make([]byte, 2)
+	if _, err := io.ReadFull(c, b); err != nil {
+		return err
+	}
+	if b[0] != 5 || b[1] != 0 {
+		return fmt.Errorf("socks5 协商失败 %d/%d", b[0], b[1])
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p <= 0 || p > 65535 {
+		return fmt.Errorf("端口非法 %s", port)
+	}
+	v4 := net.ParseIP(ip).To4()
+	if v4 == nil {
+		return fmt.Errorf("需要 IPv4: %s", ip)
+	}
+	req := append([]byte{5, 1, 0, 1}, v4...)
+	req = append(req, byte(p>>8), byte(p&0xff))
+	if _, err := c.Write(req); err != nil {
+		return err
+	}
+	rep := make([]byte, 10)
+	if _, err := io.ReadFull(c, rep); err != nil {
+		return err
+	}
+	if rep[1] != 0 {
+		return fmt.Errorf("socks5 CONNECT 被拒 %d", rep[1])
+	}
+	return nil
+}
+
+// ---------- HTTP 转发 ----------
+
+// newUpstreamTransport 每个受管域各建一个（见 transportFor）。http.Transport 自身按
+// host 维护空闲连接池，但 CloseIdleConnections 是实例级的——共享一个实例时，为某个域
+// 换边缘会连带清掉其它域的空闲连接，等于让整页资源重走 TCP + TLS。
+func (p *proxy) newUpstreamTransport() *http.Transport {
+	return &http.Transport{
+		ForceAttemptHTTP2:   true,
+		// 首响应超时：竞速只判到 TLS 握手，握得上不等于边缘在服务这个前端。
+		// 实测 185.199.108.133 对 objects.githubusercontent.com 握手 233ms，
+		// 之后一个字节都不回，前台就是 12-20s 挂死。把预算压到 5s，让它尽早进换边缘重放。
+		ResponseHeaderTimeout: 5 * time.Second,
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host := addr
+			if h, _, err := net.SplitHostPort(addr); err == nil {
+				host = h
+			}
+			c, _, err := p.dialUpstream(ctx, strings.ToLower(host))
+			return c, err
+		},
+	}
+}
+
+// transportFor 取该域自己的出站 Transport（懒建）。按域分开的唯一目的是让「换边缘」
+// 只作废本域的空闲连接，不波及其它域在页面并发中已建好的连接。
+func (p *proxy) transportFor(host string) *http.Transport {
+	p.upMu.Lock()
+	defer p.upMu.Unlock()
+	if tr, ok := p.ups[host]; ok {
+		return tr
+	}
+	tr := p.newUpstreamTransport()
+	p.ups[host] = tr
+	return tr
+}
+
+// coreHost 判断是否「主域」并返回裸域名（去掉可能的 :port，Host 头里带端口时也要认得）。
+// 这几族根路径本就该出 2xx/3xx，回 400/405 只可能是边缘不对，不是业务答案。
+func coreHost(h string) (string, bool) {
+	if x, _, err := net.SplitHostPort(h); err == nil {
+		h = x
+	}
+	h = strings.ToLower(h)
+	switch h {
+	case "github.com", "api.github.com", "codeload.github.com", "uploads.github.com", "gist.github.com":
+		return h, true
+	}
+	return "", false
+}
+
+// badEdgeStatus：协议级错误的响应码。404 不算（仓库/文件不存在是正常业务答案），
+// 400/405/501 是「这条边缘不服务这个前端」的特征（实测 20.6.7.16 对 github.com 回 400）。
+func badEdgeStatus(code int) bool {
+	return code == http.StatusBadRequest || code == http.StatusMethodNotAllowed || code == http.StatusNotImplemented
+}
+
+// isBadEdge 统一判「这条边缘不能服务当前前端」：协议级错误码、严格主域根路径 4xx、
+// 以及资源域回的 Pages 错误页指纹。命中即坏边缘，应降级 IP 并换源重放。
+func isBadEdge(resp *http.Response, r *http.Request) bool {
+	if badEdgeStatus(resp.StatusCode) {
+		return true
+	}
+	if strictRoot(r) && resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		return true
+	}
+	if resp.StatusCode == http.StatusNotFound && isFastlyFamily(hostOnly(r.Host)) {
+		return isNotFoundEdgePage(resp)
+	}
+	return false
+}
+
+// strictRoot 借 Yoolk233/FastGithubForAndroid 的严格域口径（Config.kt 的 isStrict）：
+// github.com / api / gist 这类网页型主域，根路径本该出 2xx/3xx，回 4xx 就说明这条边缘不对。
+// 只收紧根路径，非根路径（真不存在的仓库）仍按 404 正常业务答案放行。
+func strictRoot(r *http.Request) bool {
+	if r.URL.Path != "/" {
+		return false
+	}
+	h, ok := coreHost(r.Host)
+	if !ok {
+		return false
+	}
+	switch h {
+	case "github.com", "api.github.com", "gist.github.com":
+		return true
+	}
+	return false
+}
+
+// hostOnly 取归一化后的裸域名（去端口、小写）。
+func hostOnly(h string) string {
+	if x, _, err := net.SplitHostPort(h); err == nil {
+		h = x
+	}
+	return strings.ToLower(h)
+}
+
+// isNotFoundEdgePage 判定响应体是否 GitHub Pages「Site not found」错误页。
+// 背景：Fastly 坏边缘 TLS 握手成功后并不服务目标前端，回这份固定错误页（约 9115B）；
+// 它不是对象真 404，若当业务答案直通前台，头像/资产就整页缺图卡住。peek 到的字节
+// 必须回填进 resp.Body，放行路径不能丢掉响应首段。
+func isNotFoundEdgePage(resp *http.Response) bool {
+	const peek = 2048
+	head := make([]byte, peek)
+	m, err := io.ReadFull(resp.Body, head)
+	head = head[:m]
+	resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(head), resp.Body))
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		// 读取出错不判坏边缘，原样放行，避免把传输问题误降级
+		return false
+	}
+	return strings.Contains(string(head), "Site not found") &&
+		strings.Contains(string(head), "GitHub Pages")
+}
+
+// forwardResponse 把上游响应原样回写给前台：复制响应头、状态码并转发 body，返回已写字节数与错误。
+func forwardResponse(w http.ResponseWriter, resp *http.Response) (int64, error) {
+	defer resp.Body.Close()
+	for k, v := range resp.Header {
+		for _, x := range v {
+			w.Header().Add(k, x)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	return io.Copy(w, resp.Body)
+}
+
+// slowReq 是慢请求打点门槛：低于它的请求不进日志，避免被正常流量刷屏。
+const slowReq = 1500 * time.Millisecond
+
+// logSlowReq 只对超过门槛的请求分段打点：「等上游就绪」= 进来到响应头回齐，
+// 「传体」= 回写 body 耗时，「总」= 从进来到写完。前台转圈到底卡在握手/排队、等响应头、
+// 还是传 body，靠这三段区分；快请求直接跳过。
+func logSlowReq(host string, code int, t0, tReady time.Time, size int64) {
+	tEnd := time.Now()
+	total := tEnd.Sub(t0)
+	if total < slowReq {
+		return
+	}
+	log.Printf("慢请求 %s code=%d 就绪=%s 传体=%s 总=%s size=%d",
+		host, code, tReady.Sub(t0).Round(time.Millisecond),
+		tEnd.Sub(tReady).Round(time.Millisecond), total.Round(time.Millisecond), size)
+}
+
+// markBadEdge 把该域刚用过的那条边缘降级：撤掉选中位，并按 (域,IP) 判死。
+// 只波及这一个域——同一条 IP 在别的域上可能正是好位（实测 8000::133 对 raw 可用、
+// 对 avatars 恒 000），旧版在这里按 IP 全局拉黑，把 raw 一起拖死。
+func (p *proxy) markBadEdge(host string) {
+	ip := p.prefOf(host)
+	if ip == "" {
+		return
+	}
+	p.dropPref(host, ip)
+	p.markEdgeDead(host, ip)
+	log.Printf("边缘降级 %s 对 %s 回过协议级错误，按域进失败表 %s", ip, host, ipFailTTL)
+}
+
+// replayOut 首跳网络失败后换边缘重放——**最多 1 次**，照 FastGithub 的口径：
+// 它的 DNS 只回一条最快 IP，失败就等下一次查询，从不做请求期多次重放。
+// 我们原来固定重放 3 次、每次吃 ResponseHeaderTimeout 5s，实测把资源域拉到
+// 12.0s 打满浏览器超时（ghrp.log 里「换边缘重放失败（第 1/2/3 次）」连续三段）。
+// 判死边缘交给 markBadEdge 落盘，下一次请求由扫描表换边，不在本次请求里连撞。
+// 只在无请求体时调用：有体 POST 重放会重复提交，宁可原样返回。
+func (p *proxy) replayOut(out *http.Request, r *http.Request) (*http.Response, error) {
+	host := hostOnly(r.Host)
+	p.markBadEdge(host)
+	tr := p.transportFor(host)
+	tr.CloseIdleConnections()
+	resp, err := tr.RoundTrip(out.Clone(r.Context()))
+	if err == nil {
+		log.Printf("上游失败后换边缘重放成功（%s，1 次）", host)
+		return resp, nil
+	}
+	log.Printf("换边缘重放失败（%s，1 次）: %v", host, err)
+	return nil, err
+}
+
+func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	t0 := time.Now()
+	out := r.Clone(r.Context())
+	out.RequestURI = ""
+	out.URL.Scheme = "https"
+	out.URL.Host = r.Host
+	// 有体请求（POST 等）无法安全重放，原样返回首跳结果，不能重复提交。
+	replayable := r.Body == nil || r.ContentLength == 0
+	host := hostOnly(r.Host)
+	tr := p.transportFor(host)
+
+	resp, err := tr.RoundTrip(out)
+	if err != nil {
+		log.Printf("上游失败 %s: %v", r.URL, err)
+		if replayable {
+			resp, err = p.replayOut(out, r)
+		}
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+	}
+	tReady := time.Now() // 响应头回齐（握手 + 等上游就绪已结束）
+
+	// FastGithub 的可用性只由扫描线改：请求路径从不因为某个响应码把 IP 判死
+	// （它的 GithubContextCollection 只在 ScanResultAsync 里翻 Available）。
+	// 我们原来在这里连撞 3 次，等于让「浏览器某一次 404/400」把一条活边缘从池里
+	// 永久拔掉：raw 一族现场就是被自己的验证请求一点点判死、越用越慢。
+	// 但有一类响应**不是业务答案**、必须当场换边：Fastly 坏边缘（实测 ::153 一族）
+	// 不服务资源族前端，回 GitHub Pages「Site not found」页。这条判据与 FastGithub
+	// HttpsScan 的 EnsureSuccessStatusCode 同源（它不建资源族表，所以扫描线不会误杀），
+	// 放在请求期才对：它不是根路径口径，真对象请求照样能命中，且不会制造空池。
+	if isFastlyFamily(host) && isNotFoundEdgePage(resp) {
+		log.Printf("边缘不服务该前端（%s 回 Pages Site not found %d），换边缘重放", host, resp.StatusCode)
+		resp.Body.Close()
+		if replayable {
+			resp2, err2 := p.replayOut(out, r) // replayOut 内部 markBadEdge → 按域降级该边缘
+			if err2 != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			resp = resp2
+			tReady = time.Now()
+			// 重放后仍是同一份「不服务」页：只再降级一条，不再连撞（照 FastGithub 的 1 次口径）。
+			if isNotFoundEdgePage(resp) {
+				log.Printf("换边缘后仍是 Site not found（%s），再降级一条后原样返回", host)
+				p.markBadEdge(host)
+			}
+		}
+	}
+
+	if isBadEdge(resp, r) {
+		log.Printf("上游 %s 回了可疑响应 %d（只留痕，不判死边缘）", host, resp.StatusCode)
+	}
+	n, _ := forwardResponse(w, resp)
+	logSlowReq(host, resp.StatusCode, t0, tReady, n)
+}
+
+// ---------- 参数解析 ----------
+
+func splitList(s string) []string {
+	var out []string
+	for _, v := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' }) {
+		if v = strings.ToLower(strings.TrimSpace(v)); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// parseHint 解析上游池。两种书写都认：
+//   "域 ip1;域 ip2;"（hint_build 逐对写，老格式）
+//   "域 ip1;ip2;ip3;"（purity.sh 清洗后的规范格式：一个域一行，候选以分号收尾）
+//
+// 为什么必须认第二种（v5.0.3 根因）：purity_reconcile 周期清洗会把逐对格式压成
+// 「域 ip;ip;」，旧实现只吃 Fields==2 的记录，于是每域只留第一条候选、其余全被丢弃——
+// 现场就是「池里每域只剩 1 个 IP」，那一条一抖整域 502，而日志还显示池是满的。
+func parseHint(s string) map[string][]string {
+	out := map[string][]string{}
+	cur := ""
+	add := func(host, spec string) {
+		for _, ip := range strings.Split(spec, ",") {
+			ip = strings.TrimSpace(ip)
+			if ip != "" {
+				out[host] = append(out[host], ip)
+			}
+		}
+	}
+	for _, rec := range strings.Split(s, ";") {
+		fs := strings.Fields(rec)
+		if len(fs) == 2 {
+			cur = strings.ToLower(fs[0])
+			add(cur, fs[1])
+			continue
+		}
+		if len(fs) == 1 && cur != "" {
+			add(cur, fs[0])
+		}
+	}
+	return out
+}
+
+func parseFront(s string) map[string]string {
+	m := map[string]string{}
+	for _, pair := range strings.Split(s, ",") {
+		kv := strings.SplitN(pair, "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(kv[0]))
+		v := strings.ToLower(strings.TrimSpace(kv[1]))
+		if k != "" && v != "" {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+func frontFor(host string) string {
+	if f, ok := frontMap[host]; ok && f != "" {
+		return f
+	}
+	return host
+}
+
+// fatal 打一条必留痕的致命错误再退出。
+//
+// 现役调用把 stdout/stderr 都丢进 /dev/null（ghrp_start 的 `>/dev/null 2>&1`），
+// 只写 stderr 的致命错误在设备上等于无声消失，事后只能靠「pid= 空」反推。
+// 所以这里必须同时落到 -log 打开的那份日志里，判据才可自证。
+func fatal(f string, a ...any) {
+	fmt.Fprintf(os.Stderr, f+"\n", a...)
+	log.Printf("FATAL "+f, a...)
+	os.Exit(1)
+}
+
+// demote 把进程从 root 降到 -uid 指定的非特权用户。
+//
+// 为什么要在二进制内部降权，而不是脚本里 su：现役进程实测 Uid/Gid=2000、CapEff=0，
+// 而 ghrp_start 是 root 直调、没有 su 包裹，降权只能发生在这里。顺序不能反：
+//
+//	Setgroups 先清附加组，否则仍留着 root 的用户组，等于没降；
+//	Setgid 必须在 Setuid 之前，倒过来就再也没权限改 gid；
+//	最后核一遍 euid，没降下去就立即失败，不许带着 root 权限继续跑。
+func demote(uid int) error {
+	if uid <= 0 {
+		return nil
+	}
+	if os.Geteuid() != 0 {
+		// 已经是非 root（脚本改用 su 拉起时），无需再降，也不必报错。
+		return nil
+	}
+	if err := syscall.Setgroups([]int{}); err != nil {
+		return fmt.Errorf("setgroups: %w", err)
+	}
+	if err := syscall.Setgid(uid); err != nil {
+		return fmt.Errorf("setgid %d: %w", uid, err)
+	}
+	if err := syscall.Setuid(uid); err != nil {
+		return fmt.Errorf("setuid %d: %w", uid, err)
+	}
+	if got := os.Geteuid(); got != uid {
+		return fmt.Errorf("降权未生效: euid=%d，期望 %d", got, uid)
+	}
+	return nil
+}

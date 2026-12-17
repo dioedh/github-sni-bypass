@@ -19,7 +19,6 @@ case "$op" in
     . "$MOD/config.conf" 2>/dev/null
     CIP=${CIPORT:-1081}
     gc=$(echo "$DOM_CORE" | wc -w); ga=$(echo "$DOM_ASSET" | wc -w); gs=$(echo "$DOM_STATIC" | wc -w)
-    gt=$(echo "$DOM_TRACK" | wc -w); gb=$(echo "$DOM_BLOCKED" | wc -w)
     v=$(sed -n 's/^version=//p' "$MOD/module.prop" 2>/dev/null | head -n1)
     c=$(sed -n 's/^versionCode=//p' "$MOD/module.prop" 2>/dev/null | head -n1)
     p=$(pidof ciadpi 2>/dev/null)
@@ -33,12 +32,6 @@ case "$op" in
     listen=$(awk -v h=":$hex" '$2 ~ h"$" && $4=="0A"{n++} END{print n+0}' /proc/net/tcp 2>/dev/null)
     [ -z "$listen" ] && listen=0
     h=$(grep -c . /system/etc/hosts 2>/dev/null)
-    # 加速表来源与年龄
-    up=$(cat "$D/acc-src" 2>/dev/null)
-    case "$up" in *源合并*) us=merged ;; *gitlab*) us=gitlab ;; *hellogithub*) us=hellogithub ;; "") us=none ;; *) us=other ;; esac
-    a=$(cat "$D/acc-stamp" 2>/dev/null)
-    ua=-
-    [ -n "$a" ] && ua=$(( ( $(date +%s) - a ) / 60 ))
     # 分流模式
     fb=$(cat "$D/fb" 2>/dev/null); [ -z "$fb" ] && fb=proxy
     # 云端网段来源与新鲜度
@@ -53,44 +46,79 @@ case "$op" in
       fi
     else ms=none; fi
     ma=$(( ${_ag:-0} / 3600 ))
-    # 解析纠正：多源 DoH 合并的候选表条数、覆盖域数、新鲜度
-    rmn=$(grep -c . "$D/rs-map" 2>/dev/null); rmn=${rmn:-0}
-    rcv=$(awk '{print $2}' "$D/rs-map" 2>/dev/null | sort -u | grep -c .)
-    rst=$(cat "$D/rs-stamp" 2>/dev/null); rsa=-
-    [ -n "$rst" ] && rsa=$(( ( $(date +%s) - rst ) / 60 ))
+    # 落地反代：rs-hosts 里指到 127.0.0.1 的条数、覆盖域数（纯反代，无直连候选表）
+    rmn=$(grep -c '^127\.0\.0\.1 ' "$D/rs-hosts" 2>/dev/null); rmn=${rmn:-0}
+    rcv=$(awk '$1=="127.0.0.1"{print $2}' "$D/rs-hosts" 2>/dev/null | sort -u | grep -c .)
+    rst=-; rsa=-
     # 动态 /32 条数
     dyn=$(grep -c . "$D/dyn" 2>/dev/null); dyn=${dyn:-0}
-    # 当前切法：名字取自 desync 状态，参数取自 config 的切法表
-    dname=$(sed -n 's/^cur //p' "$D/desync" 2>/dev/null)
-    dparam=""
-    [ -n "$dname" ] && dparam=$(printf '%s\n' "$ST_DESYNC_LIST" | sed -n "s/^$dname|//p" | head -n1)
     afrag=$(printf '%s' "$ARGS" | sed -n 's/.*\(-r [^ ]*\).*/\1/p')
     [ -z "$afrag" ] && afrag=$(printf '%s' "$ARGS" | sed -n 's/.*\(-s [^ ]*\).*/\1/p')
     # MSS clamp
     mss=$(cat "$D/mss-val" 2>/dev/null); msson=${ST_MSS:-1}
-    echo "VER=$v;CODE=$c;PID=$p;ST=$s;LISTEN=$listen;RULES=$r;QUIC=$q;HOSTS=$h;UPSRC=$us;UPAGE=$ua;FB=$fb;GC=$gc;GA=$ga;GS=$gs;GT=$gt;GB=$gb;MSEG=$mn;MSRC=$ms;MAGE=$ma;RSMAP=$rmn;RSCOV=$rcv;RSAGE=$rsa;DYN=$dyn;DESYNC=$dname;DESPARAM=$dparam;ARGSFRAG=$afrag;MSS=$mss;MSSON=$msson"
+    # 反代 ghrp：进程与 127.0.0.1:443 LISTEN（0x01BB=443）
+    ghpid=$(pidof ghrp 2>/dev/null)
+    ghlisten=$(awk '$2=="0100007F:01BB" && $4=="0A"{c++} END{print c+0}' /proc/net/tcp 2>/dev/null)
+    [ -z "$ghlisten" ] && ghlisten=0
+    # IPv6 权威段条数
+    mseg6=$(grep -c . "$D/meta6.cidrs" 2>/dev/null); mseg6=${mseg6:-0}
+    # hint 选路：缓存条目数、独立 IP 数、跨目标并发上限
+    hintn=0; hintip=0
+    if [ -s "$D/hint-all" ]; then
+      hintn=$(tr ';' '\n' < "$D/hint-all" | grep -c .)
+      hintip=$(tr ';' '\n' < "$D/hint-all" | awk '{print $2}' | sort -u | grep -c .)
+    fi
+    hintpara=${HINT_PARA:-5}
+    # 系统库根证书：条目在、PEM、与 ca.crt 同一张，三者齐才算信任
+    _ch=$(cat "$D/ca/hash" 2>/dev/null)
+    casys=0
+    if [ -n "$_ch" ]; then
+      for _cx in /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts; do
+        if [ -f "$_cx/$_ch" ]; then
+          [ "$(head -c 27 "$_cx/$_ch" 2>/dev/null)" = "-----BEGIN CERTIFICATE-----" ] && \
+          [ "$(md5sum "$_cx/$_ch" 2>/dev/null | cut -d' ' -f1)" = "$(md5sum "$D/ca/ca.crt" 2>/dev/null | cut -d' ' -f1)" ] && casys=1
+          break
+        fi
+      done
+    fi
+    # 用户库登记：helper status 枚举出 user: alias 才算（火狐企业根可读）
+    causer=
+    if [ -f "$MOD/bin/cert-helper.dex" ] && [ -f "$D/ca/ca.crt" ] && [ -n "$_ch" ]; then
+      causer=$(/system/bin/app_process64 -Djava.class.path="$MOD/bin/cert-helper.dex" / CertHelper status "$D/ca/ca.crt" 2>/dev/null | sed -n 's/^alias=//p' | head -n1)
+    fi
+    # 火狐第三方根开关：true / false / absent（未安装）
+    caff=absent
+    if [ -f "$FF_PREFS" ]; then
+      if grep -q "name=\"$FF_PREF_KEY\" value=\"true\"" "$FF_PREFS" 2>/dev/null; then caff=true; else caff=false; fi
+    fi
+    echo "VER=$v;CODE=$c;PID=$p;ST=$s;LISTEN=$listen;RULES=$r;QUIC=$q;HOSTS=$h;FB=$fb;GC=$gc;GA=$ga;GS=$gs;MSEG=$mn;MSRC=$ms;MAGE=$ma;RSMAP=$rmn;RSCOV=$rcv;RSAGE=$rsa;DYN=$dyn;ARGSFRAG=$afrag;MSS=$mss;MSSON=$msson;GHRPPID=$ghpid;GHLISTEN=$ghlisten;MSEG6=$mseg6;HINTN=$hintn;HINTIP=$hintip;HINTPARA=$hintpara;CASYS=$casys;CAUSER=$causer;CAFF=$caff"
     ;;
   tables)
     o=""
     add(){ if [ -e "$2" ]; then c=$(grep -c . "$2" 2>/dev/null); else c=-; fi; o="$o$1=$c;"; }
-    add 加速表 $D/acc; add 加速表坏IP $D/acc-bad
-    add 加速表源 $D/acc-src; add 加速表时间 $D/acc-stamp; add 解析映射 $D/rs-map
-    add 解析hosts $D/rs-hosts; add 主站窗口 $D/gh-win
-    add 动态规则 $D/dyn; add 探测缓存 $D/probe; add 切法状态 $D/desync
+    add 落地hosts $D/rs-hosts
+    add 动态规则 $D/dyn; add 探测缓存 $D/probe
     add MSS值 $D/mss-val
+    add hint候选 $D/hint-all
+    add v4网段 $D/meta.cidrs
+    add v6网段 $D/meta6.cidrs
     echo "$o"
     ;;
   probe)
-    # 四域实测：uid 2000 走模块自己的解析与代理，才是用户真实路径
+    # 受管域实测：uid 2000 走模块自己的解析与代理，才是用户真实路径；
+    # 域清单只从 config.conf 的 GHRP_DOMAINS 取，并发按令牌桶封顶 5，避免连打被封。
+    . "$MOD/config.conf" 2>/dev/null
     T=/data/local/tmp
     rm -f $T/ghp_*
-    i=0
-    for h in github.com raw.githubusercontent.com api.github.com avatars.githubusercontent.com; do
-      i=$((i+1))
-      ( su 2000 -c "curl -s -o /dev/null -w \"P=$h|%{http_code} %{time_total}\n\" --max-time 6 https://$h/" > $T/ghp_$i 2>/dev/null ) &
+    i=0; slot=0
+    for h in $(echo "$GHRP_DOMAINS" | tr ',' ' '); do
+      [ -z "$h" ] && continue
+      i=$((i+1)); slot=$((slot+1))
+      ( su 2000 -c "curl -s -o /dev/null -w \"P=$h|%{http_code} %{time_total}\n\" --max-time 8 https://$h/" > $T/ghp_$i 2>/dev/null ) &
+      [ "$slot" -ge 5 ] && { wait; slot=0; }
     done
     wait
-    R=$(cat $T/ghp_1 $T/ghp_2 $T/ghp_3 $T/ghp_4 2>/dev/null | tr '\n' ';')
+    R=$(cat $T/ghp_* 2>/dev/null | tr '\n' ';')
     rm -f $T/ghp_*
     echo "$R"
     ;;

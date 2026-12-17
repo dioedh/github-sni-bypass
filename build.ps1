@@ -9,6 +9,25 @@ if (-not $Root) { $Root = $PSScriptRoot }
 $Root = (Resolve-Path -LiteralPath $Root).Path
 $DistDir = Join-Path $Root 'dist'
 
+# ---- 0. 产物留存：dist 只留最近 5 个版本（R31）----
+# 必须跑在 check 之前。check.ps1 第 27 段对"超 5 个"判 FAIL，而本脚本 check 非 0 就 throw，
+# 所以留存若放在打包之后，包一旦攒到第 6 个，check 先红、这里中止，自动清理永远执行不到。
+# 排序看版本号，不看时间；解析不出版本号的包不动它（由 check 第 27 段后半点名）。
+function Invoke-DistRetention {
+    if (-not (Test-Path -LiteralPath $DistDir)) { return }
+    $zips = @(Get-ChildItem -LiteralPath $DistDir -Filter *.zip -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '-v(\d+\.\d+\.\d+)\.zip$' })
+    if ($zips.Count -le 5) { return }
+    $sorted = @($zips | Sort-Object { [version](([regex]::Match($_.Name, '-v(\d+\.\d+\.\d+)\.zip$')).Groups[1].Value) })
+    $old = @($sorted[0..($sorted.Count - 6)])
+    foreach ($o in $old) {
+        Remove-Item -LiteralPath $o.FullName -Force
+        Remove-Item -LiteralPath ($o.FullName + '.sha256') -Force -ErrorAction SilentlyContinue
+    }
+    Write-Output ("[留存] 清掉 " + $old.Count + " 个旧包，dist 保留最近 5 个版本")
+}
+Invoke-DistRetention
+
 # ---- 1. 静态检查 ----
 # 每个模块自带一份 tools\check.ps1，各管各的规则，互不影响。
 # 刻意不做"仓库共享一份"：共享脚本一旦改坏，所有模块会同时打不出包，
@@ -95,7 +114,10 @@ try {
         if ($excludeExt -contains $f.Extension.ToLower()) { $skip = $true }
         if ($skip) { continue }
 
-        $isExec = ($rel -match '\.sh$') -or ($rel -match 'META-INF/com/google/android/(update-binary|updater-script)')
+        # bin/ 下无扩展名的可执行二进制（ghrp/ciadpi）不是 .sh，打包层必须显式判 0755；
+        # 否则 zip 落 0644，装机后缺运行时补权的那个二进制直接起不来（实测 ghrp 0644  rc=1）。
+        # cert-helper.dex 由 app_process 加载，不直接执行，保持 0644，不在此列。
+        $isExec = ($rel -match '\.sh$') -or ($rel -match '^bin/(ghrp|ciadpi)$') -or ($rel -match 'META-INF/com/google/android/(update-binary|updater-script)')
         $mode = if ($isExec) { [Convert]::ToInt32('100755', 8) } else { [Convert]::ToInt32('100644', 8) }
 
         $entry = $zip.CreateEntry($rel, [IO.Compression.CompressionLevel]::Optimal)
@@ -150,6 +172,18 @@ $sha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLower()
 $shaFile = "$zipPath.sha256"
 [IO.File]::WriteAllText($shaFile, "$sha  $([IO.Path]::GetFileName($zipPath))`n",
     (New-Object System.Text.UTF8Encoding($false)))
+
+# ---- 5.5 产物留存：打完再收一次兜底 ----
+# 起手（第 0 段）已经清过，这里再调一次：万一有人手动往 dist 塞了旧包，
+# 也保证打完包之后 dist 一定只有最近 5 个版本。
+if ((Split-Path -Parent $zipPath) -ne $DistDir) {
+    $savedDist = $DistDir
+    $DistDir = Split-Path -Parent $zipPath
+    Invoke-DistRetention
+    $DistDir = $savedDist
+} else {
+    Invoke-DistRetention
+}
 
 Write-Output ""
 Write-Output "[完成] $zipPath"

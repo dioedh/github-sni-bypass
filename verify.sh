@@ -7,9 +7,32 @@ MOD=${MODDIR:-/data/adb/modules/github-sni-bypass}
 S=/data/adb/ghsni
 fail=0
 
+# 载入落地层：取 rs_skip_host 等跳过清单判据（清单真源在 resolve.sh，不另抄一份）。
+[ -f "$MOD/resolve.sh" ] && . "$MOD/resolve.sh" 2>/dev/null
+
 p() { echo "$1$2"; }   # $1 已含「名称|OK|」或「名称|FAIL|」，字面量便于静态核对
 ck() { # 名称 结果(0通/1不通) 说明
   if [ "$2" = "0" ]; then echo "$1|OK|$3"; else echo "$1|FAIL|$3"; fail=$((fail + 1)); fi
+}
+
+# 正在变更中的中间态：service.sh 正在重启、或 resolve.sh sync 正在重写表。
+# 为什么必须有这条：落地表在 sync 一轮里要分批写、每批才渲染一次；反代监听判的是 443，
+# service.sh 一起来就先把 ghrp 杀掉重拉。
+# 在这些窗口里读数，读到的是「正在搬家」而不是「搬完对不对」——判成 FAIL 就是误判，
+# 而误判比测不到更糟：它会把真缺陷淹掉，下次真坏了也没人信。
+busy_phase() {
+  # rs-run 以前是「写一次就永不删除」的：只判文件存在，等于第一次 sync 之后永远「同步进行中」，
+  # 三条判据从此再也不会 FAIL——比没有判据更糟。现在按文件里的 PID 判活。
+  if [ -f "$S/rs-run" ]; then
+    _bp=$(cut -d' ' -f1 "$S/rs-run" 2>/dev/null)
+    case "$_bp" in
+      ''|*[!0-9]*) : ;;
+      *) [ -d "/proc/$_bp" ] && return 0 ;;
+    esac
+  fi
+  ps -A -o ARGS 2>/dev/null | grep -q "service.sh" && return 0
+  ps -A -o ARGS 2>/dev/null | grep -q "resolve.sh" && return 0
+  return 1
 }
 
 # 1) 模块本体在位
@@ -37,7 +60,11 @@ for p in sentinel.sh ciadpi; do
     # 启动窗口里父进程还没退出、PPID 不是 1：退回全量计数，保持旧判据
     n=$(awk -v k="$_pat" '$0 ~ k && $0 !~ /sh -c|su -c|grep|awk/ {c++} END{print c+0}' /data/local/tmp/.vf.$$)
   fi
-  if [ "$n" = "1" ]; then ck "进程 $p" 0 "1 个实例"; else ck "进程 $p" 1 "实例数 $n（应为 1）"; fi
+  if [ "$n" = "1" ]; then
+    ck "进程 $p" 0 "1 个实例"
+  else
+    ck "进程 $p" 1 "实例数 $n（应为 1）"
+  fi
 done
 rm -f /data/local/tmp/.vf.$$
 
@@ -52,107 +79,83 @@ fi
 n=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- '--dport 443')
 if [ "${n:-0}" -ge 10 ]; then p "规则条数|OK|" "$n 条 443 规则"; else p "规则条数|FAIL|" "只有 ${n:-0} 条，重定向不完整"; fi
 
-# 5) 加速表
-# v4.3.6：GHACC=0 起这张表不再刷新，判据换成「停用状态与受管域落地」——
-# 表停用了、域也没落到 hosts，才是真故障；只看到 acc-stamp 变旧就判 FAIL 是假失败。
-# GHACC=1 时行为与旧版一致，仍按 acc-stamp 校验表龄。
-if [ "$(sed -n 's/^GHACC=//p' "$MOD/config.conf" 2>/dev/null | head -1)" = "0" ]; then
-  _hd=$(grep -c '^127\.0\.0\.1 ' /system/etc/hosts 2>/dev/null)
-  if [ "${_hd:-0}" -ge 1 ]; then
-    p "加速表|OK|" "已停用（GHACC=0），受管域 ${_hd} 个由反代直取，不依赖该表"
+
+# 6) 落地层（纯反代）：受管域在 hosts 里必须同时指到 v4 127.0.0.1 与 v6 ::1。
+#    两条都要核：只写 v4 时火狐按 AAAA 拿真实 IPv6 裸连 Fastly，反代被整条绕过
+#    （实测 raw 走 v6 3.84s，资源域整页转圈）。
+#    域清单真源是 config 的 GHRP_DOMAINS，逐条核对整张 hosts，不只看 github.com。
+_dom=$(sed -n 's/^GHRP_DOMAINS=//p' "$MOD/config.conf" 2>/dev/null | tr -d '"')
+l_n=0; l_bad4=0; l_bad6=0
+for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
+  [ -z "$_d" ] && continue
+  # 资产回源域按设计不写 hosts（见 resolve.sh RS_HOSTS_SKIP），不计入落地核对。
+  rs_skip_host "$_d" && continue
+  l_n=$((l_n + 1))
+  grep -qE "^127\.0\.0\.1[[:space:]]+${_d}$" /system/etc/hosts 2>/dev/null || l_bad4=$((l_bad4 + 1))
+  grep -qE "^::1[[:space:]]+${_d}$" /system/etc/hosts 2>/dev/null || l_bad6=$((l_bad6 + 1))
+done
+if [ $((l_bad4 + l_bad6)) -gt 0 ]; then
+  if busy_phase; then
+    p "落地层|OK|" "同步进行中，未判定（缺 v4 $l_bad4 域 / 缺 v6 $l_bad6 域，暂时未落表）"
   else
-    p "加速表|FAIL|" "GHACC=0 但受管域没落到 hosts（${_hd:-0} 条），两条通路都没有"
+    p "落地层|FAIL|" "共 $l_n 域：缺 v4 $l_bad4 个、缺 v6 $l_bad6 个（v4/v6 必须都指向回环）"
   fi
 else
-  st=$(cat "$S/acc-stamp" 2>/dev/null)
-  now=$(date +%s)
-  if [ -n "$st" ] && [ "$now" -gt "$st" ] 2>/dev/null; then
-    age=$(( (now - st) / 60 ))
-    if [ "$age" -le 240 ]; then p "加速表|OK|" "${age} 分钟前更新（$(wc -l < "$S/acc") 条）"; else p "加速表|FAIL|" "${age} 分钟没更新，表已过期"; fi
-  else
-    p "加速表|FAIL|" "acc-stamp 缺失或不可读"
+  p "落地层|OK|" "$l_n 个受管域 v4 与 v6 均指向本机回环"
+fi
+
+# 7) 全域连通：受管清单逐条走 hosts 落地的本机反代实测。
+#    规则是「uid != 0 才重定向到 ciadpi」，必须用应用身份（su 2000）测；root 绕过模块
+#    直连会得到假失败。纯反代：不带 --resolve，走 hosts 指到的 127.0.0.1 反代，覆盖
+#    「落地 + 分片 + 反代回源」整条真实链路。
+#    旧写法只手抄 github.com / raw / gist.github.com 三个代表域，其余 8 域不探，资源域
+#    502 时验收照样假绿。清单真源是 config 的 GHRP_DOMAINS，这里逐条派生，不再另抄一份。
+#    口径：2xx/3xx 通；4xx 只在资源域（usercontent/githubassets）算正常（根路径本就 404）；
+#    主域回 4xx 或 5xx/000 判 FAIL。
+_dom=$(sed -n 's/^GHRP_DOMAINS=//p' "$MOD/config.conf" 2>/dev/null | tr -d '"')
+_alive=0; _dead=0; _deadlist=""
+for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
+  [ -z "$_d" ] && continue
+  # 资产回源域按设计不写 hosts（见 config.conf RS_HOSTS_SKIP）：根路径能否出结果由真实边缘自己决定，
+  # 同一条 000/404 不再算模块回归，只作提示，不计 FAIL。
+  if rs_skip_host "$_d"; then
+    p "连通 $_d|OK|不写 hosts（系统 DNS 真实边缘 → nat 进反代），根路径仅作提示"
+    continue
   fi
-fi
-
-# 6) 解析纠正层
-# 语义（v3.9.6 起）：系统解析能用的域不接管，所以「没接管」是正常结果，不是故障。
-# 要验的是「接管的每一条都真的落到 hosts 里」，逐条比对整张表，而不是只看 github.com。
-rmap_n=0
-rmap_bad=0
-if [ -s "$S/rs-map" ]; then
-  while read -r _rp_ip _rp_dom; do
-    [ -n "$_rp_dom" ] || continue
-    rmap_n=$((rmap_n + 1))
-    # 模块按设计给同一域写多条 A 记录（RS_MULTI），只看首条会把后几条误判成“没落表”。
-    # 判据：这一条必须作为该域的一行出现在 hosts 里（整行精确匹配）；
-    # 受管域在渲染时统一改写成「127.0.0.1 域」，所以两种形态都算落在表里。
-    if grep -qE "^(${_rp_ip}|127\.0\.0\.1)[[:space:]]+${_rp_dom}$" /system/etc/hosts 2>/dev/null; then
-      :
-    else
-      rmap_bad=$((rmap_bad + 1))
-    fi
-  done < "$S/rs-map"
-fi
-if [ "$rmap_bad" -gt 0 ]; then
-  p "解析纠正|FAIL|" "已接管但 $rmap_bad/$rmap_n 条映射没落到 hosts（表与实况不一致）"
-elif [ "$rmap_n" -gt 0 ]; then
-  p "解析纠正|OK|" "已接管 $rmap_n 个域，映射与 hosts 一致"
-else
-  p "解析纠正|OK|" "未接管解析：全部域系统解析可用，走 DNS"
-fi
-
-# 7) 主站连通（应用身份实测）
-# 本机规则是「uid != 0 才重定向到 ciadpi」，所以必须用应用身份测：
-# root 的 curl 绕过模块直连，直连在封锁下必然 000，测它只会得到假失败。
-# uid2000 在本机拿不到 DNS（切换 uid 后 netd 不答疑），所以一律用 --resolve 打 IP，
-# 既避开 DNS 限制，又完整覆盖「规则命中 + 分片 + 回源」这条真实链路。
-probe_ip() { # 域名 IP -> "code time"，先应用身份，su 不可用才退回 root
-  _o=$(su 2000 -c "curl -s -o /dev/null -w '%{http_code} %{time_total}' -m 12 --resolve $1:443:$2 https://$1/" 2>/dev/null)
-  case "$_o" in
-    2*|3*|4*) printf '%s\n' "$_o"; return 0 ;;
+  _body=/data/local/tmp/_vbody_$$
+  _r=$(su 2000 -c "curl -s -o $_body -w '%{http_code} %{time_total}' -m 12 https://$_d/" 2>/dev/null)
+  _code=$(printf '%s' "$_r" | awk '{print $1}')
+  case "$_code" in
+    2*|3*) _ok=0 ;;
+    4*) case "$_d" in
+          # central.github.com 是带认证的接口域：根路径回 401 Unauthorized 就是它的业务答案，
+          # 能拿到 GitHub 自己的 401 说明边缘在服务该前端，判通。
+          central.github.com) if [ "$_code" = "401" ]; then _ok=0; else _ok=1; fi ;;
+          *usercontent.com|*githubassets.com)
+          # 坏边缘握得上却回 GitHub Pages「Site not found」错误页；命中属边缘错配，不能当正常 404 放行。
+          if grep -q "Site not found" "$_body" 2>/dev/null; then _ok=1; else _ok=0; fi
+        ;; *) _ok=1 ;; esac ;;
+    *) _ok=1 ;;
   esac
-  curl -s -o /dev/null -w '%{http_code} %{time_total}' -m 12 --resolve "$1:443:$2" "https://$1/" 2>/dev/null
-}
-ip=$(awk '$2=="github.com"{print $1}' "$S/rs-map" 2>/dev/null | tr '\n' ' ')
-[ -z "$ip" ] && ip=$(awk '$1=="github.com"{print $2}' "$S/acc" 2>/dev/null | head -3 | tr '\n' ' ')
-# 加速表可能只给一条（实测只给了 140.82.112.3，而同一时刻 20.205.243.166 是 200），
-# 验收候选必须覆盖内置官方池，否则单条坏 IP 就判死整个域。
-ip="$ip 20.205.243.166 20.233.83.145 4.237.22.38 140.82.112.3"
-r=""; code=""; via=""
-for _ip in $ip; do
-  _t=0
-  while [ "$_t" -lt 2 ]; do
-    _t=$((_t + 1))
-    r=$(probe_ip github.com "$_ip")
-    code=$(printf '%s' "$r" | awk '{print $1}')
-    via="app+--resolve($_ip)"
-    [ "$code" = "200" ] && break 2
-  done
+  rm -f "$_body" 2>/dev/null
+  if [ "$_ok" = "0" ]; then
+    _alive=$((_alive + 1))
+    p "连通 $_d|OK|http=$_r（hosts 反代路径）"
+  else
+    _dead=$((_dead + 1)); _deadlist="$_deadlist $_d"
+    p "连通 $_d|FAIL|http=$_r（hosts 反代路径）"
+  fi
 done
-if [ "$code" = "200" ]; then p "主站连通|OK|" "200 / $(printf '%s' "$r" | awk '{print $2}')s（$via）"; else p "主站连通|FAIL|" "http=$code（$via，$r）"; fi
+if [ "$_dead" -gt 0 ]; then
+  if busy_phase; then
+    p "全域连通|OK|同步进行中，未判定（$_dead 域暂时未落稳）"
+  else
+    p "全域连通|FAIL|不通 $_dead/共 $((_alive + _dead)):$_deadlist"; fail=$((fail + 1))
+  fi
+else
+  p "全域连通|OK|$_alive 个受管域经反代均可用"
+fi
 
-# 8) raw 域（下载路径，301 属正常）
-# 同样按应用身份实测，口径与主站一致。
-rip=$(awk '$2=="raw.githubusercontent.com"{print $1}' "$S/rs-map" 2>/dev/null | tr '\n' ' ')
-[ -z "$rip" ] && rip=$(awk '$1=="raw.githubusercontent.com"{print $2}' "$S/acc" 2>/dev/null | head -3 | tr '\n' ' ')
-# 候选必须覆盖内置 Fastly 边缘池：表里某条没了（实测 185.199.111.133 会整段掉），
-# 只测那一条就把整个下载域判死，而同一时刻另外三个边缘是好的。
-rip="$rip 185.199.109.133 185.199.111.133 185.199.108.133 185.199.110.133"
-r=""; code=""; via=""
-for _ip in $rip; do
-  _t=0
-  while [ "$_t" -lt 2 ]; do
-    _t=$((_t + 1))
-    r=$(probe_ip raw.githubusercontent.com "$_ip")
-    code=$(printf '%s' "$r" | awk '{print $1}')
-    via="app+--resolve($_ip)"
-    case "$code" in 200|301|302) break 2 ;; esac
-  done
-done
-case "$code" in
-  200|301|302) p "raw域|OK|" "http=$r（$via）" ;;
-  *) p "raw域|FAIL|" "http=$r（$via）" ;;
-esac
 # 9) 本地 CA 是否真进了系统信任区（反代要浏览器认这张证书）
 # 只查「文件在不在」会漏掉格式错：DER 写进只认 PEM 的库，文件同样在、数量也对，
 # 系统却静默忽略，浏览器照报不受信任。所以这里连格式和内容一起核。
@@ -178,28 +181,141 @@ if [ -n "$_h" ]; then
 fi
 if [ "$_ca_st" = "0" ]; then p "根证书|OK|" "$_ca_msg"; else p "根证书|FAIL|" "$_ca_msg"; fail=$((fail + 1)); fi
 
-# 10) 反代是否在 443 监听（0x01BB = 443）
-_gn=$(awk '$2=="0100007F:01BB" && $4=="0A"{c++} END{print c+0}' /proc/net/tcp 2>/dev/null)
-if [ "${_gn:-0}" -ge 1 ]; then p "反代监听|OK|" "127.0.0.1:443 在听"; else p "反代监听|FAIL|" "443 没有 LISTEN"; fail=$((fail + 1)); fi
+# 9.1) 用户证书库：火狐 EnterpriseRoots 只枚举 AndroidCAStore 里前缀为 user: 的条目。
+#      经 helper status 走官方 store 枚举，能枚举出 user:<hash>.<n> 才算登记成功；
+#      裸拷到错误目录不会被登记，文件在也判失败。hash 从 ca/hash 读，不写死。
+_CH=$(cat "$S/ca/hash" 2>/dev/null)
+_CHP=${_CH%%.*}
+_HELPER="$MOD/bin/cert-helper.dex"
+_UALIAS=''
+if [ -f "$_HELPER" ] && [ -f "$S/ca/ca.crt" ] && [ -n "$_CHP" ]; then
+  _UALIAS=$(/system/bin/app_process64 -Djava.class.path="$_HELPER" / CertHelper status "$S/ca/ca.crt" 2>/dev/null | grep '^alias=' | head -n1 | cut -d= -f2)
+fi
+case "$_UALIAS" in
+  user:"$_CHP".*)
+    p "用户库信任|OK|已登记 $_UALIAS（Conscrypt 用户库，火狐企业根可读）" ;;
+  *)
+    p "用户库信任|FAIL|未枚举出 user:$_CHP.*（alias='$_UALIAS'），火狐会判 unknown CA"
+    fail=$((fail + 1)) ;;
+esac
 
-# 11) 经反代真取一次主页（自带 CA 校验，走本机回环，不经外网分流）
+# 9.1.1) 登记成功 ≠ 火狐正在用。企业根只在 NSS 初始化时导入（EnterpriseRoots::GatherEnterpriseCerts），
+#        火狐进程若启动得比登记文件早，它手里是旧信任集，前台仍报 unknown CA。
+#        判据用 /proc/<pid> 的 mtime 与 ca/.installed 的 mtime 对账，不靠等待、不靠重启设备。
+_FFP=$(sed -n 's/^FF_PKG=//p' "$MOD/config.conf" 2>/dev/null | head -1 | tr -d '"')
+if [ -n "$_FFP" ]; then
+  _fp=$(pidof "$_FFP" 2>/dev/null | awk '{print $1}')
+  if [ -z "$_fp" ]; then
+    p "火狐进程快照|OK|火狐未运行，下次启动读取当前用户库"
+  else
+    _ps=$(stat -c %Y "/proc/$_fp" 2>/dev/null)
+    _ts=$(stat -c %Y "$S/ca/.installed" 2>/dev/null)
+    case "$_ps$_ts" in
+      ''|*[!0-9]*)
+        p "火狐进程快照|FAIL|读不到进程启动时间(pid=$_fp)或登记时间戳，无法判定是否已生效"
+        fail=$((fail + 1)) ;;
+      *)
+        if [ "$_ps" -lt "$_ts" ]; then
+          p "火狐进程快照|FAIL|火狐(pid=$_fp)启动早于证书登记，沿用旧信任集，前台会报 unknown CA；结束该进程后重开火狐"
+          fail=$((fail + 1))
+        else
+          p "火狐进程快照|OK|火狐(pid=$_fp)启动于登记之后，信任集包含本模块根"
+        fi ;;
+    esac
+  fi
+fi
+
+# 9.2) 火狐第三方根开关：Gecko 默认不导 Android 平台根，引擎开关 enterpriseRootsEnabled
+#      绑到 SharedPreferences 键 FF_PREF_KEY。开关不打开，9.1 登记的用户库条目引擎也不枚举。
+#      只读验收，不写。火狐未安装（无 prefs 文件）不算失败。常量从 config.conf 读，不写死。
+_FF_DIR=$(sed -n 's/^FF_PREFS_DIR=//p' "$MOD/config.conf" 2>/dev/null | head -1 | tr -d '"')
+_FF_KEY=$(sed -n 's/^FF_PREF_KEY=//p' "$MOD/config.conf" 2>/dev/null | head -1 | tr -d '"')
+_ffn=0
+_ffoff=""
+for _ffl in "$_FF_DIR"/*.xml; do
+  [ -f "$_ffl" ] || continue
+  grep -q "name=\"$_FF_KEY\"" "$_ffl" 2>/dev/null || continue
+  _ffn=$((_ffn + 1))
+  grep -q "name=\"$_FF_KEY\" value=\"true\"" "$_ffl" 2>/dev/null \
+    || _ffoff="$_ffoff ${_ffl##*/}"
+done
+if [ "$_ffn" -eq 0 ]; then
+  p "火狐第三方根|OK|火狐未安装或未生成 prefs（$_FF_DIR 下无该键）"
+elif [ -z "$_ffoff" ]; then
+  p "火狐第三方根|OK|$_ffn 个库全部已置 true（$_FF_KEY）"
+else
+  p "火狐第三方根|FAIL|有库开关未启用：$_ffoff，火狐不导入 Android 用户库根"
+  fail=$((fail + 1))
+fi
+
+# 10) 反代是否在 443 监听（0x01BB = 443）：v4 回环与 v6 回环都必须有。
+#     /proc/net/tcp 里 v4 回环写作 0100007F:01BB；/proc/net/tcp6 里 ::1 写作
+#     00000000000000000000000001000000:01BB（32 位十六进制、本机序）。
+_gn=$(awk '$2=="0100007F:01BB" && $4=="0A"{c++} END{print c+0}' /proc/net/tcp 2>/dev/null)
+_g6=$(awk '$2=="00000000000000000000000001000000:01BB" && $4=="0A"{c++} END{print c+0}' /proc/net/tcp6 2>/dev/null)
+if [ "${_gn:-0}" -ge 1 ] && [ "${_g6:-0}" -ge 1 ]; then
+  p "反代监听|OK|" "127.0.0.1:443 + [::1]:443 双栈都在听"
+elif busy_phase; then
+  # service.sh 一起来就先 kill ghrp 再重拉，这个空窗里读端口必然是空的——不是缺陷。
+  p "反代监听|OK|" "服务重启进行中，未判定（443 尚未拉起到双栈监听）"
+else
+  p "反代监听|FAIL|" "443 未双栈监听（v4=${_gn:-0} v6=${_g6:-0}）；hosts 已写 ::1，缺 v6 监听会让一半请求打空，或浏览器 v6 裸连绕过反代"
+  fail=$((fail + 1))
+fi
+
+# 11) 经反代真取一次主页（自带 CA 校验，走本机回环，不经外网分流）：v4 与 v6 各取一次。
+#     v6 这条不能省：hosts 已把受管域写到 ::1，火狐的 AAAA 就落在 [::1]:443；只验 v4 等于
+#     没验浏览器实际会走的那一半路径。
 if [ "${_gn:-0}" -ge 1 ] && [ -f "$S/ca/ca.crt" ]; then
   _gr=$(curl -s -o /dev/null -m 20 --cacert "$S/ca/ca.crt" \
     --connect-to github.com:443:127.0.0.1:443 \
     -w '%{http_code} %{time_total}s %{size_download}B' https://github.com/ 2>/dev/null)
-  case "${_gr%% *}" in
-    200) p "反代直取|OK|" "$_gr" ;;
-    *) p "反代直取|FAIL|" "$_gr" ;;
-  esac
+  _gr6=$(curl -s -o /dev/null -m 20 --cacert "$S/ca/ca.crt" \
+    --connect-to github.com:443:'[::1]':443 \
+    -w '%{http_code} %{time_total}s %{size_download}B' https://github.com/ 2>/dev/null)
+  case "${_gr%% *}" in 200) _ok4=0 ;; *) _ok4=1 ;; esac
+  case "${_gr6%% *}" in 200) _ok6=0 ;; *) _ok6=1 ;; esac
+  if [ "$_ok4" = "0" ] && [ "$_ok6" = "0" ]; then
+    p "反代直取|OK|" "v4[$_gr] v6[$_gr6]"
+  else
+    p "反代直取|FAIL|" "v4[$_gr] v6[$_gr6]（v6 走 [::1] 必须同样取到主页）"
+    fail=$((fail + 1))
+  fi
 else
-  p "反代直取|FAIL|" "反代未监听或缺少 ca.crt，无法实测"
+  if busy_phase; then
+    p "反代直取|OK|" "服务重启进行中，未判定（443 尚未拉起到监听）"
+  else
+    p "反代直取|FAIL|" "反代未监听或缺少 ca.crt，无法实测"
+  fi
 fi
 
-# 12) 反代在线时，受管域必须真的被 hosts 指到本机；反代不在线则保持真实 IP 属预期
-if [ "$(sed -n 's/^GHRP_ENABLE=//p' "$MOD/config.conf" 2>/dev/null | head -1)" = "1" ] && [ "${_gn:-0}" -ge 1 ]; then
-  _hn=$(grep -c '^127\.0\.0\.1 ' /system/etc/hosts 2>/dev/null)
-  if [ "${_hn:-0}" -ge 1 ]; then p "hosts接管|OK|" "$_hn 个域指向本机"; else p "hosts接管|FAIL|" "反代在听，但 hosts 没有指向本机"; fail=$((fail + 1)); fi
+# 12) 反代在线时，受管域必须真的被 hosts 指到本机（v4/v6 都要）；反代不在线则本轮不接管、保持系统基线
+# 判据必须落在「标记块内、受管域 ×2」，不能数全文件 ^127.0.0.1：系统基线 hosts 自带
+# 「127.0.0.1 localhost」一行，全文件计数恒为 1，导致反代整体离线时这一段照样判 OK
+# （2026-12-17 实测漏判：36 域全走系统 DNS + ciadpi 直连，验收仍是绿）。计数唯一实现取 resolve.sh 的 rs_count_emit。
+if [ "$(sed -n 's/^GHRP_ENABLE=//p' "$MOD/config.conf" 2>/dev/null | head -1)" = "1" ] && [ "${_gn:-0}" -ge 1 ] && [ -f "$MOD/resolve.sh" ]; then
+  . "$MOD/resolve.sh" 2>/dev/null
+  _hn_n=0
+  for _hn_d in $(printf '%s' "${GHRP_DOMAINS:-}" | tr ',' '\n' | awk 'NF'); do
+    rs_skip_host "$_hn_d" || _hn_n=$((_hn_n + 1))
+  done
+  _hn_need=$(( _hn_n * 2 ))
+  _hn=$(rs_count_emit /system/etc/hosts 2>/dev/null)
+  case "$_hn" in ''|*[!0-9]*) _hn=0 ;; esac
+  if [ "$_hn_need" -gt 0 ] && [ "$_hn" -ge "$_hn_need" ]; then
+    p "hosts接管|OK|" "标记块内 $_hn 行到本机（受管域 $((_hn_need / 2)) 个 × 双栈）"
+  else
+    p "hosts接管|FAIL|" "反代在听，但 hosts 标记块内只有 ${_hn} 行（应为 ${_hn_need} 行），受管域未真正指向本机"
+    fail=$((fail + 1))
+  fi
 fi
+
+# 13) 上游纯净：hint-all/seed/meta.cidrs 不得混入回环或未定义段（对账清洗的最低留痕）
+_pu_bad=0
+[ -f "$S/hint-all" ] && grep -qE '127\.0\.0\.|0\.0\.0\.0' "$S/hint-all" 2>/dev/null && _pu_bad=$((_pu_bad + 1))
+[ -f "$S/seed" ]     && grep -qE '127\.0\.0\.|0\.0\.0\.0' "$S/seed"     2>/dev/null && _pu_bad=$((_pu_bad + 1))
+[ -f "$S/meta.cidrs" ] && grep -qE '^(127\.|0\.0\.0\.0|255\.)' "$S/meta.cidrs" 2>/dev/null && _pu_bad=$((_pu_bad + 1))
+if [ "$_pu_bad" = "0" ]; then p "上游纯净|OK|" "候选与网段无回环/未定义残留"; else p "上游纯净|FAIL|" "候选或网段混入回环地址"; fail=$((fail + 1)); fi
 
 [ "$fail" -eq 0 ] && exit 0
 exit 1

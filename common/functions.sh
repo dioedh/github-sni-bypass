@@ -48,9 +48,9 @@ device_check() {
   for i in /system /vendor /odm /product; do
     if [ -f $i/build.prop ]; then
       for j in "ro.product.$type" "ro.build.$type" "ro.product.vendor.$type" "ro.vendor.product.$type"; do
-        [ "$(sed -n "s/^$j=//p" $i/build.prop 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]')" == "$prop" ] && return 0
+        [ "$(sed -n "s/^$j=//p" $i/build.prop 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]')" = "$prop" ] && return 0
       done
-      [ "$type" == "device" ] && [ "$(sed -n "s/^"ro.build.product"=//p" $i/build.prop 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]')" == "$prop" ] && return 0
+      [ "$type" = "device" ] && [ "$(sed -n "s/^"ro.build.product"=//p" $i/build.prop 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]')" = "$prop" ] && return 0
     fi
   done
   return 1
@@ -75,7 +75,7 @@ cp_ch() {
   esac
   for OFILE in ${OFILES}; do
     if $FOL; then
-      if [ "$(basename $SRC)" == "$(basename $DEST)" ]; then
+      if [ "$(basename $SRC)" = "$(basename $DEST)" ]; then
         local FILE=$(echo $OFILE | sed "s|$SRC|$DEST|")
       else
         local FILE=$(echo $OFILE | sed "s|$SRC|$DEST/$(basename $SRC)|")
@@ -121,14 +121,6 @@ install_script() {
   esac
 }
 
-prop_process() {
-  sed -i -e "/^#/d" -e "/^ *$/d" $1
-  [ -f $MODPATH/system.prop ] || mktouch $MODPATH/system.prop
-  while read LINE; do
-    echo "$LINE" >> $MODPATH/system.prop
-  done < $1
-}
-
 mount_mirrors() {
   $KSU && mount -o rw,remount $MAGISKTMP
   mkdir -p $ORIGDIR/system
@@ -161,7 +153,7 @@ ui_print " "
 $KSU && { [ $KSU_VER_CODE -lt 11184 ] && require_new_ksu; }
 # APatch is fork of KSU, treat same
 [ -z $APATCH ] && APATCH=false
-[ "$APATCH" == "true" ] && KSU=true
+[ "$APATCH" = "true" ] && KSU=true
 
 # Start debug
 set -x
@@ -189,7 +181,7 @@ elif [ "$(magisk --path 2>/dev/null)" ]; then
   else
     ORIGDIR="$(magisk --path 2>/dev/null)/.magisk/mirror"
   fi
-elif [ "$(echo $MAGISKTMP | awk -F/ '{ print $NF}')" == ".magisk" ]; then
+elif [ "$(echo $MAGISKTMP | awk -F/ '{ print $NF}')" = ".magisk" ]; then
   ORIGDIR="$MAGISKTMP/mirror"
 else
   ORIGDIR="$MAGISKTMP/.magisk/mirror"
@@ -203,7 +195,7 @@ else
 fi
 # Detect extra partition compatibility (KernelSU or Magisk Delta/Kitsune)
 EXTRAPART=false
-if $KSU || [ "$(echo $MAGISK_VER | awk -F- '{ print $NF}')" == "delta" ] || [ "$(echo $MAGISK_VER | awk -F- '{ print $NF}')" == "kitsune" ]; then
+if $KSU || [ "$(echo $MAGISK_VER | awk -F- '{ print $NF}')" = "delta" ] || [ "$(echo $MAGISK_VER | awk -F- '{ print $NF}')" = "kitsune" ]; then
   EXTRAPART=true
 elif ! $PARTOVER; then
   unset PARTITIONS
@@ -239,7 +231,7 @@ ui_print "- Removing old files"
 
 if [ -f $INFO ]; then
   while read LINE; do
-    if [ "$(echo -n $LINE | tail -c 1)" == "~" ]; then
+    if [ "$(echo -n $LINE | tail -c 1)" = "~" ]; then
       continue
     elif [ -f "$LINE~" ]; then
       mv -f $LINE~ $LINE

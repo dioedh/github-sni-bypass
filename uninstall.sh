@@ -5,6 +5,7 @@
 [ -n "$MODDIR" ] || MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/lib/cover.sh" ] && . "$MODDIR/lib/cover.sh"
 CIPORT=${CIPORT:-1081}
 
 # 先停哨兵，否则它会把服务重新拉起来
@@ -54,15 +55,9 @@ iptables -S OUTPUT 2>/dev/null | grep -- 'ghsni-quic' | while read -r line; do
   iptables -D "$@" 2>/dev/null
 done
 
-# v4.2.8：撤掉 Pages 接管规则（ghsni-pages），否则卸载后 Pages 段仍被指到 127.0.0.1:443
-# v4.2.8：撤掉反代出站的 uid 分流规则（按 uid 匹配，与本模块 443 枚举规则无关）
-while iptables -t nat -D OUTPUT -m owner --uid-owner "${GHRP_UID:-2000}" -p tcp -m tcp --dport 443 -j REDIRECT --to-ports "${CIPORT:-1081}" 2>/dev/null; do :; done
-iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--comment ghsni-pages' | while read -r line; do
-  set -- $line
-  shift
-  iptables -t nat -D "$@" 2>/dev/null
-done
-# v3.4.5：撤掉直连放行规则（ghsni-direct），否则卸载后这些 IP 仍然不做分片
+# 撤掉反代出站 uid 分流规则与不分片段放行（AE_OUT / OUTPUT 双链，统一走 cover.sh 实现）
+type ghrp_out_purge >/dev/null 2>&1 && ghrp_out_purge
+# v3.4.5：撤掉历史直连放行规则（ghsni-direct）孤儿，否则旧设备残留 IP 仍不做分片
 iptables -t nat -S OUTPUT 2>/dev/null | grep -- 'ghsni-direct' | while read -r line; do
   set -- $line
   shift
@@ -76,10 +71,49 @@ b=$(stat -c '%d:%i' /data/adb/ghsni/rs-hosts 2>/dev/null)
 if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
   umount /system/etc/hosts 2>/dev/null
 fi
+
+# 证书库：解除 post-fs-data 挂上的系统库 bind；摘用户库条目并清残留。
+# 不卸这层，本次会话内系统/浏览器仍读到被替换的库，卸载后表现为证书还在被信任。
+while umount /apex/com.android.conscrypt/cacerts 2>/dev/null; do :; done
+while umount /system/etc/security/cacerts 2>/dev/null; do :; done
+
+# 用户库条目：经官方 TrustedCertificateStore.deleteCertificateEntry 摘除登记的
+# user: alias；再按 hash 清 Conscrypt 用户库里的残留文件兜底。
+_UHELPER="$MODDIR/bin/cert-helper.dex"
+_UCA=/data/adb/ghsni/ca/ca.crt
+_UCH=$(cat /data/adb/ghsni/ca/hash 2>/dev/null)
+_UCHP=${_UCH%%.*}
+if [ -f "$_UHELPER" ] && [ -f "$_UCA" ]; then
+  /system/bin/app_process64 -Djava.class.path="$_UHELPER" / CertHelper remove "$_UCA" >/dev/null 2>&1
+fi
+if [ -n "$_UCHP" ]; then
+  rm -f /data/misc/user/*/cacerts-added/"$_UCHP".* 2>/dev/null
+  rm -f /data/misc/keychain/cacerts-added/"$_UCHP".* 2>/dev/null
+fi
+
+# 火狐第三方根开关回退：删掉模块写入的键，回到默认未设置（等价 false）。
+# 同样只在火狐未运行时改；保留属主/权限/SELinux 隔离标签。运行中跳过，避免被回写覆盖。
+# 库按 FF_PREFS_DIR 枚举，凡含该键的文件都回退（写和删必须是同一口径，否则会留一个 true）。
+if [ -d "$FF_PREFS_DIR" ] && ! pidof "$FF_PKG" >/dev/null 2>&1; then
+  for _uff in "$FF_PREFS_DIR"/*.xml; do
+    [ -f "$_uff" ] || continue
+    grep -q "name=\"$FF_PREF_KEY\"" "$_uff" 2>/dev/null || continue
+    _ufu=$(stat -c %u "$_uff" 2>/dev/null)
+    _ufg=$(stat -c %g "$_uff" 2>/dev/null)
+    _ufc=$(stat -c %C "$_uff" 2>/dev/null)
+    sed -i "/name=\"$FF_PREF_KEY\"/d" "$_uff"
+    [ -n "$_ufu" ] && chown "$_ufu:$_ufg" "$_uff" 2>/dev/null
+    chmod 660 "$_uff" 2>/dev/null
+    if [ -n "$_ufc" ]; then chcon "$_ufc" "$_uff" 2>/dev/null; else restorecon "$_uff" 2>/dev/null; fi
+  done
+fi
+
 # v3.7.0：运行期状态全在 /data/adb/ghsni/ 一个目录里，整目录删掉就干净了。
 # 以前是一长串 rm 列表，每次新增状态文件都要记得来改这里，漏一次就留渣。现在没有这个维护点。
 rm -rf /data/adb/ghsni
+# 骨架约定的打点数据根 /data/adb/<id>/run（service.sh / post-fs-data.sh 写打点的位置），一并清掉。
+rm -rf /data/adb/github-sni-bypass
 # 旧布局（≤v3.6.8）散在 /data/adb 根与 /data/local/tmp 的残留，一并清掉
 rm -f /data/adb/ghsni-* /data/adb/ghsni.log /data/adb/ghsni.log.[0-9]*
-rm -rf /data/local/tmp/ghsni-* /data/local/tmp/.ghsni-*
+rm -rf /data/local/tmp/ghsni-* /data/local/tmp/.ghsni-* /data/local/tmp/ghsni.edgefail*
 

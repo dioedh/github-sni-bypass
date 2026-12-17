@@ -43,6 +43,9 @@ state_migrate() {
   done
   for _sm in /data/local/tmp/ghsni-* /data/local/tmp/.ghsni-*; do
     [ -e "$_sm" ] || continue
+    # ghsni-hint 是在役热快照（ghrp 通过 -hintfile 每轮热重载读它），不是旧布局残留：
+    # 这条通配曾经把它扫走，ghrp 随即报「热重载快照读取失败 … no such file」（2026-12-16 实测）。
+    case "${_sm##*/}" in ghsni-hint) continue ;; esac
     _smb=${_sm##*/}
     _smb=${_smb#.}
     _smb=${_smb#ghsni-}

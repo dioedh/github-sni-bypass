@@ -1,15 +1,15 @@
-<#
+﻿<#
 综合检查：静态层（骨架 check.ps1 原样调用）+ 动态层（真机运行时）
 
 为什么要分两层：静态检查只能证明「代码规矩」，证明不了「机制在干活」。
-2026-12-11 的事故就是静态全绿、动态全废——520 表冻结 1.5 小时、
-uid2000 解析失效、三个源共用一条死通道，静态层一条都查不出来。
+2026-12-11 的事故就是静态全绿、动态全废——解析映射冻结、
+uid2000 解析失效，静态层一条都查不出来。
 
 用法：
   .\tools\check-all.ps1                       # 静态 + 动态（需 adb + root）
   .\tools\check-all.ps1 -StaticOnly           # 只做静态层
   .\tools\check-all.ps1 -Serial 192.168.1.60:5555
-  .\tools\check-all.ps1 -MaxAge 7200 -DomTimeout 8 -SrcTimeout 6
+  .\tools\check-all.ps1 -DomTimeout 8
 
 退出码：0 全通过；1 有 FAIL。
 #>
@@ -17,9 +17,7 @@ param(
     [string]$Root = '',
     [string]$Serial = '',
     [string]$AdbPath = '',
-    [int]$MaxAge = 7200,
     [int]$DomTimeout = 8,
-    [int]$SrcTimeout = 6,
     [switch]$StaticOnly
 )
 
@@ -117,7 +115,13 @@ if (-not $devList) {
 
 if ($Serial) {
     $A = @('-s', $Serial)
-    $uid = (& $adb @A shell "su -c 'id -u'" 2>&1 | Out-String).Trim()
+    # 设备命令统一走 base64 通道，避免引号/$/重定向在 adb 与 su 之间被层层解析
+    function Dev([string]$cmd) {
+        $c = $cmd -replace "`r`n", "`n" -replace "`r", "`n"
+        $b = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($c))
+        return @(& $adb -s $Serial shell "echo $b | base64 -d | su -c sh" 2>&1 | ForEach-Object { "$_" })
+    }
+    $uid = (Dev 'id -u' | Out-String).Trim()
     if ($uid -ne '0') {
         Rec 'FAIL' 'root' "su 不可用（返回 $uid），动态层无法执行"
     } else {
@@ -160,30 +164,15 @@ out nat_dyn "$(printf '%s\n' "$NAT" | grep -c 'ghsni-dyn')"
 out nat_v4_116 "$(printf '%s\n' "$NAT" | grep -c '140.82.116')"
 out mss "$(iptables -t mangle -S OUTPUT 2>/dev/null | grep -c 'ghsni-mss')"
 
-# 520 表
-NOW=$(date +%s)
-if [ -f $S/acc ]; then
-  out acc_exists 1
-  out acc_mtime "$(stat -c %Y $S/acc 2>/dev/null)"
-  # 表龄必须按 acc-stamp 记录的真实更新时间算：acc 的 mtime 会被重写刷新，
-  # 用 mtime 会把「表冻结但条目被重写过」判成新鲜，2026-12-11 就是这么被漏掉的
-  ST=$(cat $S/acc-stamp 2>/dev/null | tr -dc '0-9')
-  [ -z "$ST" ] && ST=$(stat -c %Y $S/acc 2>/dev/null || echo $NOW)
-  out acc_stamp "$ST"
-  out acc_age "$((NOW - ST))"
-  out acc_src "$(cat $S/acc-src 2>/dev/null)"
-  out acc_gh "$(awk '$1=="github.com"{print $2; exit}' $S/acc)"
-  out acc_lines "$(wc -l < $S/acc)"
-else
-  out acc_exists 0
-fi
-
-# hosts
-if [ -f $S/hosts ]; then
+# hosts：模块实际渲染的是 rs-hosts（RS_WORK），再 bind 到 /system/etc/hosts。
+# 旧判据找的是 $S/hosts——那是早就不存在的文件名，会把正常模块判成 FAIL。
+H=$S/rs-hosts
+if [ -f "$H" ]; then
   out hosts_exists 1
-  out hosts_gh "$(awk '$2=="github.com"{print $1; exit}' $S/hosts)"
-  out hosts_lines "$(wc -l < $S/hosts)"
-  out hosts_label "$(ls -Z $S/hosts 2>/dev/null | awk '{print $1}')"
+  out hosts_gh "$(awk '$2=="github.com"{print $1; exit}' "$H")"
+  out hosts_lines "$(grep -c . "$H" 2>/dev/null)"
+  # 真正生效的是挂载结果：拿挂载点自身读一次，确认 127.0.0.1 段真的进去了
+  out hosts_live "$(grep -c '^127\.0\.0\.1 ' /system/etc/hosts 2>/dev/null)"
 else
   out hosts_exists 0
 fi
@@ -191,23 +180,6 @@ fi
 # uid2000 解析能力（本次事故根因）
 E=$(su 2000 -c "curl -sS -o /dev/null -m 6 https://example.com" 2>&1)
 out dns_uid2000 "$(echo "$E" | tr '\n' ' ' | cut -c1-80)"
-
-# 源：按模块配置里的 GHACC_URLS 实拉（2026-12-11 起只有 2 条，旧的 3 条已删）
-# 写死 URL 会导致「删了源以后检测还在测已经不存在的源」，所以从设备上的 config.conf 取
-SRCS=$(sed -n 's/^GHACC_URLS="\(.*\)".*/\1/p' $MOD/config.conf 2>/dev/null | head -1)
-[ -z "$SRCS" ] && SRCS="https://raw.hellogithub.com/hosts"
-i=0
-for U in $SRCS; do
-  i=$((i+1))
-  C1=$(su 2000 -c "curl -s -m 6 -L -o $T/s$i -w '%{http_code}' '$U'" 2>/dev/null)
-  VIA=uid2000
-  if [ "$C1" != "200" ] || [ ! -s $T/s$i ]; then
-    VIA=root
-    C1=$(curl -s -m 12 -L -o $T/s$i -w '%{http_code}' "$U" 2>/dev/null)
-  fi
-  SZ=$(wc -c < $T/s$i 2>/dev/null || echo 0)
-  out "src$i" "$VIA $C1 $SZ"
-done
 
 # 四个域实测（串行，失败重测一次）
 # 2026-12-11 改：原来并行且只采样一次，恰好撞上 dyn_apply 重建规则的那一两秒，
@@ -229,7 +201,6 @@ if [ -f $S/log ]; then
   out log_size "$(wc -c < $S/log)"
   out log_age "$((NOW - $(stat -c %Y $S/log 2>/dev/null || echo $NOW)))"
   out log_fail "$(grep -c '\[FAIL\]' $S/log 2>/dev/null)"
-  out log_accfail "$(grep -c '拉取失败' $S/log 2>/dev/null)"
   out log_last "$(tail -n 1 $S/log | cut -c1-100)"
 fi
 rm -rf $T
@@ -286,65 +257,29 @@ rm -rf $T
         if ([int]$kv['mss'] -ge 1) { Rec 'OK' 'MSS 钳制' "ghsni-mss $($kv['mss']) 条" }
         else { Rec 'WARN' 'MSS 钳制' '没有 ghsni-mss 规则，分片后可能被 PMTU 卡死' }
 
-        # ---- B4 520 表 ----
-        if ($kv['acc_exists'] -ne '1') {
-            Rec 'FAIL' '520 表' '/data/adb/ghsni/acc 不存在'
-        } else {
-            $age = [int]$kv['acc_age']
-            $src = $kv['acc_src']
-            if ($age -gt $MaxAge * 2) { Rec 'FAIL' '520 表龄' ("{0} 分钟未更新（上限 {1} 分钟），刷新已失效" -f [int]($age / 60), [int]($MaxAge / 60)) }
-            elseif ($age -gt $MaxAge) { Rec 'FAIL' '520 表龄' ("{0} 分钟未更新，超过刷新周期 {1} 分钟" -f [int]($age / 60), [int]($MaxAge / 60)) }
-            else { Rec 'OK' '520 表龄' ("{0} 分钟前更新（{1} 条，来源 {2}）" -f [int]($age / 60), $kv['acc_lines'], $src) }
-            if ([string]::IsNullOrWhiteSpace($kv['acc_gh'])) { Rec 'FAIL' 'github.com 条目' 'acc 里没有 github.com 的 IP' }
-            else { Rec 'OK' 'github.com 条目' $kv['acc_gh'] }
-        }
-
-        # ---- B5 hosts 生效 ----
+        # ---- B5 hosts 生效（文件 rs-hosts + 挂载实况）----
         if ($kv['hosts_exists'] -ne '1') {
-            Rec 'FAIL' 'hosts' '/data/adb/ghsni/hosts 不存在'
+            Rec 'FAIL' 'hosts' '/data/adb/ghsni/rs-hosts 不存在'
         } else {
-            if ($kv['hosts_label'] -match 'system_file') { Rec 'OK' 'hosts 标签' 'system_file（进程可读）' }
-            else { Rec 'FAIL' 'hosts 标签' "实际为 $($kv['hosts_label'])（adb_data_file 时普通进程读不到，写了等于没写）" }
-            if ($kv['hosts_gh'] -and $kv['hosts_gh'] -eq $kv['acc_gh']) { Rec 'OK' 'hosts 一致性' "github.com → $($kv['hosts_gh'])" }
-            elseif ($kv['hosts_gh']) { Rec 'WARN' 'hosts 一致性' "表 $($kv['acc_gh']) / hosts $($kv['hosts_gh']) 不一致" }
-            else { Rec 'FAIL' 'hosts 一致性' 'hosts 里没有 github.com' }
+            if ($kv['hosts_gh']) { Rec 'OK' 'hosts github.com' "github.com → $($kv['hosts_gh'])" }
+            else { Rec 'FAIL' 'hosts github.com' 'rs-hosts 里没有 github.com' }
+            # 文件对不算数，得看挂载点真的读到了 127.0.0.1 段
+            $live = 0; [void][int]::TryParse([string]$kv['hosts_live'], [ref]$live)
+            if ($live -ge 1) { Rec 'OK' 'hosts 生效' "挂载点实测 $live 条指向本机" }
+            else { Rec 'FAIL' 'hosts 生效' 'rs-hosts 有内容但 /system/etc/hosts 读不到 127.0.0.1 段（bind 没生效）' }
         }
 
         # ---- B6 uid2000 解析 ----
-        # 分级判据（2026-12-11 实测校准）：本机 uid2000 直接 IP 可通（200/0.08s）但完全无法解析
-        # （/etc/resolv.conf 为空、netd 不服务 shell 用户），这是设备 DNS 环境，不是模块能改的。
-        # 模块已用「root 解析 + uid2000 --resolve」兜底，所以判据只看：兜底在不在。
-        #   兜底可用（源能拉到）→ WARN，拉表不受影响，不冤枉模块
-        #   兜底也没有        → FAIL，等于拉表真的 100% 失败
+        # 本机 uid2000 直接 IP 可通但自身无法解析（/etc/resolv.conf 为空、netd 不服务 shell 用户），
+        # 这是设备 DNS 环境，不是模块能改的；模块由 root 解析后经 hint 喂给反代，不依赖 uid2000 自身解析。
         $dns = "$($kv['dns_uid2000'])"
-        $fb = 0
-        for ($i = 1; $i -le 9; $i++) {
-            if (-not $kv.ContainsKey("src$i")) { continue }
-            if ("$($kv["src$i"])" -match '^\S+\s+200\s+(\d+)$' -and [int]$Matches[1] -gt 500) { $fb++ }
-        }
         if ($dns -match 'Could not resolve') {
-            if ($fb -ge 1) { Rec 'OK' 'uid2000 解析' "本机 netd 不给 uid2000 做解析（设备特性，非模块缺陷）；取表走 root 解析 + --resolve 兜底，实测可用" }
-            else { Rec 'FAIL' 'uid2000 解析' '解析失效且无兜底 → 520 拉表 100% 失败' }
+            Rec 'OK' 'uid2000 解析' "本机 netd 不给 uid2000 做解析（设备特性，非模块缺陷）；由 root 解析 + hint 兜底"
         } elseif ($dns -match '^\s*$') {
             Rec 'OK' 'uid2000 解析' '可用'
         } else {
             Rec 'WARN' 'uid2000 解析' "异常输出：$dns"
         }
-
-        # ---- B7 源可达 ----
-        $srcOk = 0
-        for ($i = 1; $i -le 9; $i++) {
-            if (-not $kv.ContainsKey("src$i")) { continue }
-            $v = "$($kv["src$i"])"
-            if ($v -match '^(\S+)\s+(\d{3})\s+(\d+)$') {
-                $via = $Matches[1]; $code = $Matches[2]; $sz = [int]$Matches[3]
-                if ($code -eq '200' -and $sz -gt 500) { $srcOk++; Rec 'OK' "源 $i" "$via $code ${sz}B" }
-                else { Rec 'WARN' "源 $i" "$via $code ${sz}B（不可用）" }
-            } else { Rec 'WARN' "源 $i" "无结果：$v" }
-        }
-        if ($srcOk -eq 0) { Rec 'FAIL' '源汇总' '三个源一个都拉不到，表无法更新' }
-        elseif ($srcOk -eq 1) { Rec 'WARN' '源汇总' '只有 1 个源可用（冗余实际不存在）' }
-        else { Rec 'OK' '源汇总' "$srcOk 个源可用" }
 
         # ---- B8 域名实测 ----
         $domRule = @{
@@ -369,8 +304,6 @@ rm -rf $T
             $age = [Math]::Max(0, [int]$kv['log_age'])
             if ($kv['log_fail'] -gt 0) { Rec 'WARN' '日志 FAIL' "$($kv['log_fail']) 条（当前日志文件内）" }
             else { Rec 'OK' '日志 FAIL' '当前日志文件内 0 条' }
-            if ([int]$kv['log_accfail'] -gt 0) { Rec 'WARN' '日志 520 失败' "$($kv['log_accfail']) 条（当前日志文件内）" }
-            else { Rec 'OK' '日志 520 失败' '当前日志文件内 0 条' }
             if ($age -gt 1800) { Rec 'WARN' '日志活跃度' "$([int]($age / 60)) 分钟没写日志（哨兵可能没在轮转）" }
             else { Rec 'OK' '日志活跃度' "$([int]($age / 60)) 分钟前有写入" }
         }

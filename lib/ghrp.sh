@@ -1,0 +1,117 @@
+#!/system/bin/sh
+# lib/ghrp.sh —— 本机回环反代（ghrp）的唯一启停实现。
+#
+# 为什么单独成库：service.sh 开机拉起要用，哨兵上游巡检判定快照陈旧后热重启也要用。
+# 启停参数（-addr / -ca / -uid / -allow / -pass / -hint / -seed）只在这里拼一份，
+# 两处各抄一份迟早漂移。
+#
+# 边界：本函数只动 ghrp 进程，不碰 ciadpi、不碰 iptables 规则。上游候选来自
+# hint_get / seed_get（lib/hint.sh），allow 后缀从 GHRP_DOMAINS 清单派生。
+# 依赖 env.sh 已载入的 config / state / hint / probe（pb_logf）。
+
+# ghrp_allow_suffix：受管域清单是唯一真源，后缀白名单从清单末两段派生，
+# 不再另抄一份 allow 表（清单加新域时后缀自动跟上，不会两边漂移）。
+ghrp_allow_suffix() {
+  if [ -n "${GHRP_DOMAINS:-}" ]; then
+    _as=$(printf '%s\n' "$GHRP_DOMAINS" | tr ',' '\n' \
+      | awk -F. 'NF>=2 { print $(NF-1) "." $NF }' | sort -u | grep -v '^$' \
+      | tr '\n' ',' | sed 's/,$//')
+    [ -n "$_as" ] && { printf '%s' "$_as"; return 0; }
+  fi
+  printf 'github.com,githubusercontent.com,githubassets.com'
+}
+
+# v4 回环 443 是否在听（01BB=443，state 0A=LISTEN）。判据直接读 /proc/net/tcp，
+# 不走 netstat 输出列解析：toybox netstat 高连接表下回环行可能错列漏读。
+# v6 绑失败 Go 侧直接 fatal，进程活着即双栈已绑，这里只复核 v4 回环即可。
+_ghrp_v4_live() {
+  awk '$2=="0100007F:01BB" && $4=="0A"{c++} END{exit !(c>=1)}' /proc/net/tcp 2>/dev/null
+}
+
+# ghrp_start：杀掉旧 ghrp → 取本轮 hint/seed → 起新 ghrp → 等 443 回环监听。
+# 返回 0=已监听；1=二进制缺失或未拉起（保持系统基线，不回真实 IP 直连）。
+ghrp_start() {
+  [ "${GHRP_ENABLE:-0}" = "1" ] || { pb_logf ghrp "反代未开启（GHRP_ENABLE=0）"; return 0; }
+  [ -x "$MODDIR/bin/ghrp" ] || { pb_logf ghrp "ERROR 反代二进制缺失，跳过"; return 1; }
+  _gp=${GHRP_PORT:-443}
+  chmod 711 /data/adb/ghsni 2>/dev/null
+  : >> /data/adb/ghsni/ghrp.log 2>/dev/null; chown 2000:2000 /data/adb/ghsni/ghrp.log 2>/dev/null; chmod 0600 /data/adb/ghsni/ghrp.log 2>/dev/null
+  for p in $(pidof ghrp); do kill -9 "$p" 2>/dev/null; done
+  _i=0
+  while [ $_i -lt 15 ] && [ -n "$(pidof ghrp)" ]; do sleep 0.2; _i=$((_i+1)); done
+  # 启动路径不许重建快照（v5.3.1 根因修）：hint_build 是 18 域 × 每域最多 HINT_POOL_MAX
+  # 条候选的真连探活，每条至少「1 次 TCP 预筛 + 2 次 TLS」，两次 TLS 之间还强制 sleep 2s
+  # 限流，并发只有 HINT_PARA=5 路 → 实测这一段 270–284 秒（stage.log「反代启动 283810ms」）。
+  # 而 hint-all 的缓存周期只有 HINT_CACHE_TTL=120 秒，几乎每次启动都已过期，必走全量重建。
+  # 后果是 ghrp 还没监听、18 个受管域全部打不开，用户看到的就是"装个模块要等四五分钟"。
+  # 改为：启动只读上一轮快照（纯文件读，毫秒级）立刻拉起 ghrp；重建丢后台，结果写回
+  # hint-all 后 cp 到 -hintfile，由二进制 watchHint（20s 周期内容比对）原地换池。
+  _gp_hint=$(cat "${STATE_DIR:-/data/adb/ghsni}/hint-all" 2>/dev/null)
+  _gp_seed=$(cat "${STATE_DIR:-/data/adb/ghsni}/seed" 2>/dev/null)
+  # 热重载文件的落点必须在降权进程读得到的 SELinux 标签下：
+  # /data/adb/ghsni 下全是 u:object_r:adb_data_file:s0，uid2000 实测 open 直接 EACCES；
+  # /data/local/tmp 是 shell_data_file:s0，uid2000 可读。所以快照热文件放这里。
+  _gp_live=/data/local/tmp/ghsni-hint
+  # 坏边缘表的落盘位置。刻意不用 ghsni- 前缀：state.sh 的旧布局迁移会把
+  # /data/local/tmp/ghsni-* 整个搬走或删掉，带这个前缀的表活不过一次启动。
+  # ghsni.edgefail 不匹配那条通配，能跨启停活下来（这是它存在的全部意义）。
+  _gp_edge=/data/local/tmp/ghsni.edgefail
+  # 先清旧副本再写：上一轮被杀时留下的快照不该继续被任何人读到（shell_data_file 对其他应用可读）。
+  rm -f "$_gp_live" 2>/dev/null
+  cp -f /data/adb/ghsni/hint-all "$_gp_live" 2>/dev/null
+  chmod 0644 "$_gp_live" 2>/dev/null
+  nohup "$MODDIR/bin/ghrp" -addr "127.0.0.1:$_gp" -ca /data/adb/ghsni/ca \
+    -log /data/adb/ghsni/ghrp.log -uid 2000 \
+    -allow "$(ghrp_allow_suffix)" \
+    -domains "${GHRP_DOMAINS}" \
+    -pass="${GHRP_PASSTHROUGH:-1}" \
+    -hint "$_gp_hint" \
+    -hintfile "$_gp_live" \
+    -edgefail "$_gp_edge" \
+    -seed "$_gp_seed" \
+    </dev/null >/dev/null 2>&1 &
+  _i=0
+  while [ $_i -lt 30 ]; do
+    _ghrp_v4_live && [ -n "$(pidof ghrp)" ] && break
+    sleep 0.1; _i=$((_i+1))
+  done
+  _gp_pid=$(pidof ghrp)
+  if _ghrp_v4_live && [ -n "$_gp_pid" ]; then
+    pb_logf ghrp "ghrp started pid=$_gp_pid port=$_gp"
+    # 快照后台重建：启动已经完成，这里不占启动窗口。重建结果写回 hint-all 后覆盖
+    # -hintfile 快照，ghrp 的 watchHint 在 20s 内原地换池，不 kill 进程、不断在途连接。
+    # 失败只留日志：旧快照仍是本轮实测过的值，不会把上游池放空。
+    (
+      _rb_hint=$(hint_get 2>/dev/null)
+      seed_get >/dev/null 2>&1
+      if [ -n "$_rb_hint" ]; then
+        cp -f "${STATE_DIR:-/data/adb/ghsni}/hint-all" "$_gp_live" 2>/dev/null
+        chmod 0644 "$_gp_live" 2>/dev/null
+        pb_logf ghrp "快照后台重建完成，已热喂 $_gp_live（ghrp 20s 内换池）"
+      else
+        pb_logf ghrp "WARN 快照后台重建为空，沿用启动快照"
+      fi
+    ) >/dev/null 2>&1 &
+    # 冷启首撞惩罚是真缺陷：ghrp 只在被撞到时才知道某个边缘是坏的，所以每个域的
+    # 第一个真实请求要替用户先踩一次坑（实测 raw.githubusercontent.com 首撞 502/5.0s，
+    # 同域第二发就 0.19s）。这里在启动后立刻把清单里每个域各打一发，让坏边缘在用户
+    # 请求之前就被标记掉；只写日志，不影响启动结果。
+    if command -v curl >/dev/null 2>&1 && [ -f /data/adb/ghsni/ca/ca.crt ]; then
+      (
+        _w_fail=0
+        _w_n=0
+        # GHRP_DOMAINS 是逗号分隔（config.conf 的写法），必须切分后再遍历。
+        # 旧写法 `for _d in $GHRP_DOMAINS` 把整串当一个 token，只撞 1 次、必失败，
+        # 日志常年是「预热完成：1 域各撞一次，失败 1」——冷启首撞惩罚防护等于空转。
+        for _d in $(printf '%s' "${GHRP_DOMAINS:-}" | tr ',' ' '); do
+          _w_n=$((_w_n+1))
+          curl -s -o /dev/null --max-time 8 --cacert /data/adb/ghsni/ca/ca.crt --resolve "$_d:443:127.0.0.1" "https://$_d/" 2>/dev/null || _w_fail=$((_w_fail+1))
+        done
+        pb_logf ghrp "预热完成：$_w_n 域各撞一次，失败 $_w_fail"
+      ) >/dev/null 2>&1 &
+    fi
+    return 0
+  fi
+  pb_logf ghrp "ERROR ghrp 未监听 $_gp 或进程未留住（pid=$_gp_pid），受管域本轮不接管（保持系统基线，不回真实 IP）"
+  return 1
+}

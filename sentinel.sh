@@ -2,6 +2,9 @@
 # 哨兵：定时自检 GitHub 连通性
 #   v1.3  代理进程/iptables 规则丢失 → 重跑 service.sh
 #   v1.3.3 探测改成「下载 + 计时」，握手通了但被限速也算失败
+# 热快照 /data/local/tmp/ghsni-hint 的清理不放在这里：哨兵会重写这份文件、但 ghrp 同时在读，
+# 退出即删会把活实例的唯一热重载源抽掉（实测 ghrp 日志「热重载快照读取失败 … no such file」）。
+# 清理只放在「停」的两个入口：service.sh --stop 与 lib/ghrp.sh 的 ghrp_start（写前先删除旧副本）。
 # 绝对化：用相对路径启动（cd 到模块目录后 sh ./service.sh）时 "${0%/*}" 是 "."，
 # 会让「按模块路径找进程」这类判断全部失效——实测哨兵被数成 0 个、重复实例清不掉。
 MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
@@ -12,6 +15,9 @@ MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
 # v1.3.7：借用 hosts-conf.sh 里的探测状态读写（cache_ok / cooldown_until）
 [ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh"
+# 落地判据的唯一实现（rs_count_emit / rs_mounted / rs_sync）在 resolve.sh，这里作为库载入，
+# 不在哨兵里另抄一套计数——抄一份就迟早和 resolve.sh 对不上。
+[ -f "$MODDIR/resolve.sh" ] && . "$MODDIR/resolve.sh"
 
 # LOG 由 hosts-conf.sh 定义（v2.1.7 路径集中）
 STPID=/data/adb/ghsni/st.pid
@@ -123,8 +129,6 @@ restarted=0
 viafb_streak=0
 # v1.5.5：握手阶段即被重置的连续次数（区分瞬时抖动与精确阻断）
 rst_streak=0
-# v1.6.5：连续出现「3 秒级限速特征」的次数（到阈值就换切法）
-thr_streak=0
 
 # v1.5.4：进程/规则存活巡检。原来这段只在「整轮探测之后」跑一次，默认
 # ST_INTERVAL=3600 时 ciadpi 挂掉最长要等一小时才被发现、才被拉回来（实测杀进程后
@@ -139,18 +143,8 @@ revive_guard() {
   log "巡检：代理进程或重定向规则缺失，重拉 service.sh"
   GHSNI_NO_SENTINEL=1 sh "$MODDIR/service.sh" >> "$LOG" 2>&1
   rc=$?
-  [ "$rc" = "3" ] && log "重拉被互斥锁挡住（另一个 service.sh 正在跑）"
+  [ "$rc" = "3" ] && log "重拉被选主判据挡住（另一个 service.sh 正在跑）"
   revive_at=$((now + REVIVE_COOL))
-  return 0
-}
-
-# v1.6.5：切法轮换。链路层如果按「分片形态」指纹化，换 IP 治不好，只能换切法。
-# 冷却/次数限制都在 desync.sh 里面做（GAP 默认 600s、6 小时最多 3 次），这里只管触发。
-desync_auto() { # 原因
-  [ "${ST_DESYNC:-1}" = "1" ] || return 0
-  [ -f "$MODDIR/desync.sh" ] || return 0
-  log "切法轮换：$1"
-  sh "$MODDIR/desync.sh" auto "$1" 2>&1 | sed "s|^|$(date '+%F %T') [ds] |" >> "$LOG"
   return 0
 }
 
@@ -187,32 +181,147 @@ prio_guard() {
     _p0=$(dyn_ret_pos 2>/dev/null)
     [ -z "$_p0" ] && _p0=0
     [ "$_p0" = "0" ] && _p0=2
-    # v3.4.8：锚点由 dyn_ret_pos → redir_anchor 负责，恒在 uid0 与所有 ghsni-direct 之后。
-    # 这里不再按「最后一条 443」二次覆盖：443 被整批删掉重建的瞬间，那个值会落到直连条之前，
-    # 直接把直连放行顶成死规则（C14 越位=1 就是这条路径）。
+    # 锚点由 dyn_ret_pos → redir_anchor 负责，恒在 uid0 RETURN 之后。
+    # 不按「最后一条 443」二次覆盖：443 被整批删掉重建的瞬间，那个值会落到规则之前，
+    # 直接把接管条顶成死规则（C14 越位=1 就是这条路径）。
     iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null || iptables -t nat -I OUTPUT "$_p0" -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null
   done
   # v3.2.9：上面这一轮插完，再把链序收口一次（uid0 RETURN 必须仍在所有 REDIRECT 之前）
   ipt_uid0_ensure >/dev/null 2>&1 && : || log "优先级：uid 0 例外被顶到重定向之后，已拉回链首"
 }
 
-# 探测失败 → 立即重算一轮解析，不等 RS_TTL。
-# 实测现象：一小时窗口内同一批 GitHub IP 会被整段黑洞、随后自己恢复；
-# 等 30 分钟 TTL 才能换 IP 的代价就是「明明有好 IP 却干等半小时」。
-# 60 秒防抖：一次瞬时抖动不触发重算，也不会让探测变成连打。
-rs_kick() {
-  case "${RS_KICK:-1}" in 0|off|no) return 0 ;; esac
-  [ -f "$MODDIR/resolve.sh" ] || return 0
-  _now=$(date +%s)
-  [ "${RS_NEXT:-0}" -gt "$_now" ] 2>/dev/null && return 0
-  RS_NEXT=$((_now + 60))
-  log "探测失败 → 立即重算解析（不等 TTL）"
-  ( . "$MODDIR/resolve.sh" 2>/dev/null; rs_sync ) >> "$LOG" 2>&1
+# v4.8.4：反代上游快照巡检。ghrp 上游是启动时 -hint/-seed 喂入的内存快照，二进制运行期
+# 不重读磁盘；快照里那条 PoP 抖坏后手里没有新鲜备选，整域 502（日志「全部候选失败」）。
+# 这里周期经本机回环反代逐域实测：连续几轮仍有域不通，就强制重建池（hint_refresh）并
+# 只热重启 ghrp（ghrp_start）喂新快照——不重拉 ciadpi、不碰 iptables 规则。
+# 残留限制：ghrp 二进制不支持运行期重载上游，换节点必须重启进程，这一下有断连窗口；
+# 无断连的活动池实时选路要换选路实现，不在本模块二进制边界内。
+HG_NEXT=0
+# _hg_is_core：控制面域才计入致命陈旧；资源域（asset/static）被链路封死换池也救不回，
+# 不应触发整池重建与 ghrp 重启（回归 config.conf:143「分组不触发换 IP/节点」口径）。
+# DOM_CORE 为空（配置漂移）时保守判为致命，避免漏判控制面故障。
+_hg_is_core() {
+  [ -z "$DOM_CORE" ] && return 0
+  for _hc in $DOM_CORE; do [ "$_hc" = "$1" ] && return 0; done
+  return 1
+}
+
+# _hg_mark_bad：坏域按分组分桶——core 进致命计数，资源域只记观察清单。
+_hg_mark_bad() {
+  if _hg_is_core "$1"; then
+    hg_bad=$((hg_bad + 1)); hg_badlist="$hg_badlist $1"
+  else
+    hg_asset_bad=$((hg_asset_bad + 1)); hg_asset_list="$hg_asset_list $1"
+  fi
+}
+
+# 落地守护：受管域是否真的被 hosts 指到本机，直接量挂载点本身，不靠探针、不靠上游通不通。
+# 判据只有一条：标记块内反代行数 ≥ 受管域 ×2，且 bind 源就是 rs-hosts（inode 相同）。
+# 为什么必须独立于上游巡检：巡检探针带 --resolve 钉回 127.0.0.1，hosts 没接管它照样全通，
+# 拿「探针不通」当触发条件等于永不触发（2026-12-17 实测：02:30 落地失败后 hosts 停在系统基线
+# 8 小时，36 个域全走系统 DNS + ciadpi 直连，验收第 12 段还判 OK，因为系统基线自带 1 行 localhost）。
+# 失败不放弃：每 ST_HOSTS_EVERY 秒重试，直到真正落地；落地后判据成立即静默。
+hosts_guard() {
+  [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
+  if ! type rs_count_emit >/dev/null 2>&1; then
+    if [ -f "$MODDIR/resolve.sh" ]; then . "$MODDIR/resolve.sh"; else return 0; fi
+  fi
+  _hg_n=0
+  for _hg_d in $(printf '%s' "${GHRP_DOMAINS:-}" | tr ',' '\n' | awk 'NF'); do
+    rs_skip_host "$_hg_d" || _hg_n=$((_hg_n + 1))
+  done
+  _hg_need=$(( _hg_n * 2 ))
+  [ "$_hg_need" -gt 0 ] || return 0
+  _hg_now=$(date +%s)
+  [ "$_hg_now" -lt "${HG_HOSTS_NEXT:-0}" ] 2>/dev/null && return 0
+  HG_HOSTS_NEXT=$((_hg_now + ${ST_HOSTS_EVERY:-60}))
+  _hg_got=$(rs_count_emit /system/etc/hosts 2>/dev/null)
+  case "$_hg_got" in ''|*[!0-9]*) _hg_got=0 ;; esac
+  if [ "$_hg_got" -ge "$_hg_need" ] && rs_mounted; then return 0; fi
+  log "落地守护：hosts 只接管 $_hg_got/$_hg_need 行，重跑解析落地（ghrp=$(pidof ghrp 2>/dev/null | awk '{print $1}')）"
+  sh "$MODDIR/resolve.sh" sync >> "$LOG" 2>&1
+  _hg_got2=$(rs_count_emit /system/etc/hosts 2>/dev/null)
+  case "$_hg_got2" in ''|*[!0-9]*) _hg_got2=0 ;; esac
+  if [ "$_hg_got2" -ge "$_hg_need" ]; then
+    log "落地守护：已恢复 $_hg_got2 行（受管域 $((_hg_need / 2)) 个 × 双栈）"
+  else
+    log "ERROR 落地守护：重跑后仍只有 $_hg_got2 行（应为 $_hg_need），下一轮再试"
+  fi
+}
+
+ghrp_health_guard() {
+  [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
+  [ -n "$(pidof ghrp)" ] || return 0
+  now_hg=$(date +%s)
+  # 刷新热重启节流：两次之间至少隔 ST_GHRP_RETRY_EVERY，防进程起不来时循环重启
+  hg_after=$(pr_get ghrp_refresh_after 2>/dev/null)
+  case "$hg_after" in ''|*[!0-9]*) hg_after=0 ;; esac
+  [ "$now_hg" -lt "$hg_after" ] 2>/dev/null && return 0
+  # 巡检周期门控；通过后先占坑再探测，上一轮没跑完时下一个 tick 不会并发重入
+  [ "$now_hg" -lt "${HG_NEXT:-0}" ] 2>/dev/null && return 0
+  HG_NEXT=$((now_hg + ${ST_GHRP_EVERY:-120}))
+
+  hg_dom=$(sed -n 's/^GHRP_DOMAINS=//p' "$MODDIR/config.conf" 2>/dev/null | tr -d '"')
+  hg_bad=0; hg_badlist=""
+  hg_asset_bad=0; hg_asset_list=""
+  for hg_d in $(printf '%s' "$hg_dom" | tr ',' ' '); do
+    [ -z "$hg_d" ] && continue
+    # 探活必须按「用户真实路径」走：受管域在 hosts 里指 127.0.0.1，但 adb shell/netd 那侧解析
+    # 拿到的是真实 IP（实测 ping → 185.199.108.133），于是 curl 走的是 ciadpi 裸连而不是本机反代，
+    # 一整批域被误判「不通」→ 每 2 轮触发一次热重启（15:37/15:55 两轮，用户侧就是 3.2s 断连）。
+    # 加 --resolve 把探针钉回本机反代，测的才是 ghrp 本身。
+    hg_r=$(su 2000 -c "curl -s -o /dev/null -w '%{http_code}' -m ${ST_GHRP_TO:-8} --resolve $hg_d:443:127.0.0.1 https://$hg_d/" 2>/dev/null)
+    case "$hg_r" in
+      2*|3*) ;;
+      4*) case "$hg_d" in *usercontent.com|*githubassets.com) ;; *) _hg_mark_bad "$hg_d" ;; esac ;;
+      *) _hg_mark_bad "$hg_d" ;;
+    esac
+  done
+
+  hg_streak=$(pr_get ghrp_bad_streak 2>/dev/null)
+  case "$hg_streak" in ''|*[!0-9]*) hg_streak=0 ;; esac
+  if [ "$hg_bad" -gt 0 ]; then
+    hg_streak=$((hg_streak + 1))
+    pr_set ghrp_bad_streak "$hg_streak"
+    log "上游巡检：控制面 $hg_bad 域不通:$hg_badlist（连续第 $hg_streak 轮）"
+    [ "$hg_asset_bad" -gt 0 ] && log "  资源域不通（不触发重建）:$hg_asset_list"
+    # 落地状态不在这里判：本函数的探针带 --resolve 钉回 127.0.0.1，hosts 没接管时它照样全通，
+    # 用「探针不通」当落地嫌疑的触发条件，就永远等不到触发（2026-12-17 实测：空窗 8 小时无人重落）。
+    # 落地校验统一由 hosts_guard() 每 ST_HOSTS_EVERY 秒直接量 hosts 自己。
+  else
+    [ "$hg_streak" -gt 0 ] && log "上游巡检：控制面全部可用，失败计数清零"
+    pr_set ghrp_bad_streak 0
+    [ "$hg_asset_bad" -gt 0 ] && log "  资源域不通（不触发重建）:$hg_asset_list"
+    return 0
+  fi
+
+  [ "$hg_streak" -lt "${ST_GHRP_FAILS:-2}" ] && return 0
+
+  # 先占刷新节流坑，再做重建：两个并发巡检不能同时动同一份快照
+  pr_set ghrp_refresh_after $((now_hg + ${ST_GHRP_RETRY_EVERY:-300}))
+  # 根因：旧口径换快照必须 kill ghrp 再拉起，那一杀把在途连接全部 Reset（实测 20 次里 6 次失败）。
+  # v5.0.2 起 ghrp 带 -hintfile，自己做 mtime 热重载：这里只重写文件，进程不动、连接不断。
+  log "上游连续 $hg_streak 轮陈旧：重建快照并原地热重载（不重启 ghrp）"
+  hint_refresh
+  # 快照热文件放 /data/local/tmp：/data/adb 下是 adb_data_file 标签，降权到 uid2000 的 ghrp 读不到（实测 EACCES）。
+  cp -f /data/adb/ghsni/hint-all /data/local/tmp/ghsni-hint 2>/dev/null
+  chmod 0644 /data/local/tmp/ghsni-hint 2>/dev/null
+  _hg_carry=$(cat /data/adb/ghsni/hint.carry 2>/dev/null)
+  [ -n "$_hg_carry" ] && log "本轮 $_hg_carry 个域本轮候选全灭，按域覆盖保持沿用上轮已验活条目"
+  if [ -z "$(pidof ghrp)" ]; then
+    log "ghrp 进程已不在，改走拉起路径"
+    ghrp_start
+    hg_rc=$?
+  else
+    hg_rc=0
+  fi
+  pr_set ghrp_bad_streak 0
+  [ "$hg_rc" != "0" ] && log "ERROR ghrp 快照重载后仍未就绪（rc=$hg_rc），下一轮再试"
 }
 
 tick() {
   # v2.4.0：代理/规则健康判定收敛到唯一负责人 fallback.sh 的 guard（每 60s 一次，
-  # 它处理「代理死但规则还挂着」这个真故障，并在 direct 态按 ST_FB_TRY_EVERY 重试恢复）。
+  # 它处理「代理死但规则还挂着」这个真故障，并按 ST_FB_TRY_EVERY 节流重试拉起主路径，不回纯直连）。
   # 只有把兜底层整体关掉（ST_FB=0）时，才由哨兵自己承担这项巡检，避免两处重复判断。
   if [ "${ST_FB:-1}" = "1" ]; then :; else revive_guard; fi
   # v1.6.3：优先级维护——本模块要让位给别的模块时自动抢回链首
@@ -228,13 +337,13 @@ tick() {
      && pgrep -f "$MODDIR/bin/ghrp" >/dev/null 2>&1; then
     ghrp_out_sync
   fi
-  # v1.6.8：github.com 主站单独走短周期（默认 ST_GH_CHECK_EVERY=300s）。
-  if [ "${GHACC:-1}" = "1" ] && [ -f "$MODDIR/gh520.sh" ]; then
-    now_g=$(date +%s)
-    if [ "${GH_NEXT:-0}" -le "$now_g" ] 2>/dev/null; then
-      GH_NEXT=$((now_g + ${ST_GH_CHECK_EVERY:-120}))
-      sh "$MODDIR/gh520.sh" check >/dev/null 2>> "$LOG"
-    fi
+  # 落地守护（每 ST_HOSTS_EVERY 秒）：hosts 是否真把受管域指到本机；与上游巡检分开，互不掩盖
+  if [ "${GHRP_ENABLE:-0}" = "1" ] && type hosts_guard >/dev/null 2>&1; then
+    hosts_guard
+  fi
+  # 反代上游快照巡检（v4.8.4）：连续陈旧则重建池并热重启 ghrp，只动 ghrp 不重拉主路径
+  if [ "${GHRP_ENABLE:-0}" = "1" ] && type ghrp_health_guard >/dev/null 2>&1; then
+    ghrp_health_guard
   fi
   # v2.3.0：兜底自检（默认 60s）。只处理一种真故障——代理死了但 443 重定向还挂着，
   # 那时 GitHub 全被导向无人监听的端口、秒拒，比不通更糟。轻量：两次 iptables -S + pidof。
@@ -246,14 +355,27 @@ tick() {
     fi
   fi
   log_rotate
-  # 动态 /32 对账
-  # v1.4.7：动态 /32 同步挪到 GHACC 判断外面。以前 GHACC=0 时动态规则丢了没人补，
-  # 而 rules_ok 只校验那 15 个静态网段，看不见动态的那几条。
+  # 动态 /32 对账：rules_ok 只校验静态网段，看不见动态的那几条，这里每轮补一次。
   ( . "$MODDIR/hosts-conf.sh" 2>/dev/null; dyn_apply ) >> "$LOG" 2>&1
-  # 解析纠正复检：超过 RS_TTL（默认 30 分钟）重算一遍。
-  # 不做长期固定——IP 死了下一轮就会被换掉，这是它与旧「钉定」的根本区别。
-  if [ -f "$MODDIR/resolve.sh" ]; then
-    ( . "$MODDIR/resolve.sh" 2>/dev/null; rs_due && rs_sync ) >> "$LOG" 2>&1
+  # 上游纯净度对账（第二层兜底）：按 ST_PURITY_EVERY 周期巡检，把脱离权威段的
+  # 残留候选与回环段剔出 hint-all / seed / meta.cidrs，再重算可信前缀白名单。
+  if type purity_reconcile >/dev/null 2>&1; then
+    now_p=$(date +%s)
+    if [ "${PURITY_NEXT:-0}" -le "$now_p" ] 2>/dev/null; then
+      PURITY_NEXT=$((now_p + ${ST_PURITY_EVERY:-1800}))
+      purity_reconcile >> "$LOG" 2>&1
+    fi
+  fi
+  # 证书巡检（v5.6.5）：用户库不是一装永逸——系统会在重启、切换用户、清凭据时重建
+  # 用户库目录，只靠开机装一次会长时间假绿。
+  # 只靠开机装一次，之后整段时间都是假绿；按 ST_CERT_EVERY 周期复用同一个 ff_trust 入口：
+  # audit 三处全过只记一行，缺一处才补装，补装后再 audit 并如实记结果。
+  if type ff_trust >/dev/null 2>&1 && [ "${ST_CERT:-1}" = "1" ]; then
+    now_c=$(date +%s)
+    if [ "${CERT_NEXT:-0}" -le "$now_c" ] 2>/dev/null; then
+      CERT_NEXT=$((now_c + ${ST_CERT_EVERY:-900}))
+      ff_trust
+    fi
   fi
 }
 
@@ -292,7 +414,7 @@ while true; do
   set -- $(probe)
   code=$1; size=$2; time=$3; viafb=$4
   [ -z "$code" ] && code=000
-  case "$code" in 2*|3*) : ;; *) rs_kick ;; esac
+  case "$code" in 2*|3*) : ;; *) : ;; esac
   rate=$(kbps "$size" "$time")
 
   # v1.5.5：按失败类型分开处置（握手秒断 / 超时不再当成「节点死」去换节点）
@@ -324,14 +446,6 @@ while true; do
   if [ "$code" = "000" ] && throttle_like "$time"; then
     cd=$(cd_set 120)
     log "探测返回 000 且耗时 ${time}s（3 秒级 RST 特征）→ 判为链路限速，进 ${cd}s 冷却，不换节点"
-    # v1.6.5：限速特征连续出现，说明按 IP 换节点（或单一切法）已经压不住，试下一套切法
-    thr_streak=$((thr_streak + 1))
-    if [ "$thr_streak" -ge "${ST_DESYNC_RST:-2}" ]; then
-      desync_auto "连续 ${thr_streak} 次 3 秒级限速特征"
-      if [ "$?" = "0" ]; then
-        thr_streak=0
-      fi
-    fi
     fails=0
     continue
   fi
@@ -343,8 +457,6 @@ while true; do
     restarted=0
     # v1.5.5：通了就把「握手秒断」计数清零
     rst_streak=0
-    # v1.6.5：通了说明这套切法能用，限速计数归零
-    thr_streak=0
     if [ "$viafb" = "1" ]; then
       viafb_streak=$((viafb_streak + 1))
       log "主探测目标不通，api.github.com 兜底通过 http=$code，本轮跳过速率判定（连续第 $viafb_streak 次）"
@@ -362,8 +474,6 @@ while true; do
       pr_set probe_ok "$(date +%s)"
       # v1.5.7：通了就把逐级冷却复位（下次再被限速又从 120s 起）
       cd_reset
-      # 每轮顺带检查 GitHub 加速表是否需要刷新（距上次超过 GHACC_MAX_AGE 才拉）
-      [ -f "$MODDIR/gh520.sh" ] && sh "$MODDIR/gh520.sh" maybe >/dev/null 2>> "$LOG"
       continue
     fi
   else
@@ -377,12 +487,12 @@ while true; do
     # 重拉一次 service.sh 才有用。
     if [ "$restarted" = "0" ]; then
       log "连续 $fails 次失败，先重拉代理（service.sh）"
-      # v1.5.0：被互斥锁挡住（exit 3）说明另一个实例正在拉，这一轮不算「重拉完成」，
+      # v1.5.0：被选主判据挡住（exit 3）说明另一个实例正在拉，这一轮不算「重拉完成」，
       # 否则会把 restarted 置 1，下次直接跳过本次重拉
       GHSNI_FAST=1 GHSNI_NO_SENTINEL=1 sh "$MODDIR/service.sh" >> "$LOG" 2>&1
       rc=$?
       if [ "$rc" = "3" ]; then
-        log "重拉被互斥锁挡住（另一个 service.sh 正在跑），本轮保留失败计数"
+        log "重拉被选主判据挡住（另一个 service.sh 正在跑），本轮保留失败计数"
         pr_set cooldown_until $(( $(date +%s) + 30 ))
         continue
       fi
@@ -413,3 +523,10 @@ while true; do
     pr_set cooldown_until $(( $(date +%s) + cd ))
   fi
 done
+# 停机收尾：热快照只有 ghrp 在读。ghrp 已不在时才删，删的是孤儿文件；
+# 循环中途绝不删——哨兵每轮重写这份文件、ghrp 同时在读，中途删会让它拿不到热重载源
+# （实测日志：热重载快照读取失败 /data/local/tmp/ghsni-hint: no such file）。
+if [ -z "$(pidof ghrp)" ]; then
+  rm -f /data/local/tmp/ghsni-hint 2>/dev/null
+  log "哨兵退出：ghrp 已不在，热快照 /data/local/tmp/ghsni-hint 已清除"
+fi

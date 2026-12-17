@@ -48,6 +48,13 @@ set_permissions() {
   set_perm_recursive $MODPATH/page 0 0 0755 0644
   set_perm $MODPATH/page/cgi-bin/run.cgi 0 0 0755
 
+  # helper dex 由 app_process 加载，不是直接执行，0644 即可；标签归 system_file。
+  set_perm $MODPATH/bin/cert-helper.dex 0 0 0644 u:object_r:system_file:s0
+  # 反代与分片二进制必须可执行：打包层给 0755，安装器这里再显式落一次，
+  # 不把权限全压到 service.sh 运行时补 chmod（ghrp 曾因缺这句兜底落成 0644 起不来）。
+  set_perm $MODPATH/bin/ghrp 0 0 0755 u:object_r:system_file:s0
+  set_perm $MODPATH/bin/ciadpi 0 0 0755 u:object_r:system_file:s0
+
   # Note that all files/folders in magisk module directory have the $MODPATH prefix - keep this prefix on all of your files/folders
   # Some examples:
   

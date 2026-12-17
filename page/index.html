@@ -67,6 +67,7 @@
     <div class="item"><span>代理进程</span><b id="pid">—</b></div>
     <div class="item"><span>哨兵（单实例）</span><b id="st">—</b></div>
     <div class="item"><span>监听 1081</span><b id="listen">—</b></div>
+    <div class="item"><span>反代 ghrp 443</span><b id="ghlisten">—</b></div>
     <div class="item"><span>443 重定向规则</span><b id="rules">—</b></div>
     <div class="item"><span>QUIC 拦截</span><b id="quic">—</b></div>
     <div class="item"><span>分流模式</span><b id="fb">—</b></div>
@@ -75,20 +76,28 @@
   <div class="sec">解析与选路</div>
   <div class="list">
     <div class="row"><div class="h">解析纠正</div><div class="r" id="rs">—</div></div>
-    <div class="row"><div class="h">加速表</div><div class="r" id="acc">—</div></div>
     <div class="row"><div class="h">云端网段</div><div class="r" id="mseg">—</div></div>
+    <div class="row"><div class="h">IPv6 权威段</div><div class="r" id="mseg6">—</div></div>
     <div class="row"><div class="h">动态 /32</div><div class="r" id="dyn">—</div></div>
-    <div class="row"><div class="h">探测分组 A/B/C/X</div><div class="r" id="gdom">—</div></div>
-    <div class="row"><div class="h">按 SNI 拦截（走 API 替代）</div><div class="r" id="gbk">—</div></div>
+    <div class="row"><div class="h">探测分组 core/asset/static</div><div class="r" id="gdom">—</div></div>
+    <div class="row"><div class="h">hint 候选（条目 · 独立 IP）</div><div class="r" id="hint">—</div></div>
+    <div class="row"><div class="h">预热并发上限</div><div class="r" id="hintpara">—</div></div>
   </div>
 
   <div class="sec">传输规避</div>
   <div class="list">
-    <div class="row"><div class="h">TLS 分片（当前切法）</div><div class="r" id="desync">—</div></div>
+    <div class="row"><div class="h">TLS 分片</div><div class="r" id="frag">—</div></div>
     <div class="row"><div class="h">MSS clamp</div><div class="r" id="mss">—</div></div>
   </div>
 
-  <div class="sec">四域连通（uid 2000 走模块代理）</div>
+  <div class="sec">CA 信任</div>
+  <div class="list">
+    <div class="row"><div class="h">系统库根证书</div><div class="r" id="casys">—</div></div>
+    <div class="row"><div class="h">用户库登记（火狐企业根）</div><div class="r" id="causer">—</div></div>
+    <div class="row"><div class="h">火狐第三方根开关</div><div class="r" id="caff">—</div></div>
+  </div>
+
+  <div class="sec">受管域连通（uid 2000 走模块代理）</div>
   <div class="list" id="probe"></div>
 
   <div class="sec">状态表条目（单位：条）</div>
@@ -106,10 +115,17 @@
 
 <script>
 var LABEL = {
-  'github.com': 'github.com（A 控制面）',
-  'raw.githubusercontent.com': 'raw（B 资产）',
-  'api.github.com': 'api（A 控制面）',
-  'avatars.githubusercontent.com': 'avatars（C 静态）'
+  'github.com': 'github.com（控制面）',
+  'api.github.com': 'api（控制面）',
+  'codeload.github.com': 'codeload（控制面）',
+  'uploads.github.com': 'uploads（控制面）',
+  'raw.githubusercontent.com': 'raw（资产）',
+  'objects.githubusercontent.com': 'objects（资产）',
+  'release-assets.githubusercontent.com': 'release-assets（资产）',
+  'avatars.githubusercontent.com': 'avatars（静态）',
+  'github.githubassets.com': 'assets（静态）',
+  'gist.github.com': 'gist（静态）',
+  'gist.githubusercontent.com': 'gistuser（静态）'
 };
 
 // 唯一入口：模块「操作」→ action.sh 起本机 httpd → 浏览器打开本页。
@@ -182,9 +198,10 @@ async function loadState() {
   setText('pid', o.PID || '未运行', o.PID ? 'ok' : 'bad');
   setText('st', o.ST || '未运行', o.ST ? 'ok' : 'bad');
   setText('listen', o.LISTEN === '1' ? '通' : '不通', o.LISTEN === '1' ? 'ok' : 'bad');
+  setText('ghlisten', o.GHLISTEN === '1' ? '通 · pid ' + (o.GHRPPID || '?') : '不通', o.GHLISTEN === '1' ? 'ok' : 'bad');
   setText('rules', (o.RULES || '0') + ' 条', Number(o.RULES) > 0 ? 'ok' : 'bad');
   setText('quic', o.QUIC === '0' ? '未开' : o.QUIC + ' 条', o.QUIC === '0' ? 'warn' : 'ok');
-  var FBI = { proxy: ['proxy 主路径', 'ok'], direct: ['direct 纯直连兜底', 'warn'], off: ['off 已净空', 'warn'] };
+  var FBI = { proxy: ['proxy 主路径', 'ok'], off: ['off 已净空', 'warn'] };
   var fb = FBI[o.FB] || [o.FB || 'proxy', ''];
   setText('fb', fb[0], fb[1]);
 
@@ -193,29 +210,33 @@ async function loadState() {
   if (rn > 0) setText('rs', rn + ' 条 · ' + rc + ' 域 · ' + mins(ra), 'ok');
   else setText('rs', '未建立', 'bad');
 
-  var SRC = { hellogithub: 'hellogithub', gitlab: 'gitlab 镜像', merged: '3 源合并', other: '第三方表' };
-  var u = o.UPSRC || 'none';
-  var accAge = (o.UPAGE && o.UPAGE !== '-') ? mins(o.UPAGE) : '未同步';
-  setText('acc', (u === 'none' ? '未同步' : (SRC[u] || u)) + ' · ' + accAge,
-    u === 'none' ? 'bad' : (Number(o.UPAGE) >= 120 ? 'warn' : ''));
-
   var ms = o.MSRC || 'none', mn = o.MSEG || '0', ma = o.MAGE || '0';
   if (ms === 'meta') setText('mseg', mn + ' 条 · /meta · ' + ma + ' 小时前');
   else if (ms === 'ripe') setText('mseg', mn + ' 条 · RIPE · ' + ma + ' 小时前');
   else if (ms === 'derive') setText('mseg', mn + ' 条 · 本地派生', 'warn');
   else if (ms === 'stale') setText('mseg', mn + ' 条 · 已过期 ' + ma + ' 小时', 'bad');
   else setText('mseg', '无云端网段', 'bad');
+  setText('mseg6', Number(o.MSEG6) > 0 ? o.MSEG6 + ' 条' : '无', Number(o.MSEG6) > 0 ? '' : 'warn');
 
   setText('dyn', (o.DYN || '0') + ' 条', Number(o.DYN) > 0 ? 'ok' : '');
-  var gc = o.GC, ga = o.GA, gs = o.GS, gt = o.GT, gb = o.GB;
-  if (gc || ga || gs) setText('gdom', [gc || 0, ga || 0, gs || 0, gt || 0].join(' / '));
+  var gc = o.GC, ga = o.GA, gs = o.GS;
+  if (gc || ga || gs) setText('gdom', [gc || 0, ga || 0, gs || 0].join(' / '));
   else setText('gdom', '未配置');
-  setText('gbk', gb ? (gb + ' 域') : '无', gb ? 'warn' : '');
+
+  var hn = Number(o.HINTN || 0), hi = Number(o.HINTIP || 0);
+  setText('hint', hn > 0 ? hn + ' 条 · ' + hi + ' 个独立 IP' : '无缓存', hn > 0 ? 'ok' : 'warn');
+  setText('hintpara', '上限 ' + (o.HINTPARA || 5) + ' 并发', '');
 
   // 传输规避
-  if (o.DESYNC) setText('desync', o.DESYNC + (o.DESPARAM ? ' · ' + o.DESPARAM : ''), 'ok');
-  else setText('desync', '固定参数 · ' + (o.ARGSFRAG || '—'), '');
+  setText('frag', o.ARGSFRAG || '—', '');
   setText('mss', o.MSSON === '0' ? '关闭' : ((o.MSS || '—') + ' 字节'), o.MSSON === '0' ? 'warn' : '');
+
+  // CA 信任：系统库 / 用户库 / 火狐开关，三轨各自独立判读
+  setText('casys', o.CASYS === '1' ? '已入库' : '缺失', o.CASYS === '1' ? 'ok' : 'bad');
+  setText('causer', o.CAUSER ? '已登记' : '未登记', o.CAUSER ? 'ok' : 'bad');
+  var FFI = { true: ['已开启', 'ok'], false: ['未开启', 'bad'], absent: ['未安装', 'warn'] };
+  var ffx = FFI[o.CAFF] || ['—', ''];
+  setText('caff', ffx[0], ffx[1]);
 }
 
 async function loadProbe() {
@@ -317,7 +338,7 @@ async function refresh() {
   }
 }
 
-// 兜底操作：先把「执行中」画出来，再发请求
+// 手动分流操作：先把「执行中」画出来，再发请求
 async function act(id, label, cmd) {
   var b = document.getElementById(id);
   var msg = document.getElementById('msg');

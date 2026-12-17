@@ -36,8 +36,13 @@ fi
 # v3.1.0：只认本模块目录。原来裸匹配 sentinel.sh，实测会把隔壁 /data/adb/agh-coexist 的同名哨兵
 # 一起杀掉（它也叫 sentinel.sh），属于跨模块误伤；历史版本用 `sh ./sentinel.sh` 启动的，
 # 用 /proc/<pid>/cwd 是否指向本模块目录来收口。
+# v5.5.8：不再把 /proc/<pid>/cmdline 直接喂给 tr（进程中途退出会让 tr 无限重试 read()，
+# 实测空转 12 分钟吃满一核）。本脚本按设计不 source 共享库，所以这里内联同一口径的
+# 有界读：head -c 限长，tr 从管道取数，EOF/EPIPE 必然到达。改口径时须同步 lib/proc.sh。
+CLEAN_ARGS_MAX=16384
+cargs() { head -c "$CLEAN_ARGS_MAX" "/proc/$1/cmdline" 2>/dev/null | tr '\0' ' '; }
 for p in $(pgrep -f "sentinel" 2>/dev/null); do
-  case "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)" in
+  case "$(cargs "$p")" in
     *"/data/adb/modules/github-sni-bypass/sentinel.sh"*) ;;
     *)
       _cwd=$(readlink "/proc/$p/cwd" 2>/dev/null)
@@ -48,6 +53,27 @@ for p in $(pgrep -f "sentinel" 2>/dev/null); do
   esac
   kill "$p" 2>/dev/null
   log "哨兵残留已清理 pid=$p"
+done
+
+# 1b. 停火狐看护（lib/ffwatch.sh）。它只按 5 秒轮询等火狐退出，不占端口，
+#     但停服后留着就是空转；目录锁随下面整目录删除一起消失，进程必须自己杀掉。
+for p in $(pgrep -f "lib/ffwatch.sh" 2>/dev/null); do
+  case "$(cargs "$p")" in
+    *"/data/adb/modules/github-sni-bypass/lib/ffwatch.sh"*) ;;
+    *) continue ;;
+  esac
+  kill "$p" 2>/dev/null
+  log "火狐看护已停止 pid=$p"
+done
+
+# 1c. 停启动预热（lib/warmup.sh）。一次性壳，正常 ≤90s 自己退；被强杀留下时按 argv 收。
+for p in $(pgrep -f "lib/warmup.sh" 2>/dev/null); do
+  case "$(cargs "$p")" in
+    *"/data/adb/modules/github-sni-bypass/lib/warmup.sh"*) ;;
+    *) continue ;;
+  esac
+  kill "$p" 2>/dev/null
+  log "预热壳已停止 pid=$p"
 done
 
 # 2. 停 ciadpi
@@ -94,7 +120,7 @@ fi
 # 后面两行只清「从旧版升级上来」的残留，新装设备没有这些路径，rm 会静默跳过。
 rm -rf /data/adb/ghsni
 rm -f /data/adb/ghsni-* /data/adb/ghsni.log /data/adb/ghsni.log.[0-9]*
-rm -rf /data/local/tmp/ghsni-* /data/local/tmp/.ghsni-*
+rm -rf /data/local/tmp/ghsni-* /data/local/tmp/.ghsni-* /data/local/tmp/ghsni.edgefail*
 
 echo
 log "清理完成，建议 adb reboot。"

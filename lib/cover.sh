@@ -3,7 +3,7 @@
 #
 # 存在理由（v3.6.7 重构）：三族规则（nat 443 REDIRECT / filter UDP·443 REJECT /
 # mangle TCPMSS）原先只写在 service.sh 里，启动时按「当时的 GH_COVER」建一次。
-# 但 GH_COVER 是自更新的：任何短命令脚本（action / gh520）启动时
+# 但 GH_COVER 是自更新的：任何短命令脚本（action）启动时
 # 若发现缓存过期就会 meta_refresh，把新网段写进 /data/adb/ghsni/meta.cidrs。
 # 实测后果：缓存涨到 43 段，nat 仍只有启动时的 37 段，MSS 38 条 —— 新段既不接管
 # 443 也不做 MSS，GitHub 打到新段等于裸连；C01/C07 因此失败。
@@ -55,9 +55,8 @@ cover_rule_purge() {
 
 cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   [ -n "${MODDIR:-}" ] || return 1
-  # 代理不可用时（fallback 已摘规则、标 direct）绝不能把 443 重新指回死端口：
-  # 那比不通更糟。等 fallback 重新拉起 ciadpi 后再对账。
-  if [ "$(cat /data/adb/ghsni/fb 2>/dev/null)" = "direct" ]; then
+  # 用户净空（off）时绝不能把 443 重新指回代理：等手动 on 或重建主路径后再对账。
+  if [ "$(cat /data/adb/ghsni/fb 2>/dev/null)" = "off" ]; then
     return 0
   fi
   # 依赖 probe.sh 的锚点与 uid0 维护；没载入就按需载入（只定义函数，无副作用）
@@ -80,7 +79,7 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
     return 0
   fi
 
-  # 一、nat 443：补缺。每条都插在 redir_anchor 指的位置（uid0 放行与所有直连放行之后），
+  # 一、nat 443：补缺。每条都插在 redir_anchor 指的位置（uid0 RETURN 之后），
   # 位置每插一条都要重算，否则新规则会把自己顶到放行规则前面。
   _crs_n=0
   for _c in $_crs_exp; do
@@ -92,9 +91,9 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
       -j REDIRECT --to-ports "$_crs_port" 2>/dev/null && _crs_n=$((_crs_n + 1))
   done
   # 清失效：不在覆盖内、也不落在任何覆盖网段内的 443 规则（历史残留 /32、
-  # 已被移出覆盖的段）。dyn / race 两类由各自的机制管，这里不碰。
+  # 已被移出覆盖的段）。dyn 一类由其自身机制管，这里不碰。
   iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
-    | grep -v -- '--comment ghsni-dyn' | grep -v -- '--comment ghsni-race' \
+    | grep -v -- '--comment ghsni-dyn' \
     | while read -r _ol; do
         _od=$(printf '%s\n' "$_ol" | sed -n 's/.*-d \([0-9][0-9.]*\(\/[0-9]*\)\?\) .*/\1/p')
         [ -n "$_od" ] || continue
@@ -125,7 +124,7 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   if [ "${ST_MSS:-1}" = "1" ]; then
     _crs_tg=$( { printf '%s\n' "$_crs_exp"; \
         iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
-          | grep -v -- '--comment ghsni-race' \
+          | grep -v -- '--comment ghsni-dyn' \
           | awk '{ for (i = 1; i <= NF; i++) if ($i == "-d") print $(i + 1) }'; } \
       | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' | sort -u )
     _crs_m=0
@@ -162,10 +161,9 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
 # 反代出站统一走本模块的分片链路。
 #
 # 为什么要单独一条：nat 里的 443 重定向是「按 IP 枚举」的，只覆盖探测表里那些地址。
-# 反代拿到的却可能是任何 GitHub 边缘 IP（api 的 20.205.243.168、ghcr 的 20.205.243.164、
-# github.dev 的 20.43.x…）。这些地址没被枚举到，出站就落到另一套代理的兜底规则上，
-# 对端证书链当场对不上，日志是「x509: certificate signed by unknown authority」——
-# 用户看到的就是 api / 上传 / ghcr 一直 502。
+# 反代拿到的却可能是任何 GitHub 边缘 IP（api 的 20.205.243.168、上传段的其它地址…）。
+# 这些地址没被枚举到，出站就落到另一套代理的兜底规则上，对端证书链当场对不上，
+# 日志是「x509: certificate signed by unknown authority」——用户看到的就是 api / 上传一直 502。
 #
 # 落点不能盲目插 OUTPUT 第 1 条：装了外部代理模块时，它会把 OUTPUT 第 1 条占成
 # `-j <它的链>`（实测是 AE_OUT），链内兜底 `-p tcp -j REDIRECT --to-ports 7892`。
@@ -180,21 +178,70 @@ ghrp_out_chains() {
   echo OUTPUT
 }
 
-ghrp_out_sync() {
-  _go_uid=${GHRP_UID:-2000}
-  _go_port=${CIPORT:-1081}
-  _go_rule="-m owner --uid-owner $_go_uid -p tcp -m tcp --dport 443 -j REDIRECT --to-ports $_go_port"
-  for _go_ch in $(ghrp_out_chains); do
-    iptables -w 2 -t nat -C "$_go_ch" $_go_rule 2>/dev/null || iptables -w 2 -t nat -I "$_go_ch" 1 $_go_rule 2>/dev/null
+# 不分片段放行的「重排」：删干净后按 uid0 之后的位置逐条插回。
+# 为什么必须重排而不是只插一次：模块自己后面还会往链里插段规则（185.199.111.153/32 之类），
+# 那些是 -I 到动态锚点的，会排在 nofrag 之上——实测 raw 依旧被分片打死，
+# 而 iptables -S 里明明看得到 nofrag 两条，极难看出是「位置错了」。
+nofrag_ensure() {
+  [ -n "${RS_NOFRAG_SEG:-}" ] || return 0
+  for _nf_ch in $(ghrp_out_chains); do
+    iptables -t nat -S "$_nf_ch" >/dev/null 2>&1 || continue
+    while iptables -t nat -S "$_nf_ch" 2>/dev/null | grep -q -- '--comment ghsni-nofrag'; do
+      _nf_x=$(iptables -t nat -S "$_nf_ch" 2>/dev/null | grep -- '--comment ghsni-nofrag' | head -n 1)
+      set -- $_nf_x; shift
+      iptables -t nat -D "$@" 2>/dev/null || break
+    done
+    _nf_pos=2
+    for _nf_seg in $RS_NOFRAG_SEG; do
+      case "$_nf_seg" in
+        *.)     _nf_cidr="${_nf_seg}0.0/16" ;;
+        *.*.*)  _nf_cidr="$_nf_seg" ;;
+        *)      continue ;;
+      esac
+      _nf_rule="-p tcp -m tcp -d $_nf_cidr --dport 443 -m comment --comment ghsni-nofrag -j RETURN"
+      if iptables -w 2 -t nat -I "$_nf_ch" "$_nf_pos" $_nf_rule 2>/dev/null; then
+        _nf_pos=$((_nf_pos + 1))
+      fi
+    done
   done
   return 0
 }
 
-# 清理：两条链都过一遍，反代 uid 的规则一条不留。
+ghrp_out_sync() {
+  _go_uid=${GHRP_UID:-2000}
+  _go_port=${CIPORT:-1081}
+  # 必须排除回环：受管域在 hosts 里指向 127.0.0.1 与 ::1，反代听众就在本机 443。
+  # 旧口径没有这条排除，uid 2000 的请求（验收里的 su 2000 curl 就是）会先进 ciadpi，
+  # 再由 ciadpi 以 root 身份回拨 127.0.0.1:443 —— 白绕一圈，实测那一段会随机丢 10s
+  # （tls=10.013s，而 ghrp 侧握手只有 2–7ms，慢点日志一条都没有，正是被中间这一跳吞掉的）。
+  _go_rule="-m owner --uid-owner $_go_uid -p tcp -m tcp ! -d 127.0.0.0/8 --dport 443 -j REDIRECT --to-ports $_go_port"
+  for _go_ch in $(ghrp_out_chains); do
+    # 不能靠 -C 判「已存在就跳过」：-C 只看这条规则在不在，不看在第几位、也不看是否有重复。
+    # 实测 OUTPUT 里旧条（无回环排除）留在第 1 位、新条插到第 5 位，uid2000 的回环请求仍先命中旧条，
+    # 等于改了没改。口径改成：先删光本链上所有同 uid 的条，再只插一条到链首。
+    while iptables -w 2 -t nat -S "$_go_ch" 2>/dev/null | grep -q -- "--uid-owner $_go_uid "; do
+      _go_old=$(iptables -w 2 -t nat -S "$_go_ch" 2>/dev/null | grep -- "--uid-owner $_go_uid " | head -n 1)
+      [ -n "$_go_old" ] || break
+      set -- $_go_old; shift
+      iptables -w 2 -t nat -D "$@" 2>/dev/null || break
+    done
+    iptables -w 2 -t nat -I "$_go_ch" 1 $_go_rule 2>/dev/null
+  done
+  # catch-all 之上必须有「不分片段」条，且每次对齐都要重排（见 nofrag_ensure 注释）。
+  nofrag_ensure
+  return 0
+}
+
+# 清理：两条链都过一遍，反代 uid 的规则与不分片段规则一条不留。
 ghrp_out_purge() {
   _gp_uid=${GHRP_UID:-2000}
   for _gp_ch in AE_OUT OUTPUT; do
     iptables -t nat -S "$_gp_ch" >/dev/null 2>&1 || continue
+    while iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -q -- "--comment ghsni-nofrag"; do
+      _gp_x=$(iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -- "--comment ghsni-nofrag" | head -n 1)
+      set -- $_gp_x; shift
+      iptables -w 2 -t nat -D "$@" 2>/dev/null || break
+    done
     while iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -q -- "--uid-owner $_gp_uid "; do
       _gp_x=$(iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -- "--uid-owner $_gp_uid " | head -n 1)
       set -- $_gp_x; shift
@@ -204,45 +251,6 @@ ghrp_out_purge() {
   return 0
 }
 
-# Pages 子域接管：hosts 不支持通配，*.github.io 只能按 IP 段走。
-# 规则只匹配「应用 uid」区间，反代自己（uid 2000）不在内，
-# 否则反代出站会被重定向回自己形成回环。
-pages_rules_purge() {
-  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--comment ghsni-pages' | while read -r _pl; do
-    set -- $_pl; shift
-    iptables -t nat -D "$@" 2>/dev/null
-  done >/dev/null 2>&1
-}
-
-pages_rules_sync() {
-  _pr_port=${GHRP_PORT:-443}
-  _pr_uid=${GHRP_PAGES_UID:-10000-199999}
-  # 反代没开、没在听、或已降级直连时一条都不留：指到没人听的端口比不通更糟
-  if [ "${GHRP_PAGES:-0}" != "1" ] || [ "${GHRP_ENABLE:-0}" != "1" ] \
-     || [ "$(cat /data/adb/ghsni/fb 2>/dev/null)" = "direct" ] \
-     || ! netstat -tln 2>/dev/null | grep -q "127.0.0.1:$_pr_port "; then
-    pages_rules_purge
-    return 0
-  fi
-  type redir_anchor >/dev/null 2>&1 || return 1
-  _pr_n=0
-  for _pn in ${GHRP_PAGES_NETS:-}; do
-    iptables -t nat -C OUTPUT -p tcp -m owner --uid-owner "$_pr_uid" -d "$_pn" --dport 443 \
-      -m comment --comment ghsni-pages -j REDIRECT --to-ports "$_pr_port" 2>/dev/null && continue
-    _pp=$(redir_anchor 2>/dev/null); case "$_pp" in ''|*[!0-9]*) _pp=0 ;; esac
-    [ "$_pp" = "0" ] && break
-    iptables -t nat -I OUTPUT "$_pp" -p tcp -m owner --uid-owner "$_pr_uid" -d "$_pn" --dport 443 \
-      -m comment --comment ghsni-pages -j REDIRECT --to-ports "$_pr_port" 2>/dev/null && _pr_n=$((_pr_n + 1))
-  done
-  # 段被移出名单后，旧规则要跟着消失
-  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--comment ghsni-pages' | while read -r _pl; do
-    _pd=$(printf '%s\n' "$_pl" | sed -n 's/.*-d \([0-9][0-9.]*\/[0-9]*\) .*/\1/p')
-    printf '%s\n' ${GHRP_PAGES_NETS:-} | grep -qxF "$_pd" && continue
-    set -- $_pl; shift
-    iptables -t nat -D "$@" 2>/dev/null
-  done >/dev/null 2>&1
-  return 0
-}
 # 一眼可见的对账摘要（给 service.sh / action.sh 记日志用）
 cover_rules_status() {
   _cs_n=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- "--dport 443")
