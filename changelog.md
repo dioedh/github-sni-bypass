@@ -1,10 +1,43 @@
-## v5.7.0 (331)
-- **现象（真机现场）**：模块自签 CA 登记进用户库后，系统挂出「受到不明第三方的监控」常驻通知（`pkg=android` / `tag=DevicePolicyManager` / `id=33` / `channel=SECURITY`）；同时火狐对用户库锚的枚举不稳。
-- **证据（SDK35 设备逐目录对照）**：reader（`AndroidCAStore` / 无参 `TrustedCertificateStore` 构造）实测只枚举 `/data/misc/keychain/cacerts-added`；上一版 writer 写到 `/data/misc/user/0/cacerts-added` 那份 reader 扫不到（`present=0`）；把同一张 `ca.crt`（PEM 680B）拷进 legacy 目录并 `chown 1000:1000` / `chmod 644` / 沿用目录 `keychain_data_file` 标签后，helper `present=1 alias=user:ab6d7867.0 roots=1`。
-- **根因（writer 与 reader 目录不一致）**：`CertHelper` 的 writer（反射三参构造器）显式传 per-user 目录，reader（无参构造 + `AndroidCAStore`）走 Conscrypt 默认用户库根 `/data/misc/keychain`；登记落进了 reader 不扫的目录，等于用户库条目对枚举方不存在。
-- **修法（方向 B：writer 对齐 reader 实测枚举目录，把条目写成正规产物）**：①`src/helper/CertHelper.java` 的 `USER_ADDED` / `USER_REMOVED` 常量改到 `/data/misc/keychain/...`；②`lib/fftrust.sh` 的 `ff_ca_dirs` 枚举 legacy 目录，补写轨落 legacy，新增 `ff_ca_purge_peruser` 只清上一版留在 per-user 镜像目录的游离残留（不作写入目标）；③`lib/cacert.sh` `clear_removed` 改为 legacy 优先 + per-user 残留兜底；④`tools/check.local.ps1` 第 15 段断言反转：writer 必须在 legacy、per-user 路径只允许出现在 `rm -f` 清理行；⑤`config.conf` / `features.md` 口径同步；`bin/cert-helper.dex` 已按源码重编。
-- **验证（装机复核项，尚未回填）**：helper `present=1 alias=user:ab6d7867.0`；火狐重启后 `cert9.db` 导入该锚、受管域 TLS 不再 unknown CA。**说明**：用户库存在 CA 时系统常驻告警属标准行为，方向 B 只保证用户库条目正规可枚举，不承诺该通知一定撤掉；通知触发点（扫目录文件 vs 扫 KeyChain 登记册）仍待框架层定位。
-- **影响面**：`src/helper/CertHelper.java`、`bin/cert-helper.dex`（重编）、`lib/fftrust.sh`、`lib/cacert.sh`、`tools/check.local.ps1`、`config.conf`、`features.md`、`changelog.md`。系统库 bind 轨、nat 分流、ghrp 二进制、hint 选路、常驻进程数均未动。**回退锚点**：`dist/github-sni-bypass-v5.6.9.zip`。
+## v5.7.6 (337)
+- **现象（真机现场，2026-12-17 14:07–14:11）**：`github.githubassets.com` 三次 `000(10.00s)/404(10.00s)/404(6.39s)`；`github.io` 三次恒 `502 6.007s`；`github.github.io` 三次 `000 10.00s`，而同刻 root 直连 `github.github.io` 是 `404 Server: GitHub.com`——直连能到、经模块不到。
+- **证据①（github.io）**：`ghrp.log` 每次 502 前都有 `[meta] 丢弃非官方网段候选：2606:50c0:8000::153 / 8001 / 8002 / 8003`，随后 `上游 github.io 全部候选失败（1 个）` → `dial tcp 185.199.111.153:443: i/o timeout`。即唯一留下的候选是 v4 死位。
+- **证据②（githubassets）**：`上游 github.githubassets.com 全部候选失败（1 个）`、`换边缘重放失败: context deadline exceeded`；能连上时日志是 `code=404 就绪=293ms 传体=9.708s size=3409`——首字节正常、传体被限速，且池内只有 `185.199.109.215` 一条，没有可换的边缘。
+- **根因①（我方判据错位，非链路问题）**：归属门 `inGitHub` 只有 v4 官方段表（`metaNets []v4net`），`v4net.has` 对 IPv6 恒返回 false（`meta.go:127-135`），而 `parseMeta` 对 v6 大段又直接 `continue` 丢弃（原 `meta.go:153-158`）——两张表里都没有 v6 依据。官方 pages 的 `2606:50c0:800X::153` 四条 v6 边缘因此被自家过滤器整族判成“非官方网段”，`github.io` 池内只剩一条 v4 位，该位 i/o timeout 即整域 502。**注**：此前 `github.io` 被误当“apex 不可访问”，实测直连 404 正常，不是目标域问题。
+- **根因②（候选面单源）**：`candidatesMeta` 对 `*.githubassets.com` 主动让位（`meta.go:421`，因为该域不认 pages 的 v6 /128），唯一来源是 shell 侧 DoH 单源，单源只给 1 条；该域又不在 `HINT_ASSET_EDGE_DOMAINS` 内，拿不到并集解析/跨域 3xx 判坏/不抬自有段这三件处置，池内无冗余。
+- **修法（根因级，两处都在本模块内，未动任何第三方模块、nat、TLS 通道）**：
+  - ①`src/ghrp/meta.go` 新增 `v6net` / `parseCIDR6` / `v6net.has`；`parseMeta` 不再丢弃 v6 段（`rawNets6`），`proxy` 增 `metaNets6`；`inGitHub` 按地址族分流，v4 查 v4 表、v6 查 v6 表，没有 v6 权威段时与 v4 同口径 fail-open；`ensureMeta` 日志加 v6 段数便于装机一眼核对。
+  - ②`lib/hint.sh` 的 `HINT_ASSET_EDGE_DOMAINS` 由 2 域扩到 3 域（加 `github.githubassets.com`），`HINT_WEAK_DOMAINS` 同步并入该域，复用现成三件处置与 3 枪任一过口径（判据本体未放宽：仍是本轮真连 + 证书自证 + 2xx/3xx/4xx）。
+- **未动的部分（口径边界）**：`RS_HOSTS_SKIP` 仍只有 `release-assets` / `objects` 两域——`githubassets` 的 DNS 落在 Azure AFD 假活口上，跳过 hosts 会让系统 DNS 直取假活口，故它只进 hint 侧清单；`config.conf` / `resolve.sh` 注释已改为“子集”表述，不再声称两份清单同一份。`RS_NOFRAG_SEG` 经 A/B 对照（临时摘掉两条 nat RETURN）实测无效，未改。
+- **影响面**：`src/ghrp/meta.go`、`src/ghrp/main.go`、`bin/ghrp`（重编，7143584 B / sha256 `7833815d3967c940c6ea58bc3f92108a86cb6d3a962798d6d48e7147ea37d42a`）、`lib/hint.sh`、`config.conf`、`resolve.sh`、`features.md`、`module.prop`、`changelog.md`。
+- **回退锚点**：`dist/github-sni-bypass-v5.7.5.zip`。
+## v5.7.5 (336)
+- **现象**：v5.7.4 装机后哨兵日志仍在刷 `优先级：本模块 443 规则被别的模块插队（当前链首 443 指向别处），重新插回链首`（实测 2026-12-17 21:18:48），也就是"抢链首"的判定还在触发，catch-all 被反复删插。
+- **证据**：`prio_guard` 的判据是 `iptables -t nat -S OUTPUT | grep -m1 -- '--dport 443'`，取到的是**第一条含 443 的规则**；v5.7.3 起 `ghsni-nofrag`（`-d 185.199.0.0/16 … -j RETURN`）正确地排在 catch-all 之上，它也带 `--dport 443`，于是每轮都命中这一条、判成"不是本模块端口 → 被插队"。
+- **根因**：判据与它要判的事不一致——要判的是"谁先接管 443 流量"，只有 `REDIRECT` 才是接管，`RETURN` 是本模块自己的放行例外。判据少了一个维度（动作类型），顺序修好之后必然误判。
+- **修法**：`_r443` 改为 `grep -- '--dport 443' | grep -- '-j REDIRECT' | grep -m1 .`，只看 443 的 REDIRECT；日志文案改为 `外部跳转已排到本模块 443 规则之后`。
+- **验证（回填项）**：装机后观察至少 2 个哨兵周期（默认 60s），日志不再出现"被别的模块插队"，链序保持不变。
+- **同版第二处（stage.log 落点）**：装机实测 `service.sh[235]/[241]/[268]/[364]` 全部报 `can't create /data/adb/ghsni/log/stage.log: Not a directory`。根因是 `probe.sh` 里 `STG_FILE=${STATE_DIR}/log/stage.log`，而本模块早已把主日志改成**文件** `${STATE_DIR}/log`，`log/` 不是目录 → `mkdir -p` 静默失败、`>>` 写不进，分层耗时一条也落不下来。落点改为 `${STATE_DIR}/stage.log`，`config.conf` 注释与 `features.md` 同步。
+- **同版第三处（stdout 泄漏）**：设备实测 toybox `find ... -delete` 会把每个被删路径打印到 **stdout**（`2>/dev/null` 挡不住），启动时 `neg_gc` / `doh_gc` / `rl_gc` 三处把负缓存、DoH 缓存、限流账本的条目名漏进 `service.sh` 的 stdout（实测 `svc.out` 出现 `/data/adb/ghsni/negcache/github_com_20_6_7_17`、`.../central_github_com_140_82_114_22`）。三处统一改为 `>/dev/null 2>&1`。
+- **同版第四处（选主把子壳当实例）**：现场清干净后单实例冷启动，40s 内 `ps` 又出现 9~14 个 argv 同为 `sh …/service.sh` 的进程，父链 `12494 → 12497 → 12521`，`12521` 的 `fd0 -> /data/adb/ghsni/.hb.<pid>/cand` 且每 12 秒换一批子壳 pid —— 是上游候选构建里的 `$( )` / `| while read` 子壳继承了主体 argv。`svc_pids` 把这些子壳也算成"本模块实例"，年龄永远 <60s → `SVC_BUSY_MAX` 窗口永不关闭，任何新启动（deploy 热激活、哨兵重拉、手工热加载）一律 `让位退出`，而规则重建只发生在主体里 → 模块长时间停在"进程在、规则不完整"。
+- **修法**：`lib/proc.sh` 新增 `svc_tops`（父进程也是本模块实例的不算独立实例）；`service.sh` 分两个口径——选主/就绪用 `_pids=$(svc_tops …)`，`--stop` 与接管清理用 `_all=$(svc_pids …)`。
+- **影响面**：`sentinel.sh`、`probe.sh`、`service.sh`、`lib/proc.sh`、`lib/hint.sh`、`lib/ratelimit.sh`、`config.conf`、`features.md`、`module.prop`、`update.json`、`tools/check.local.ps1`、`changelog.md`。
+- **回退锚点**：`dist/github-sni-bypass-v5.7.1.zip`。
+## v5.7.4 (335)
+- **现象**：装 v5.7.3 后 `service.sh` 连续三次 3 秒返回，日志 `service.sh 主进程在位且服务已就绪，本次退出（pid=12710/20185/24371）`；而链上 `uid2000 catch-all` 与 `ghsni-nofrag` 都不存在、哨兵实例为 0，模块处于「进程在、规则空」的假活状态。
+- **证据**：`iptables -t nat -L OUTPUT -n` 里只剩 `uid0 RETURN` 与 `/28` 动态规则；`_svc_ready()` 的第三条判据 `grep -c -- "--to-ports $CIPORT"` 被这些 `/28` 规则命中（计数 >0），于是判「就绪」并 `exit 3`；哨兵在判据里完全没有出现。
+- **根因**：就绪判据取的是「任意一条同端口规则」，而真正代表服务在线的是头部块（`catch-all` + `nofrag`）与哨兵进程；判据与被判对象不是同一件事，属判据挂错层，不是时序问题。
+- **修法**：`_svc_ready()` 改为按模块真正需要的东西判：`ciadpi` 在 + `ghrp` 在（`GHRP_ENABLE` 未关）+ 头部块里本模块 `catch-all` 在 + `ghsni-nofrag` 在 + 哨兵至少 1 个实例；缺任一项即判未就绪，走「peer 卡死/残留，接管清理」分支重建。
+- **验证（回填项）**：装机后确认 `service.sh` 不再 3 秒退出、头部块完整、哨兵单实例、四域实测。
+- **影响面**：`service.sh`、`module.prop`、`update.json`、`tools/check.local.ps1`、`changelog.md`。
+- **回退锚点**：`dist/github-sni-bypass-v5.7.1.zip`。
+## v5.7.3 (334)
+- **现象（真机现场）**：`release-assets.githubusercontent.com` / `objects.githubusercontent.com` 走模块回 `http=000`（curl 35 `Connection reset by peer`，3.2s 级）；`github.githubassets.com` / `github.io` 回 `502`（ghrp 侧 `上游全部候选失败 context deadline exceeded`）。主日志反复刷「优先级：本模块 443 规则被别的模块插队…重新插回链首」「优先级：外部跳转压在本模块规则之上，已降到链尾」。
+- **证据（按链计数，非猜测）**：①`iptables -t nat -L OUTPUT -v -n` 稳态顺序是 `1 uid0 RETURN / 2 uid2000 catch-all REDIRECT 1081 / 3 nofrag 185.199.0.0/16 / 4 nofrag 151.101.0.0/16`——`ghsni-nofrag` 排在 catch-all 之后，单次请求后两条 nofrag 命中计数 `+0` 包，catch-all `+10` 包，直连例外对 uid2000 从未生效；②同一族 IP 实测对照：root（命中 uid0 RETURN，直连）`release-assets` 404/3.93s，uid2000（命中 catch-all，进 ciadpi 分片）同一域 404/8.43s，`githubassets` root 404/6.06s 而 uid2000 502/6.01s；③`ghrp` 以 uid 2000 出站（`/proc/13928/status` `Uid: 2000`），因此它的上游全部落进 catch-all 分片，8.4s 级 > 上游 deadline → 502；④两次采样间 `OUTPUT` 里 `-A OUTPUT -j AE_OUT` 消失、同一跳转以「贴近 catch-all 的内联副本」形态出现，即规则被自身周期重排。
+- **根因（三处，都在判断层）**：①`lib/cover.sh` 的 `nofrag_ensure()` 用固定下标 `_nf_pos=2` 只插一次，而 `ghrp_out_sync()` 每次用 `-I OUTPUT 1` 强插 catch-all，两处谁先跑决定最终顺序，**没有任何一处校验 nofrag 在 catch-all 之上**——顺序靠时序维持，属结构性缺陷；②`probe.sh` 的 `ipt_foreign_demote()` 把外模块整条跳转 `-D` 删掉再 `-A` 追加到链尾，等于废掉对方模块出口，对方必然重建、我们 300s 后再搬一次，日志里那两句就是这么刷的（代码注释自认「3 小时 144 次删插」「不抢也能通」）；③`ghrp_out_chains()` 把同一条 uid2000 规则同时写进外部链 `AE_OUT` 与 `OUTPUT`，对方一 flush 就抹掉、我们再补，制造第二重抖动。
+- **修法**：①新增 `ghsni_head_sync()` 作为头部块唯一收口点：先删本模块的 `ghsni-nofrag` 与「uid2000 + 本模块端口」的 catch-all，再以 `redir_anchor`（uid0 RETURN 之后）为唯一锚点，先插 catch-all、再把 nofrag 各段逆序插到同一锚点，最后就地校验 `uid0 < nofrag < catch-all`，不成立就返回失败由调用方记 ERROR；`nofrag_ensure()` 改为它的别名，旧调用点（`hosts-conf.sh`）不动；②`ipt_foreign_demote()` 改为「把外模块跳转挪到本模块 catch-all 紧后一位」，位置本来正确就一个字节不动（幂等），删除 `ST_DEMOTE_GAP` 节流旋钮与其配置项；③`ghrp_out_chains()` 只返回 `OUTPUT`，不再读写外部链；`ghrp_out_purge()` 的 uid 删除补 `--to-ports` 过滤，避免误删对方模块自己的 uid2000 兜底条；`service.sh` 两处 `ghrp_out_sync` 调用补失败日志。
+- **验证（回填项）**：装机后同一路径复验——`iptables -t nat -S OUTPUT` 头部块顺序、单次 `su 2000 curl` 四域状态码与耗时、`iptables -L OUTPUT -v` 的 nofrag 命中计数、`AE_OUT` 是否仍被本模块写入、外模块跳转是否稳定停在 catch-all 之后。
+- **影响面**：`lib/cover.sh`、`probe.sh`、`service.sh`、`config.conf`、`module.prop`、`update.json`、`tools/check.local.ps1`、`changelog.md`。`bin/` 二进制、ghrp 选路、`hosts` 接管、证书轨均未动。
+- **回退锚点**：`dist/github-sni-bypass-v5.7.1.zip`（当前装机版）。
 
 ## v5.7.2 (333)
 - **现象**：v5.7.1 动态验收里 `cloud.githubusercontent.com` 与 `viewscreen.githubusercontent.com` 恒回 GitHub Pages 的 `404 Site not found`，判 FAIL。
@@ -23,6 +56,14 @@
 - **验证**：改后重跑 `verify.ps1`，`全域连通` 由 FAIL 转 OK（两域以提示列出）；其余 34 域结论不变。
 - **回滚计划（§3.5）**：**触发条件**——升级后火狐 unknown CA、受管域大面积 `http=000`、release 资产从"能下"退化成 404 页；**回滚步骤**——装回 `dist/github-sni-bypass-v5.6.8.zip`，再跑 `verify.ps1` 确认回到可用；**恢复时间目标**——10 分钟内。
 - **影响面**：`verify.sh`、`changelog.md`、`update.json`。
+
+## v5.7.0 (331)
+- **现象（真机现场）**：模块自签 CA 登记进用户库后，系统挂出「受到不明第三方的监控」常驻通知（`pkg=android` / `tag=DevicePolicyManager` / `id=33` / `channel=SECURITY`）；同时火狐对用户库锚的枚举不稳。
+- **证据（SDK35 设备逐目录对照）**：reader（`AndroidCAStore` / 无参 `TrustedCertificateStore` 构造）实测只枚举 `/data/misc/keychain/cacerts-added`；上一版 writer 写到 `/data/misc/user/0/cacerts-added` 那份 reader 扫不到（`present=0`）；把同一张 `ca.crt`（PEM 680B）拷进 legacy 目录并 `chown 1000:1000` / `chmod 644` / 沿用目录 `keychain_data_file` 标签后，helper `present=1 alias=user:ab6d7867.0 roots=1`。
+- **根因（writer 与 reader 目录不一致）**：`CertHelper` 的 writer（反射三参构造器）显式传 per-user 目录，reader（无参构造 + `AndroidCAStore`）走 Conscrypt 默认用户库根 `/data/misc/keychain`；登记落进了 reader 不扫的目录，等于用户库条目对枚举方不存在。
+- **修法（方向 B：writer 对齐 reader 实测枚举目录，把条目写成正规产物）**：①`src/helper/CertHelper.java` 的 `USER_ADDED` / `USER_REMOVED` 常量改到 `/data/misc/keychain/...`；②`lib/fftrust.sh` 的 `ff_ca_dirs` 枚举 legacy 目录，补写轨落 legacy，新增 `ff_ca_purge_peruser` 只清上一版留在 per-user 镜像目录的游离残留（不作写入目标）；③`lib/cacert.sh` `clear_removed` 改为 legacy 优先 + per-user 残留兜底；④`tools/check.local.ps1` 第 15 段断言反转：writer 必须在 legacy、per-user 路径只允许出现在 `rm -f` 清理行；⑤`config.conf` / `features.md` 口径同步；`bin/cert-helper.dex` 已按源码重编。
+- **验证（装机复核项，尚未回填）**：helper `present=1 alias=user:ab6d7867.0`；火狐重启后 `cert9.db` 导入该锚、受管域 TLS 不再 unknown CA。**说明**：用户库存在 CA 时系统常驻告警属标准行为，方向 B 只保证用户库条目正规可枚举，不承诺该通知一定撤掉；通知触发点（扫目录文件 vs 扫 KeyChain 登记册）仍待框架层定位。
+- **影响面**：`src/helper/CertHelper.java`、`bin/cert-helper.dex`（重编）、`lib/fftrust.sh`、`lib/cacert.sh`、`tools/check.local.ps1`、`config.conf`、`features.md`、`changelog.md`。系统库 bind 轨、nat 分流、ghrp 二进制、hint 选路、常驻进程数均未动。**回退锚点**：`dist/github-sni-bypass-v5.6.9.zip`。
 
 ## v5.6.9 重编记录（旧·未落地；versionCode 331 编号已由顶部 v5.7.0 方向 B 新包占用）
 - **版本进位**：v5.6.9（330）的内容按打包进位重编为 v5.7.0（331），功能与包级比对结论同下面 v5.6.9 一条，不重复叙述。

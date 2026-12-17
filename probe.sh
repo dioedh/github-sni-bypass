@@ -16,7 +16,11 @@ PB_MIN_KBPS=${ST_MIN_KBPS:-10}        # 低于这个速率判定「200 但慢死
 # 这里把每段耗时落成一行，重排前后各跑一天，就有可比的数据。
 # 关掉：config.conf 里 STAGE_LOG=0。日志 256KB 轮转，不和主日志抢容量守卫。
 STAGE_LOG=${STAGE_LOG:-1}
-STG_FILE=${GHSNI_STG_FILE:-${STATE_DIR:-/data/adb/ghsni}/log/stage.log}
+# v5.7.5（根因）：默认路径原本是 `${STATE_DIR}/log/stage.log`，而本模块把主日志改成了**文件**
+# `${STATE_DIR}/log`，「log/」不再是目录 → `mkdir -p` 静默失败、`>>` 报
+# `can't create /data/adb/ghsni/log/stage.log: Not a directory`，stage 记录一条也落不下来
+# （装机实测 service.sh[235]/[241]/[268]/[364] 四处全失败）。落点改到状态根下独立文件。
+STG_FILE=${GHSNI_STG_FILE:-${STATE_DIR:-/data/adb/ghsni}/stage.log}
 
 # 毫秒时间戳。toybox 的 date 不认 %N，只能拿 /proc/uptime（单位秒、带两位小数）换算。
 pb_now_ms() { awk '{printf "%d", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0; }
@@ -224,33 +228,33 @@ ipt_uid0_ensure() { # 0=链序正确 1=已纠正 2=无需处理（没有本模�
   return 1
 }
 
-# 外模块跳转降位：别的模块会往 nat OUTPUT 头部插一条「-j 自己的链」，把所有出站 TCP 先交给它。
-# 实测 autoegress 的 AE_OUT 就插在 OUTPUT 第 1 行，末尾 -p tcp -j REDIRECT --to-ports 7892，
-# 于是本模块几十条 443 REDIRECT 永远轮不到执行，用户侧表现是「模块在跑、规则条数也对，
-# 但每个域都 1ms 内 000」——比规则全无更迷惑：验收只看条数，条数一直是满的。
-# 处理只动链序：把不属于本模块的「-j <链>」整条跳到链尾。别的链内容一个字不改。
+# 外模块跳转「让位」：别的模块会往 nat OUTPUT 头部插一条「-j 自己的链」，把所有出站 TCP 先交给它。
+# 实测 autoegress 的 AE_OUT 就插在 OUTPUT 头部，链内兜底 -p tcp -j REDIRECT --to-ports 7892，
+# 于是本模块几十条 443 REDIRECT 永远轮不到执行，用户侧表现是「模块在跑、规则条数也对，但每个域 1ms 内 000」。
+#
+# v5.7.3（根因）：旧实现把对方整条跳转 -D 删掉再 -A 追加到链尾 —— 等于把对方模块整个出口废掉，
+# 对方下一轮必然重建，我们 300s 后再搬一次，实测 3 小时 144 次删插、日志反复刷「抢回链首 / 降到链尾」。
+# 功能上也不需要搬到末尾：只要它在**本模块 catch-all 之后**，443 归我们、其余流量仍归它。
+# 现在只做「挪到 catch-all 紧后一位」；位置本来就对就一个字节不动（幂等，不再有周期性删插）。
 ipt_foreign_demote() {
-  # 节流：外部模块每轮都会把我们挤下去，抢一次它能立刻再挤回来。实测 3 小时 144 次删插，
-  # 纯 xtables 空转并把日志刷满，而功能上不抢也能通（反代出站在它链里有常备规则、
-  # 主站走 hosts）。默认 300s 内只抢一次；要立刻抢可以 ST_DEMOTE_GAP=0。
-  _fd_gap=${ST_DEMOTE_GAP:-300}
-  _fd_ts=${STATE_DIR:-/data/adb/ghsni}/.demote.ts
-  _fd_now=$(date +%s)
-  _fd_prev=$(cat "$_fd_ts" 2>/dev/null)
-  case "$_fd_prev" in ''|*[!0-9]*) _fd_prev=0 ;; esac
-  if [ $((_fd_now - _fd_prev)) -lt "$_fd_gap" ] 2>/dev/null; then
-    return 3
-  fi
-  _fd=0
-  iptables -w 2 -t nat -S OUTPUT 2>/dev/null | grep -E '^-A OUTPUT -j [A-Za-z0-9_]+$' | while read -r _fl; do
-    _fc=$(printf '%s\n' "$_fl" | awk '{print $4}')
+  _own=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '$2=="REDIRECT" && /owner UID match 2000/ {p=$1+0} END{print p+0}')
+  [ "${_own:-0}" -gt 0 ] || return 0
+  _moved=0
+  _fl=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk -v own="$_own" '
+    $1+0 > 0 && $1+0 < own && $2 ~ /^[A-Za-z_][A-Za-z0-9_.-]*$/ \
+      && $2 !~ /^(RETURN|REDIRECT|ACCEPT|DNAT|SNAT|MASQUERADE|LOG|MARK|REJECT|DROP)$/ {print $1" "$2}')
+  for _f in $_fl; do
+    _fc=${_f#* }
     case "$_fc" in ghsni*|GHSNI*) continue ;; esac
-    set -- $_fl
-    shift
+    _fline=$(iptables -w 2 -t nat -S OUTPUT 2>/dev/null | grep -E "^-A OUTPUT -j $_fc\$" | head -n 1)
+    [ -n "$_fline" ] || continue
+    set -- $_fline; shift
     iptables -w 2 -t nat -D "$@" 2>/dev/null || continue
-    iptables -w 2 -t nat -A "$@" 2>/dev/null && _fd=$((_fd + 1))
+    _own=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '$2=="REDIRECT" && /owner UID match 2000/ {p=$1+0} END{print p+0}')
+    [ "${_own:-0}" -gt 0 ] || break
+    iptables -w 2 -t nat -I OUTPUT $((_own + 1)) -j "$_fc" 2>/dev/null && _moved=$((_moved + 1))
   done
-  echo "$_fd_now" > "$_fd_ts" 2>/dev/null
+  [ "$_moved" -gt 0 ] && echo "$(date +%s)" > "${STATE_DIR:-/data/adb/ghsni}/.demote.ts" 2>/dev/null
   return 0
 }
 
@@ -263,6 +267,8 @@ ipt_order_guard() {
     | awk -v lim="$_first" '$1 < lim && $3 != "REDIRECT" && $3 != "RETURN" && $3 != "ACCEPT" && $3 != "" {print $1; exit}')
   [ -z "$_jump" ] && return 0
   ipt_foreign_demote
-  [ $? = 3 ] && return 0
+  _jump2=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null \
+    | awk -v lim="$_first" '$1 < lim && $2 !~ /^(REDIRECT|RETURN|ACCEPT|DNAT|SNAT|MASQUERADE|LOG|MARK|REJECT|DROP)$/ && $2 != "" {print $1; exit}')
+  [ -z "$_jump2" ] && return 0
   return 1
 }

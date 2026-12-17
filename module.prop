@@ -1,6 +1,6 @@
 id=github-sni-bypass
 name=GitHub SNI Bypass (ciadpi)
-version=v5.7.1
-versionCode=332
+version=v5.7.6
+versionCode=337
 author=Delete&
 description=本机回环反代接管 GitHub 36 域（含资源域），ciadpi 分片绕开 SNI 阻断；自签 CA 挂系统库供 Chrome/系统浏览器信任，另登记用户库供火狐导入；不占 VPN、不经第三方。

@@ -42,4 +42,4 @@ rl_allow() { # host ip -> 0 放行 / 1 拒绝
   return 0
 }
 
-rl_gc() { find "$RL_DIR" -type f -mmin +10080 -delete 2>/dev/null; return 0; }
+rl_gc() { find "$RL_DIR" -type f -mmin +10080 -delete >/dev/null 2>&1; return 0; }

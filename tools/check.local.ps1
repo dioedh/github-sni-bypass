@@ -1116,3 +1116,110 @@ if ($bad33.Count -eq 0 -and $ok33lib -and $ok33svc -and $ok33act -and $ok33cl -a
 } else {
     Add-Result 'FAIL' "cmdline 读取仍有直连写法或封装缺失：直连=$($bad33.Count) 处 $($bad33 -join ' | ')；lib=$ok33lib svc=$ok33svc act=$ok33act clean=$ok33cl fb=$ok33fb；这种读法在进程中途退出时会让 tr 空转吃满一个核，必须走 proc_args/proc_alive"
 }
+# 21) nat 头部块顺序契约（v5.7.3）：
+#     实测缺陷：nofrag 用固定下标插一次、catch-all 每次 -I 1 强插链首，二者无顺序收口，
+#     稳态变成 uid0 → catch-all → nofrag，185.199/151.101 的直连例外对 uid2000 恒不命中
+#     （iptables 计数 +0 包），资源域被拖进分片后 8.4s 超时 → 000 / 502。
+#     反向判据锁住四件事：只写 OUTPUT、单点收口、不许固定下标、不许把外模块跳转搬链尾。
+$cov21 = [IO.File]::ReadAllText((Join-Path $Root 'lib\cover.sh'), [Text.Encoding]::UTF8)
+$prb21 = [IO.File]::ReadAllText((Join-Path $Root 'probe.sh'), [Text.Encoding]::UTF8)
+$bad21 = @()
+if ($cov21 -match '(?m)^\s*echo\s+AE_OUT\s*$') { $bad21 += 'cover.sh 仍在往 AE_OUT 写副本（ghrp_out_chains 只许返回 OUTPUT）' }
+$nf21 = @()
+$n21c = 0
+foreach ($l21c in ($cov21 -split "`n")) {
+    $n21c++
+    if ($l21c.TrimStart().StartsWith('#')) { continue }
+    if ($l21c.Contains('_nf_pos')) { $nf21 += "cover.sh:$n21c" }
+}
+if ($nf21.Count -gt 0) { $bad21 += "cover.sh 仍用固定下标插 nofrag（$($nf21 -join ' | ')）" }
+if (-not $cov21.Contains('ghsni_head_sync() {')) { $bad21 += 'cover.sh 缺 ghsni_head_sync()' }
+if (-not $cov21.Contains('nofrag_ensure() { ghsni_head_sync; }')) { $bad21 += 'nofrag_ensure 未委托给 ghsni_head_sync' }
+if (-not $cov21.Contains('"$_hs_ch" "$_hs_a"')) { $bad21 += 'ghsni_head_sync 未按 redir_anchor 锚点插入' }
+if (-not $prb21.Contains('$((_own + 1))')) { $bad21 += 'ipt_foreign_demote 未实现「挪到 catch-all 之后」' }
+if ($prb21 -match '(?m)^\s*iptables[^\n]*-t nat -A\s+"\$@"') { $bad21 += 'ipt_foreign_demote 仍在把外模块跳转 -A 搬链尾' }
+$gap21 = @()
+foreach ($g21 in @((Join-Path $Root 'config.conf')) + (Get-ChildItem -Path $Root -Recurse -File -Filter *.sh | ForEach-Object { $_.FullName })) {
+    if (-not (Test-Path $g21)) { continue }
+    $n21 = 0
+    foreach ($l21 in ([IO.File]::ReadAllText($g21, [Text.Encoding]::UTF8) -split "`n")) {
+        $n21++
+        if ($l21.TrimStart().StartsWith('#')) { continue }
+        if ($l21.Contains('ST_DEMOTE_GAP') -and -not $l21.Contains('已删')) { $gap21 += ((Split-Path $g21 -Leaf) + ":$n21") }
+    }
+}
+if ($gap21.Count -gt 0) { $bad21 += "ST_DEMOTE_GAP 退役旋钮仍有引用：$($gap21 -join ' | ')" }
+if ($bad21.Count -eq 0) {
+    Add-Result 'OK' 'nat 头部块顺序契约成立：只写 OUTPUT、nofrag 与 catch-all 单点收口、外模块跳转只挪位置不搬链尾、ST_DEMOTE_GAP 零引用'
+} else {
+    Add-Result 'FAIL' ("nat 头部块顺序契约被破坏：" + ($bad21 -join '；') + '；顺序错乱会让 185.199/151.101 直连例外失效，资源域 000/502 复发')
+}
+# 22) 就绪判据完整性（v5.7.4）：
+#     实测缺陷：_svc_ready 用「nat 里任意一条 --to-ports 本端口」判就绪，被 /28 动态规则命中，
+#     头部块被清空、哨兵被杀也判就绪 → service.sh 3 秒退出、规则不再补，模块假活。
+#     判据：就绪必须同时看哨兵实例与头部块（catch-all / nofrag），缺一项就是判据挂错层。
+$svc22 = [IO.File]::ReadAllText((Join-Path $Root 'service.sh'), [Text.Encoding]::UTF8)
+$bad22 = @()
+if (-not $svc22.Contains('sentinel.sh')) { $bad22 += 'service.sh 就绪判据没有包含哨兵实例' }
+if (-not $svc22.Contains('ghsni-nofrag')) { $bad22 += 'service.sh 就绪判据没有包含头部块 nofrag' }
+if ($svc22 -match 'grep -c -- "--to-ports \$CIPORT') { $bad22 += 'service.sh 仍用「任意同端口规则」判就绪（会被 /28 动态规则假命中）' }
+if ($bad22.Count -eq 0) {
+    Add-Result 'OK' '就绪判据完整：按进程 + 头部块（catch-all/nofrag）+ 哨兵实例判，不再被 /28 动态规则假命中'
+} else {
+    Add-Result 'FAIL' ("就绪判据不完整：" + ($bad22 -join '；') + '；会导致「进程在、规则空」的假活')
+}
+# 23) 插队判据必须区分动作类型（v5.7.5）：
+#     实测缺陷：prio_guard 用「第一条含 --dport 443 的规则」判插队，而 nofrag RETURN 也带 443、
+#     且按 v5.7.3 的顺序必须在 catch-all 之上 → 每轮误判"被插队"，catch-all 反复删插。
+#     判据：取 443 规则时必须带 -j REDIRECT，RETURN 是放行例外不是接管。
+$sn23 = [IO.File]::ReadAllText((Join-Path $Root 'sentinel.sh'), [Text.Encoding]::UTF8)
+$bad23 = @()
+$n23 = 0
+foreach ($l23 in ($sn23 -split "`n")) {
+    $n23++
+    if ($l23.TrimStart().StartsWith('#')) { continue }
+    if ($l23 -match "grep -m1 -- '--dport 443'" -and $l23 -notmatch '-j REDIRECT') { $bad23 += "sentinel.sh:$n23" }
+}
+if ($bad23.Count -eq 0) {
+    Add-Result 'OK' '插队判据区分动作类型：取 443 规则只认 -j REDIRECT，nofrag 的 RETURN 不再被误判成插队'
+} else {
+    Add-Result 'FAIL' ("插队判据退回裸 443 匹配：$($bad23 -join ' | ')；nofrag 在 catch-all 之上时每轮都会误判并删插 catch-all")
+}
+# 24) 分层日志落点不许压在主日志文件下（v5.7.5）：
+#     实测缺陷：STG_FILE 默认 $STATE_DIR/log/stage.log，而 $STATE_DIR/log 是**文件**，
+#     导致 stage 记录四条全丢（can't create ... Not a directory）。落点必须是状态根下的独立文件。
+$pr24 = [IO.File]::ReadAllText((Join-Path $Root 'probe.sh'), [Text.Encoding]::UTF8)
+$bad24 = $pr24 -match 'STG_FILE=\$\{[^}]*\}/log/stage\.log'
+$ok24  = $pr24 -match 'STG_FILE=\$\{GHSNI_STG_FILE:-\$\{STATE_DIR:-/data/adb/ghsni\}/stage\.log\}'
+if ($bad24) {
+    Add-Result 'FAIL' 'probe.sh 的 STG_FILE 仍指向 $STATE_DIR/log/stage.log；主日志 log 是文件，写入必失败'
+} elseif ($ok24) {
+    Add-Result 'OK' '分层日志落点独立：STG_FILE = $STATE_DIR/stage.log，不压在主日志文件下'
+} else {
+    Add-Result 'WARN' 'probe.sh 的 STG_FILE 形态已变，人工确认落点不在主日志文件之下'
+}
+# 25) find -delete 必须同时丢 stdout（v5.7.5）：
+#     设备实测 toybox 的 find 带 -delete 会打印被删路径到 stdout，只写 2>/dev/null 会漏条目名。
+$bad25 = @()
+foreach ($f25 in (Get-ChildItem -LiteralPath $Root -Recurse -Filter *.sh)) {
+    $n25 = 0
+    foreach ($l25 in ([IO.File]::ReadAllText($f25.FullName, [Text.Encoding]::UTF8) -split "`n")) {
+        $n25++
+        if ($l25.TrimStart().StartsWith('#')) { continue }
+        if ($l25 -match 'find .*-delete' -and $l25 -notmatch '>/dev/null') { $bad25 += "$($f25.Name):$n25" }
+    }
+}
+if ($bad25.Count -eq 0) { Add-Result 'OK' 'find -delete 全部丢弃 stdout：不再把缓存/账本条目名漏到服务输出' }
+else { Add-Result 'FAIL' ("find -delete 未丢 stdout：$($bad25 -join ' | ')；会泄漏条目名") }
+# 26) 选主口径必须是顶层实例（v5.7.5）：
+#     实测缺陷：脚本内部 `$( )` / `| while` 子壳 argv 与主体同为 `sh …/service.sh`，
+#     svc_pids 把它们算成"另一个实例"，SVC_BUSY_MAX 窗口永不关闭，新启动一律让位。
+$sc26 = [IO.File]::ReadAllText((Join-Path $Root 'service.sh'), [Text.Encoding]::UTF8)
+$pc26 = [IO.File]::ReadAllText((Join-Path $Root 'lib\proc.sh'), [Text.Encoding]::UTF8)
+$bad26 = @()
+if ($pc26 -notmatch 'svc_tops\(\)') { $bad26 += 'lib/proc.sh 缺 svc_tops' }
+if ($sc26 -notmatch '_pids=\$\(svc_tops') { $bad26 += 'service.sh 选主未用 svc_tops' }
+if ($sc26 -notmatch '_all=\$\(svc_pids') { $bad26 += 'service.sh 缺 _all=$(svc_pids …) 全树口径' }
+if ($sc26 -match '(?m)^\s*_pids=\$\(svc_pids') { $bad26 += 'service.sh 选主仍用 svc_pids（会数进子壳）' }
+if ($bad26.Count -eq 0) { Add-Result 'OK' '选主口径正确：选主用顶层实例 svc_tops，停机/接管用全树 svc_pids' }
+else { Add-Result 'FAIL' ("选主口径回退：" + ($bad26 -join '；')) }

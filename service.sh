@@ -87,13 +87,19 @@ fi
 # 比我小就是已在运行（exit 3），只有全比我大（重复/残留）时我才接管并清掉它们。
 [ -f "$MODDIR/lib/proc.sh" ] && . "$MODDIR/lib/proc.sh"
 _me=$$
-_pids=$(svc_pids "$MODDIR" 2>/dev/null | tr '\n' ' ')
+# v5.7.5（根因）：两个口径必须分开。
+#   _all  —— 全树（含 `$( )` / `| while` 子壳），只给 --stop 用：停机就该停干净。
+#   _pids —— 只算顶层实例，给选主与就绪判定用：脚本内部 fork 出来的子壳 argv 与主体相同，
+#            算进来会让 SVC_BUSY_MAX 窗口永不关闭，新启动一律让位（实测 9~14 个"实例"）。
+_all=$(svc_pids "$MODDIR" 2>/dev/null | tr '\n' ' ')
+_pids=$(svc_tops "$MODDIR" 2>/dev/null | tr '\n' ' ')
+[ -n "${_pids:-}" ] || _pids="$_all"
 
 # 停机入口：deploy 热启动前调用，按同一套归属规则停掉所有本模块实例（不看 pid 顺序）。
 # 单独做成子命令而不是让 deploy 自己 pkill，是为了避免两处各写一份归属判据漂移。
 # 必须放在选主之前：否则新 pid 更小时会先被判成「已在运行」直接 exit 3，什么也停不掉。
 if [ "${1:-}" = "--stop" ]; then
-  for _p in $_pids; do kill -9 "$_p" 2>/dev/null; done
+  for _p in $_all; do kill -9 "$_p" 2>/dev/null; done
   # 常驻进程也归本入口停：svc_pids 只认 cmdline 含 service.sh 的脚本实例，看不见
   # $MODDIR/bin/ghrp 与 $MODDIR/bin/ciadpi。deploy 热启动靠在 --stop 之后选主接管，
   # 若只停脚本实例，_svc_ready 仍判「ciadpi + ghrp 在 + 443 规则在」为就绪 → exit 3 让位，
@@ -117,7 +123,7 @@ if [ "${1:-}" = "--stop" ]; then
   # 停机即清热文件：/data/local/tmp 是 shell_data_file，残留下来任何应用都能读到这份上游快照。
   # 清理放在停机入口，而不是等卸载，是为了「停了就不该留」——卸载也会走这里一次。
   rm -f /data/local/tmp/ghsni-hint 2>/dev/null
-  log "service.sh --stop：已按归属判据停 $(printf '%s' "$_pids" | wc -w) 个实例（调用方 pid=$$）"
+  log "service.sh --stop：已按归属判据停 $(printf '%s' "$_all" | wc -w) 个实例（调用方 pid=$$）"
   exit 0
 fi
 
@@ -128,11 +134,20 @@ fi
 #   2) 窗口外但服务真就绪（ciadpi/ghrp 在、443 规则在）：健康主进程在位，让位 exit 3；
 #   3) 窗口外且服务未就绪：peer 是卡死/孤儿，清掉再接管。
 SVC_BUSY_MAX=${SVC_BUSY_MAX:-60}
+# v5.7.4（根因）：旧判据只查「ciadpi 在 + ghrp 在 + nat 里有一条 --to-ports $CIPORT」。
+# 第三条被 /28 动态规则天然满足，所以头部块（catch-all / nofrag）被清空、哨兵被杀，也照样判「就绪」→
+# service.sh 3 秒退出、不补规则、不拉哨兵，模块进入「进程在、规则空」的假活状态（实测日志
+# 21:14:36 / 21:15:22 / 21:16:16 连续三次「主进程在位且服务已就绪，本次退出」，而链上没有 catch-all）。
+# 现在按模块真正需要的东西判：进程 + 头部块完整 + 哨兵在跑。
 _svc_ready() {
   [ -n "$(pidof ciadpi 2>/dev/null)" ] || return 1
-  [ "${GHRP_ENABLE:-1}" = "0" ] && return 0
-  [ -n "$(pidof ghrp 2>/dev/null)" ] || return 1
-  [ "$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "--to-ports $CIPORT")" -gt 0 ]
+  if [ "${GHRP_ENABLE:-1}" != "0" ]; then
+    [ -n "$(pidof ghrp 2>/dev/null)" ] || return 1
+  fi
+  _sr_nat=$(iptables -t nat -L OUTPUT -n 2>/dev/null)
+  printf '%s\n' "$_sr_nat" | grep -q -- "owner UID match ${GHRP_UID:-2000}.*redir ports $CIPORT" || return 1
+  printf '%s\n' "$_sr_nat" | grep -q -- 'ghsni-nofrag' || return 1
+  [ "$(ps -A -o ARGS 2>/dev/null | grep -- "$MODDIR/sentinel.sh" | grep -cv grep)" -ge 1 ]
 }
 _busy=0
 for _p in $_pids; do
@@ -152,7 +167,7 @@ if [ -n "$_pids" ]; then
     exit 3
   fi
   log "在场 peer 已超出启动窗口但服务未就绪，判定为卡死/残留，接管清理（pid=$$）"
-  for _p in $_pids; do
+  for _p in $_all; do
     [ "$_p" = "$_me" ] && continue
     kill -9 "$_p" 2>/dev/null
   done
@@ -244,13 +259,14 @@ ff_trust
 _t_ru=$(_svc_now)
 ipt_uid0_sync \
   || log "WARN uid 0 例外规则同步失败（iptables 权限或表被锁定）"
-# 链序收口：外模块（实测 autoegress 的 AE_OUT）会把整条跳转插到 OUTPUT 链首，
-# 本模块的 443 REDIRECT 就永远轮不到。这里把外部跳转降到最后，只改顺序。
-ipt_foreign_demote && log "链序：外部跳转已降到本模块规则之后"
+# 链序收口：外模块（实测 autoegress 的 AE_OUT）会往 OUTPUT 头部插一条整链跳转，
+# 本模块的 443 REDIRECT 就永远轮不到。v5.7.3 起不再把对方搬到链尾（那会废掉对方模块并引发拉锯），
+# 只把它挪到本模块 catch-all 紧后一位；位置已对则一个字节不动。
+ipt_foreign_demote && log "链序：外模块跳转已排在本模块 443 规则之后"
 
 if type cover_rules_sync >/dev/null 2>&1; then
   cover_rules_sync force
-  type ghrp_out_sync >/dev/null 2>&1 && ghrp_out_sync
+  type ghrp_out_sync >/dev/null 2>&1 && { ghrp_out_sync || log "ERROR nat 头部块顺序未收口（应为 uid0 → nofrag → catch-all）"; }
   log "iptables: $(cover_rules_status 2>/dev/null)（插在 uid0 放行之后）"
   [ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _t_ru )) "规则对账"
 else
@@ -320,7 +336,7 @@ fi
 # 所以这里要再对账一次（force，跳过上面的快路径）。三族规则的实现只有 lib/cover.sh 一份。
 if type cover_rules_sync >/dev/null 2>&1; then
   cover_rules_sync force
-  type ghrp_out_sync >/dev/null 2>&1 && ghrp_out_sync
+  type ghrp_out_sync >/dev/null 2>&1 && { ghrp_out_sync || log "ERROR nat 头部块顺序未收口（应为 uid0 → nofrag → catch-all）"; }
   log "iptables: 动态项并入后 $(cover_rules_status 2>/dev/null)"
 fi
 

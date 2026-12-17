@@ -116,6 +116,27 @@ svc_pids() { # $1=模块目录
   done
 }
 
+# svc_tops <模块目录> → 只输出**顶层**本模块 service.sh 实例
+# 为什么必须区分层级（v5.7.5 根因）：脚本里的 `$( )`、`| while read` 子壳是 fork 出来的，
+# argv 与主体逐字相同（都是 `sh …/service.sh`），svc_pids 会把它们一并算成"另一个实例"。
+# 实测一次冷启动里 hint 上游构建的候选循环每秒 fork 一对子壳，现场数到 9~14 个
+# "service.sh"，年龄永远 <60s → SVC_BUSY_MAX 启动窗口永不关闭，
+# 任何新启动（deploy 热激活、哨兵重拉、手工热加载）都只能 "让位退出（pid=…）"，
+# 而规则重建只发生在主体里，于是模块长时间停在"进程在、规则不完整"。
+# 判据：父进程也是本模块 service.sh 的，就是子壳，不是"另一个实例"。
+svc_tops() {
+  _st_all=$(svc_pids "$1" 2>/dev/null)
+  [ -n "${_st_all:-}" ] || return 0
+  for _st_p in $_st_all; do
+    _st_pp=$(awk '{print $4}' "/proc/$_st_p/stat" 2>/dev/null)
+    _st_skip=0
+    for _st_q in $_st_all; do
+      [ "$_st_q" = "${_st_pp:-}" ] && { _st_skip=1; break; }
+    done
+    [ "$_st_skip" = "1" ] || echo "$_st_p"
+  done
+}
+
 svc_peer_age() { # $1=pid → 输出存活秒数；进程不存在/取不到输出空
   [ -r "/proc/$1/stat" ] || return 0
   # stat 第 22 字段是 starttime（jiffies），/proc/uptime 第 1 字段是秒

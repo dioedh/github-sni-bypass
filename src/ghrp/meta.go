@@ -134,12 +134,77 @@ func (n v4net) has(ipStr string) bool {
 	return v&n.mask == n.base
 }
 
-// metaLoad 是解析结果：角色网段 + 精确地址 + 全量网段。
+// v6net 是 IPv6 官方段的归属判据。存在的唯一理由：归属门过去只有 v4 段表，
+// v4net.has 对 IPv6 恒返回 false，于是官方 pages 的 v6 边缘
+// （2606:50c0:8000::153 / 8001 / 8002 / 8003）被整族判成“非官方网段”丢弃，
+// github.io 池内只剩一条 v4 位，该位一死整域 502。族别分开判，是这条门的本体。
+type v6net struct {
+	base   [16]byte
+	prefix int
+}
+
+func parseCIDR6(s string) (v6net, bool) {
+	dash := strings.IndexByte(s, '/')
+	if dash <= 0 {
+		return v6net{}, false
+	}
+	ip := net.ParseIP(strings.TrimSpace(s[:dash]))
+	if ip == nil || ip.To4() != nil {
+		return v6net{}, false
+	}
+	bits, err := strconv.Atoi(strings.TrimSpace(s[dash+1:]))
+	if err != nil || bits < 0 || bits > 128 {
+		return v6net{}, false
+	}
+	var n v6net
+	n.prefix = bits
+	copy(n.base[:], ip.To16())
+	for i := 0; i < 16; i++ {
+		rem := bits - i*8
+		switch {
+		case rem >= 8:
+		case rem <= 0:
+			n.base[i] = 0
+		default:
+			n.base[i] &= byte(0xff << (8 - rem))
+		}
+	}
+	return n, true
+}
+
+// has 只判 IPv6：传进来的 v4 地址一律 false，避免 v4 混进 v6 归属。
+func (n v6net) has(ipStr string) bool {
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if ip == nil || ip.To4() != nil {
+		return false
+	}
+	b := ip.To16()
+	for i := 0; i < 16; i++ {
+		rem := n.prefix - i*8
+		switch {
+		case rem >= 8:
+			if b[i] != n.base[i] {
+				return false
+			}
+		case rem <= 0:
+			return true
+		default:
+			m := byte(0xff << (8 - rem))
+			if b[i]&m != n.base[i]&m {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// metaLoad 是解析结果：角色网段 + 精确地址 + 全量网段（v4 / v6 两族各一张）。
 type metaLoad struct {
-	groups  map[string][]v4net
-	exact4  []string // 所有 /32 精确地址（官方声明“服务就在这条地址上”）
-	exact6  []string // 所有 /128 精确地址
-	rawNets []v4net
+	groups   map[string][]v4net
+	exact4   []string // 所有 /32 精确地址（官方声明“服务就在这条地址上”）
+	exact6   []string // 所有 /128 精确地址
+	rawNets  []v4net
+	rawNets6 []v6net
 }
 
 func parseMeta(m *ghMeta) metaLoad {
@@ -151,8 +216,13 @@ func parseMeta(m *ghMeta) metaLoad {
 				continue
 			}
 			if strings.Contains(s, ":") {
+				// v6：既收 /128 精确地址（沿用原语义，只进 exact6），也收大段进 v6 归属表。
+				// 过去这里对大段直接 continue，导致归属门根本没有 v6 依据。
 				if strings.HasSuffix(s, "/128") {
 					res.exact6 = append(res.exact6, strings.TrimSuffix(s, "/128"))
+				}
+				if n6, ok := parseCIDR6(s); ok {
+					res.rawNets6 = append(res.rawNets6, n6)
 				}
 				continue
 			}
@@ -242,20 +312,21 @@ func (p *proxy) ensureMeta(ctx context.Context) {
 		return
 	}
 	load := parseMeta(&m)
-	if len(load.rawNets) == 0 && len(load.exact6) == 0 {
+	if len(load.rawNets) == 0 && len(load.exact6) == 0 && len(load.rawNets6) == 0 {
 		log.Printf("[meta] 网段解析为空，本轮无权威段")
 		return
 	}
 	p.metaMu.Lock()
 	p.metaNets = load.rawNets
+	p.metaNets6 = load.rawNets6
 	p.metaGroups = load.groups
 	p.metaExact4 = load.exact4
 	p.metaExact6 = load.exact6
 	p.metaSrc = src
 	p.metaAt = time.Now()
 	p.metaMu.Unlock()
-	log.Printf("[meta] 权威段就绪（来源=%s）：%d 段 / v4 精确 %d 条 / v6 精确 %d 条（web %d api %d git %d pages %d）",
-		src, len(load.rawNets), len(load.exact4), len(load.exact6),
+	log.Printf("[meta] 权威段就绪（来源=%s）：%d 段 / v4 精确 %d 条 / v6 精确 %d 条 / v6 段 %d 条（web %d api %d git %d pages %d）",
+		src, len(load.rawNets), len(load.exact4), len(load.exact6), len(load.rawNets6),
 		len(load.groups["web"]), len(load.groups["api"]), len(load.groups["git"]), len(load.groups["pages"]))
 }
 
@@ -313,15 +384,32 @@ type errIsNot200 int
 func (e errIsNot200) Error() string { return "meta 返回 HTTP " + strconv.Itoa(int(e)) }
 
 // inGitHub 判定一条 IP 是否落在 GitHub 官方网段内。未加载网段时返回 true（fail-open）。
+// 族别分离（v5.7.2）：v4 查 v4 段表、v6 查 v6 段表。旧实现两张表只有 v4，
+// v6 地址一律判 false，官方 pages 的 2606:50c0:800X::153 整族被丢，github.io 只剩一条 v4 位。
 func (p *proxy) inGitHub(ip string) bool {
+	s := strings.TrimSpace(ip)
+	parsed := net.ParseIP(s)
 	p.metaMu.RLock()
 	nets := p.metaNets
+	nets6 := p.metaNets6
 	p.metaMu.RUnlock()
+	if parsed != nil && parsed.To4() == nil {
+		// v6：没有 v6 权威段时与 v4 同口径 fail-open（无从判断不等于判死）。
+		if len(nets6) == 0 {
+			return true
+		}
+		for _, n := range nets6 {
+			if n.has(s) {
+				return true
+			}
+		}
+		return false
+	}
 	if len(nets) == 0 {
 		return true
 	}
 	for _, n := range nets {
-		if n.has(ip) {
+		if n.has(s) {
 			return true
 		}
 	}

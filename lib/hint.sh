@@ -38,18 +38,21 @@ HINT_POOL_MAX=${HINT_POOL_MAX:-10}
 # objects：本机到 Fastly .133 裸连间歇（一枪 404/2.2s 过、一枪 3s 超时），
 # 双枪都过口径会把这类一枪慢/超时的活口误杀出局，池内只剩不服务对象下载的
 # Azure 段，资产下载回源全灭 → 502/404。弱可用由 ghrp 竞速 + 失败表兜住。
-HINT_WEAK_DOMAINS=${HINT_WEAK_DOMAINS:-gist.github.com release-assets.githubusercontent.com objects.githubusercontent.com}
+HINT_WEAK_DOMAINS=${HINT_WEAK_DOMAINS:-gist.github.com release-assets.githubusercontent.com objects.githubusercontent.com github.githubassets.com}
 
-# 资产回源域（release-assets / objects）：GitHub 把对象下载走 Fastly 承载的
+# 资产回源域（release-assets / objects / githubassets）：GitHub 把对象下载走 Fastly 承载的
 # *.githubusercontent.com 边缘，而 github.com 自己的 Azure AFD 段（20./140.82.）
 # 对这两个 host 只会回 301 → github.com/github-production-release-asset/…，
 # 主站没有这个路径，前台就是 404。2026-12-17 现场：跳转链 302→301→404 全程实测。
-# 所以这两个域要三个专项处置（都只作用于本清单内的域，其余域代码路径不变）：
+# githubassets 同轮并入（v5.7.2）：它不写 hosts，唯一候选源就是本层 DoH，单源只给 1 条
+# （185.199.109.215），该位一死整页静态资源 502/000；它也不认官方 pages 的 v6 /128（实测），
+# 候选必须靠并集铺开，与上面两域同一套处置。
+# 所以这三个域要三个专项处置（都只作用于本清单内的域，其余域代码路径不变）：
 #   ① 解析取两源并集（hint_doh union）：单源只给 2 条，正好都落在死位上；
 #   ② 3xx 跨域跳走一律判坏（hint_tls_once）：杜绝 AFD 假活口 0.3s 抢跑；
 #   ③ 候选排序不抬高自有段（hint_balance noorigin）：否则 Fastly 位被挤出
 #      HINT_POOL_MAX 槽位，连探针机会都没有。
-HINT_ASSET_EDGE_DOMAINS=${HINT_ASSET_EDGE_DOMAINS:-release-assets.githubusercontent.com objects.githubusercontent.com}
+HINT_ASSET_EDGE_DOMAINS=${HINT_ASSET_EDGE_DOMAINS:-release-assets.githubusercontent.com objects.githubusercontent.com github.githubassets.com}
 
 # 候选失败负缓存：本轮探死的「域 × IP」在 NEG_TTL 秒内不再重复打，避免每轮把死节点
 # 重打一遍。键粒度必须是域 + IP（同一 IP 对不同前端可用性不同）；探针一旦成功立刻
@@ -117,7 +120,9 @@ neg_clear() { rm -f "$NEG_DIR/$(neg_key "$1")" 2>/dev/null; }
 # neg_gc：清掉已过期与遗留的负缓存条目（启动时调一次）
 neg_gc() {
   [ -d "$NEG_DIR" ] || return 0
-  find "$NEG_DIR" -type f -mmin +6 -delete 2>/dev/null
+  # v5.7.5：设备实测 toybox 的 find 带 -delete 会把每个被删路径**打印到 stdout**，只丢 stderr 会在启动时
+  # 把负缓存条目名漏到 service.sh 的 stdout（实测 svc.out 出现 /data/adb/ghsni/negcache/github_com_20_6_7_17）。
+  find "$NEG_DIR" -type f -mmin +6 -delete >/dev/null 2>&1
   return 0
 }
 
@@ -144,7 +149,7 @@ doh_src_clear() { rm -f "$DOH_OK_DIR/$(neg_key "$1")" 2>/dev/null; }
 
 doh_gc() {
   [ -d "$DOH_OK_DIR" ] || return 0
-  find "$DOH_OK_DIR" -type f -mmin +15 -delete 2>/dev/null
+  find "$DOH_OK_DIR" -type f -mmin +15 -delete >/dev/null 2>&1
   return 0
 }
 
