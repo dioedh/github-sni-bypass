@@ -32,8 +32,7 @@ RS_OLD_E="# <<< ghsni acc <<<"
 # 照常覆盖这两个 host，流量照样进模块、过 ghrp；只是渲染 hosts 时跳过——不再硬指
 # 127.0.0.1/::1。写入 hosts 会把目的地址抹成回环，逼 ghrp 在自己的候选池里自己选边，
 # 而这正是它唯一选错的环节；不写 hosts 时系统 DNS 取真实边缘，连接带原始目的地址进反代。
-# 清单是 lib/hint.sh 的 HINT_ASSET_EDGE_DOMAINS 的子集：只有系统 DNS 能给真边缘的域才跳过
-# hosts；githubassets 的 DNS 落在 Azure AFD 假活口上，必须写 hosts 交给 ghrp 选边，只进 hint 侧。
+# 清单与 lib/hint.sh 的 HINT_ASSET_EDGE_DOMAINS 保持同一份。
 RS_HOSTS_SKIP=${RS_HOSTS_SKIP:-release-assets.githubusercontent.com objects.githubusercontent.com}
 
 # rs_skip_host：$1 命中跳过清单返回 0。

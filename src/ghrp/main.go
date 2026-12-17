@@ -151,7 +151,6 @@ type proxy struct {
 	// 官方网段（候选的唯一权威真源）：官方优先、镜像兜底、12h 刷新，见 meta.go。
 	metaMu     sync.RWMutex
 	metaNets   []v4net
-	metaNets6  []v6net
 	metaGroups map[string][]v4net
 	metaExact4 []string
 	metaExact6 []string

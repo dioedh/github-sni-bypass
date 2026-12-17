@@ -169,79 +169,43 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
 # `-j <它的链>`（实测是 AE_OUT），链内兜底 `-p tcp -j REDIRECT --to-ports 7892`。
 # 包在 OUTPUT 里根本轮不到我们的规则，就已经被它重定向走了，所以插 OUTPUT 等于没插。
 #
-# v5.7.3（根因）：落点只认 OUTPUT。
-# 旧实现同时往外部模块链（实测 AE_OUT）和 OUTPUT 各插一条同样的 uid2000 规则，理由是
-# 「启动时序不由我们决定」。实测代价是：对方 flush 自己的链就把我们的副本一起抹掉，
-# 我们下一轮再补 —— 两个模块互相改对方的链，日志里那句「抢回链首 / 降到链尾」就是这么刷的。
-# 而「对方占 OUTPUT 第 1 条」这件事，靠我们自己的 -I OUTPUT 锚点插入就已经排在它前面了，
-# 写副本一分收益没有。所以只留 OUTPUT，外部链一个字不碰。
+# 候选落点：外部代理模块的链（存在才用）+ OUTPUT 本身。
+# 两条都插，是因为启动时序不由我们决定：外部模块可能在我们之后才建链、
+# 才把 OUTPUT 第 1 条占成 -j AE_OUT，也可能反过来把我们插的规则一起 flush。
+# 双份 = 谁先谁后都有覆盖，多的那份用 -C 判重，不产生重复。
 ghrp_out_chains() {
+  iptables -t nat -S AE_OUT >/dev/null 2>&1 && echo AE_OUT
   echo OUTPUT
 }
 
-# nat OUTPUT 头部块（uid0 例外 → nofrag 直连例外 → uid2000 catch-all）的唯一收口点。
-#
-# v5.7.3（根因）：旧实现是「catch-all 用 -I 1 强插链首」+「nofrag 用固定下标 _nf_pos=2 插一次」，
-# 两个动作谁先跑决定最终顺序，而没有任何一处校验 nofrag 是否真的在 catch-all 之上。
-# 实测稳态是 uid0 → catch-all → nofrag：185.199/151.101 两族的直连例外对 uid2000 恒不命中
-# （iptables 计数 +0 包可证），该族全部被拖进 ciadpi 分片，release-assets 从 3.9s 变 8.4s，
-# 超 ghrp 上游 deadline → 000 / 502。
-# 现在改成：先删掉本模块在这个头部块里的两类规则，再按目标顺序整体插回，最后就地校验。
-# 顺序不再依赖"谁先跑"，插入点只有一个锚点（redir_anchor = uid0 RETURN 之后）。
-ghsni_head_sync() {
-  _hs_ch=OUTPUT
-  _hs_uid=${GHRP_UID:-2000}
-  _hs_port=${CIPORT:-1081}
-
-  # 1) 清掉本模块在这块里的 nofrag 与 uid2000 catch-all（catch-all 只认本模块端口，不碰别的模块）
-  while iptables -w 2 -t nat -S "$_hs_ch" 2>/dev/null | grep -q -- '--comment ghsni-nofrag'; do
-    _hs_x=$(iptables -w 2 -t nat -S "$_hs_ch" 2>/dev/null | grep -- '--comment ghsni-nofrag' | head -n 1)
-    [ -n "$_hs_x" ] || break
-    set -- $_hs_x; shift
-    iptables -w 2 -t nat -D "$@" 2>/dev/null || break
+# 不分片段放行的「重排」：删干净后按 uid0 之后的位置逐条插回。
+# 为什么必须重排而不是只插一次：模块自己后面还会往链里插段规则（185.199.111.153/32 之类），
+# 那些是 -I 到动态锚点的，会排在 nofrag 之上——实测 raw 依旧被分片打死，
+# 而 iptables -S 里明明看得到 nofrag 两条，极难看出是「位置错了」。
+nofrag_ensure() {
+  [ -n "${RS_NOFRAG_SEG:-}" ] || return 0
+  for _nf_ch in $(ghrp_out_chains); do
+    iptables -t nat -S "$_nf_ch" >/dev/null 2>&1 || continue
+    while iptables -t nat -S "$_nf_ch" 2>/dev/null | grep -q -- '--comment ghsni-nofrag'; do
+      _nf_x=$(iptables -t nat -S "$_nf_ch" 2>/dev/null | grep -- '--comment ghsni-nofrag' | head -n 1)
+      set -- $_nf_x; shift
+      iptables -t nat -D "$@" 2>/dev/null || break
+    done
+    _nf_pos=2
+    for _nf_seg in $RS_NOFRAG_SEG; do
+      case "$_nf_seg" in
+        *.)     _nf_cidr="${_nf_seg}0.0/16" ;;
+        *.*.*)  _nf_cidr="$_nf_seg" ;;
+        *)      continue ;;
+      esac
+      _nf_rule="-p tcp -m tcp -d $_nf_cidr --dport 443 -m comment --comment ghsni-nofrag -j RETURN"
+      if iptables -w 2 -t nat -I "$_nf_ch" "$_nf_pos" $_nf_rule 2>/dev/null; then
+        _nf_pos=$((_nf_pos + 1))
+      fi
+    done
   done
-  while iptables -w 2 -t nat -S "$_hs_ch" 2>/dev/null | grep -- "--uid-owner $_hs_uid " | grep -q -- "--to-ports $_hs_port"; do
-    _hs_x=$(iptables -w 2 -t nat -S "$_hs_ch" 2>/dev/null | grep -- "--uid-owner $_hs_uid " | grep -- "--to-ports $_hs_port" | head -n 1)
-    [ -n "$_hs_x" ] || break
-    set -- $_hs_x; shift
-    iptables -w 2 -t nat -D "$@" 2>/dev/null || break
-  done
-
-  # 2) 锚点之后先插 catch-all，再把 nofrag 各段逆序插到同一锚点
-  #    （同一位置连续插入 = 后插的在上面，逆序插完正好是 nofrag 在前、catch-all 在后）
-  _hs_a=$(redir_anchor 2>/dev/null)
-  case "$_hs_a" in ''|*[!0-9]*) _hs_a=2 ;; esac
-  iptables -w 2 -t nat -I "$_hs_ch" "$_hs_a" \
-    -m owner --uid-owner "$_hs_uid" -p tcp -m tcp ! -d 127.0.0.0/8 --dport 443 \
-    -j REDIRECT --to-ports "$_hs_port" 2>/dev/null
-  _hs_rev=""
-  for _hs_s in ${RS_NOFRAG_SEG:-}; do
-    case "$_hs_s" in
-      *.)     _hs_cidr="${_hs_s}0.0/16" ;;
-      *.*.*)  _hs_cidr="$_hs_s" ;;
-      *)      continue ;;
-    esac
-    _hs_rev="$_hs_cidr $_hs_rev"
-  done
-  for _hs_cidr in $_hs_rev; do
-    iptables -w 2 -t nat -I "$_hs_ch" "$_hs_a" \
-      -p tcp -m tcp -d "$_hs_cidr" --dport 443 -m comment --comment ghsni-nofrag -j RETURN 2>/dev/null
-  done
-
-  # 3) 就地校验：uid0 RETURN 在最上，其次 nofrag，最后 catch-all
-  iptables -t nat -L "$_hs_ch" -n --line-numbers 2>/dev/null | awk -v port="$_hs_port" '
-    $2 == "RETURN" && /owner UID match 0/ && !u { u = $1 }
-    /ghsni-nofrag/ && !n { n = $1 }
-    $2 == "REDIRECT" && /owner UID match 2000/ && !c { c = $1 }
-    END {
-      if (u && n) { if (!(u < n && n < c)) exit 1; exit 0 }
-      if (u && c && !n) { if (!(u < c)) exit 1; exit 0 }
-      exit 0
-    }'
+  return 0
 }
-
-# 兼容旧调用点（hosts-conf.sh 在补完动态 /32 后要求重排头部块）
-nofrag_ensure() { ghsni_head_sync; }
 
 ghrp_out_sync() {
   _go_uid=${GHRP_UID:-2000}
@@ -250,26 +214,27 @@ ghrp_out_sync() {
   # 旧口径没有这条排除，uid 2000 的请求（验收里的 su 2000 curl 就是）会先进 ciadpi，
   # 再由 ciadpi 以 root 身份回拨 127.0.0.1:443 —— 白绕一圈，实测那一段会随机丢 10s
   # （tls=10.013s，而 ghrp 侧握手只有 2–7ms，慢点日志一条都没有，正是被中间这一跳吞掉的）。
+  _go_rule="-m owner --uid-owner $_go_uid -p tcp -m tcp ! -d 127.0.0.0/8 --dport 443 -j REDIRECT --to-ports $_go_port"
   for _go_ch in $(ghrp_out_chains); do
-    # v5.7.3：删与插都交给 ghsni_head_sync 统一按「uid0 → nofrag → catch-all」重建，
-    # 这里只负责把该链上的旧副本清干净（旧版固定插第 1 位的写法会把 nofrag 压在下面）。
-    while iptables -w 2 -t nat -S "$_go_ch" 2>/dev/null | grep -- "--uid-owner $_go_uid " | grep -q -- "--to-ports $_go_port"; do
-      _go_old=$(iptables -w 2 -t nat -S "$_go_ch" 2>/dev/null | grep -- "--uid-owner $_go_uid " | grep -- "--to-ports $_go_port" | head -n 1)
+    # 不能靠 -C 判「已存在就跳过」：-C 只看这条规则在不在，不看在第几位、也不看是否有重复。
+    # 实测 OUTPUT 里旧条（无回环排除）留在第 1 位、新条插到第 5 位，uid2000 的回环请求仍先命中旧条，
+    # 等于改了没改。口径改成：先删光本链上所有同 uid 的条，再只插一条到链首。
+    while iptables -w 2 -t nat -S "$_go_ch" 2>/dev/null | grep -q -- "--uid-owner $_go_uid "; do
+      _go_old=$(iptables -w 2 -t nat -S "$_go_ch" 2>/dev/null | grep -- "--uid-owner $_go_uid " | head -n 1)
       [ -n "$_go_old" ] || break
       set -- $_go_old; shift
       iptables -w 2 -t nat -D "$@" 2>/dev/null || break
     done
+    iptables -w 2 -t nat -I "$_go_ch" 1 $_go_rule 2>/dev/null
   done
-  # catch-all 之上必须有不分片段条，且顺序每次重建后都校验（见 ghsni_head_sync 注释）。
-  ghsni_head_sync
-  return $?
+  # catch-all 之上必须有「不分片段」条，且每次对齐都要重排（见 nofrag_ensure 注释）。
+  nofrag_ensure
+  return 0
 }
 
-# 清理：过一遍 OUTPUT 与旧版写过的外部链（AE_OUT），把本模块的副本与不分片段规则清干净。
-# v5.7.3：删 uid 规则必须带 --to-ports 本模块端口，否则会把对方模块自己的 uid2000 兜底条一起删掉。
+# 清理：两条链都过一遍，反代 uid 的规则与不分片段规则一条不留。
 ghrp_out_purge() {
   _gp_uid=${GHRP_UID:-2000}
-  _gp_port=${CIPORT:-1081}
   for _gp_ch in AE_OUT OUTPUT; do
     iptables -t nat -S "$_gp_ch" >/dev/null 2>&1 || continue
     while iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -q -- "--comment ghsni-nofrag"; do
@@ -277,8 +242,8 @@ ghrp_out_purge() {
       set -- $_gp_x; shift
       iptables -w 2 -t nat -D "$@" 2>/dev/null || break
     done
-    while iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -- "--uid-owner $_gp_uid " | grep -q -- "--to-ports $_gp_port"; do
-      _gp_x=$(iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -- "--uid-owner $_gp_uid " | grep -- "--to-ports $_gp_port" | head -n 1)
+    while iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -q -- "--uid-owner $_gp_uid "; do
+      _gp_x=$(iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -- "--uid-owner $_gp_uid " | head -n 1)
       set -- $_gp_x; shift
       iptables -w 2 -t nat -D "$@" 2>/dev/null || break
     done

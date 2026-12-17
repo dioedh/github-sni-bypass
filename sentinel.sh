@@ -165,16 +165,11 @@ prio_guard() {
     # v3.0.5：改为调用公共实现（清光再插一条，带锁），不再自带一份删不掉的旧规格。
     ipt_uid0_sync && log "优先级：uid 0 例外已重建为带 DNS(53) 放行的版本（原 ${_un:-0} 条）"
   fi
-  # v5.7.5（根因）：判据原本取「OUTPUT 里第一条含 --dport 443 的规则」，而 v5.7.3 起
-  # nofrag 直连例外（`-d 185.199.0.0/16 ... -j RETURN`）就排在 catch-all 之上，也带 --dport 443，
-  # 于是每轮都误判「443 被别的模块插队」，把 catch-all 删了重插 —— 自己造出每轮抖动
-  # （实测日志 21:18:48「优先级：本模块 443 规则被别的模块插队…重新插回链首」）。
-  # 要判的是「谁先拿到 443 的流量」，只有 REDIRECT 才算接管，RETURN 是本模块自己的放行例外。
-  _r443=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -- '-j REDIRECT' | grep -m1 .)
+  _r443=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -m1 -- '--dport 443')
   # 外模块整条跳转压在链首时，443 规则条数一切正常、顺序却是死的：每轮都要把它降下去。
   ipt_order_guard
   case "$?" in
-    1) log "优先级：外部跳转已排到本模块 443 规则之后" ;;
+    1) log "优先级：外部跳转压在本模块规则之上，已降到链尾" ;;
   esac
   [ -z "$_r443" ] && return 0
   case "$_r443" in
