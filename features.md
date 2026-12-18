@@ -10,7 +10,7 @@
 | 监听1081 | verify | 分片代理端口可连 |
 | 规则条数 | verify | 443 重定向规则已铺开 |
 | 落地层 | verify | 受管域在 `hosts` 逐条指到本机回环，v4 `127.0.0.1` 与 v6 `::1` 两条都写；反代未双栈在线时**先等就绪（`RS_LIVE_WAIT`）**，等不到就不落地，渲染出空表也拒绝落地——空表接管等于受管域一条都不经反代 |
-| 全域连通 | verify | 受管清单 35 域逐条走 hosts 反代路径实测（uid 2000）；资源域 404/301/302 算正常，主域必须 2xx/3xx。含页面内资源域（camo/user-images/private-user-images/raw.github.com/render/media/viewscreen）与 usercontent 族（cloud/desktop/favicons/avatars0-5） |
+| 全域连通 | verify | 受管清单 36 域逐条走 hosts 反代路径实测（uid 2000）；资源域 404/301/302 算正常，主域必须 2xx/3xx。含页面内资源域（camo/user-images/private-user-images/raw.github.com/render/media/viewscreen）与 usercontent 族（cloud/desktop/favicons/avatars0-5） |
 | 在役地址守卫 | manual | 哨兵定时巡检主路径进程与规则：缺失即按节流重建，内存跑飞（VmRSS 超限）也重建；主路径不在时不摘规则回纯直连，只等待下一轮重建 |
 | 开机拉起 | lifecycle | `service.sh` 写 `run/svc.start` / `run/svc.end` |
 | 哨兵单实例 | lifecycle | 同名进程按 PID 选主，重复启动会自己退出 |

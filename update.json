@@ -2,8 +2,8 @@
   "version": "v5.7.9",
   "versionCode": 340,
   "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v5.7.9/github-sni-bypass-v5.7.9.zip",
-  "sha256": "479119e4c8c3fd87946cc2f547c730ccd81ba868f9de98cbbc51bd5eb128c2bc",
-  "zipSize": 4178745,
+  "sha256": "e0213d1372229543a97bee8990575ffa748a3ad104cfc953997ea3678b5c6529",
+  "zipSize": 4178859,
   "changelog": "候选池改为每域 4 条、实测并发令牌桶 33；某域池空立刻只补该域；CA 的 DER 自动派生，修掉火狐被反复结束。",
   "changelogFull": "v5.7.9（340）：①hint_build 支持按域子集重建，hint_refresh 可只刷指定域；②config 调为 HINT_CAND_MAX=4、HINT_POOL_TOKENS=33、HINT_DOM_PARA=8；③哨兵巡检发现死域时只对该域即时补位（300s 节流），凑够 4 条即停，不等 2 小时周期；④新增 ff_ca_ensure_der，ca.der 缺失时从 ca.crt 派生，修掉 ff_ca_audit 期望值为空导致每轮判缺项、每轮重写指纹戳、正在跑的火狐被反复结束；⑤ff_trust 增加 _fct_ok，证书确实就位才允许结束火狐进程。"
 }
