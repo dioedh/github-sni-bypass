@@ -27,9 +27,6 @@ META_TO=${ST_META_TO:-20}
 META_URL=${ST_META_URL:-https://api.github.com/meta}
 META_SEG_KEYS=${ST_META_SEG_KEYS:-web api git pages}
 META6_KEYS=${ST_META6_KEYS:-web api git pages copilot}
-META_DOH=${ST_META_DOH:-doh.pub dns.alidns.com}      # 上游 DoH：腾讯优先，阿里兜底
-META_DOH_TO=${ST_META_DOH_TO:-5}
-META_ASN_URL=${ST_META_ASN_URL:-https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS36459}
 META_COOL=${ST_META_COOL:-1800}                      # /meta 失败后的冷却，避免每轮白等 10 秒
 META_MAX=${ST_META_MAX:-300}                         # 上限，防御性
 META6_MAX=${ST_META6_MAX:-40}
@@ -57,35 +54,8 @@ meta_segments6() {
   grep -E '^[0-9a-f]+(:[0-9a-f]*)+/[0-9]{1,3}$' "$META6_FILE" 2>/dev/null | sort -u
 }
 
-# ---- DoH 解析：给 /meta 打通官方通道用 -------------------------------------
-# meta_doh <域名> <A|AAAA> → 一行一个 IP。
-# doh.pub（腾讯）的 type 用字符串，阿里/360 的 JSON 接口用数字（1=A, 28=AAAA）。
-meta_doh() {
-  _md_t=${2:-A}
-  case "$_md_t" in AAAA) _md_q=28 ;; *) _md_t=A; _md_q=1 ;; esac
-  for _md_s in $META_DOH; do
-    case "$_md_s" in
-      doh.pub) _md_url="https://doh.pub/dns-query?name=$1&type=$_md_t" ;;
-      *)       _md_url="https://$_md_s/resolve?name=$1&type=$_md_q" ;;
-    esac
-    _md_o=$(curl -s -m "$META_DOH_TO" -H "accept: application/dns-json" "$_md_url" 2>/dev/null)
-    [ -n "$_md_o" ] || continue
-    if [ "$_md_t" = AAAA ]; then
-      _md_l=$(printf '%s\n' "$_md_o" | tr ',' '\n' \
-        | sed -n 's/.*"data":"\([0-9a-fA-F][0-9a-fA-F:]*\)".*/\1/p')
-      # 过滤 Teredo / 回环这类无效值（gist 实测会返回 2001::1）
-      _md_l=$(printf '%s\n' "$_md_l" | grep -vE '^(2001::|::1|0000:)' )
-    else
-      _md_l=$(printf '%s\n' "$_md_o" | tr ',' '\n' \
-        | sed -n 's/.*"data":"\([0-9][0-9.]*\)".*/\1/p')
-    fi
-    [ -n "$_md_l" ] && { printf '%s\n' "$_md_l"; return 0; }
-  done
-  return 1
-}
-
-# ---- 抓取层：两个通道写同一个 META_RAW，解析层与通道无关 -----------------
-# 通道一：直连。模块会把受管域写进 /system/etc/hosts 指向本机回环（v4 127.0.0.1 / v6 ::1），
+# ---- 抓取层：写 META_RAW，解析层与来源无关 --------------------------------
+# 模块会把受管域写进 /system/etc/hosts 指向本机回环（v4 127.0.0.1 / v6 ::1），
 # 于是 curl 打 api.github.com 时先被 hosts 劫回本机 ghrp；这条路本身也可能 502。
 meta_fetch_raw() {
   _mf_t="$META_RAW.$$"
@@ -95,27 +65,6 @@ meta_fetch_raw() {
   grep -q '"web":\[' "$_mf_t" 2>/dev/null || { rm -f "$_mf_t" 2>/dev/null; return 1; }
   mv -f "$_mf_t" "$META_RAW" 2>/dev/null || return 1
   return 0
-}
-
-# 通道二：官方路堵死时，用上游 DoH 直接问出 api.github.com 的真 IP，
-# 再 --resolve 强制连这个 IP 抓同一份 /meta。
-# 这一步同时绕开两件事：① 公共 DNS 被污染/不可用；② 模块自己写的 hosts 劫持。
-meta_fetch_doh() {
-  _mv_t="$META_RAW.$$"
-  # v4 先来：绝大多数网络 v4 更通
-  for _mv_ip in $(meta_doh api.github.com A | head -n 2); do
-    curl -fsS -m "$META_TO" -A "github-sni-bypass/meta" \
-      --resolve "api.github.com:443:$_mv_ip" "$META_URL" -o "$_mv_t" 2>/dev/null || continue
-    grep -q '"web":\[' "$_mv_t" 2>/dev/null && { mv -f "$_mv_t" "$META_RAW"; return 0; }
-  done
-  # v4 全堵：再试 v6 通道（本机 v6 是原生直出，不经规则）
-  for _mv_ip in $(meta_doh api.github.com AAAA | head -n 2); do
-    curl -fsS -m "$META_TO" -A "github-sni-bypass/meta" \
-      --resolve "api.github.com:443:[$_mv_ip]" "$META_URL" -o "$_mv_t" 2>/dev/null || continue
-    grep -q '"web":\[' "$_mv_t" 2>/dev/null && { mv -f "$_mv_t" "$META_RAW"; return 0; }
-  done
-  rm -f "$_mv_t" 2>/dev/null
-  return 1
 }
 
 # ---- 解析层：从 META_RAW 一次解析出 v4 与 v6 -----------------------------
@@ -153,22 +102,7 @@ meta_parse6() {
   printf '%s\n' "$_p6o"
 }
 
-# 来源二：RIPE Stat 的 AS36459（GitHub 自有 ASN）广播前缀。
-# 只取掩码 <= 24 的聚合段，把随附的 /24 子段丢掉，避免规则条数翻几倍。
-meta_try_ripe() {
-  _f="$META_DIR/.ripe.$$"
-  curl -fsS -m "$META_TO" "$META_ASN_URL" -o "$_f" 2>/dev/null || {
-    rm -f "$_f" 2>/dev/null; return 1; }
-  _l=$(grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}' "$_f" 2>/dev/null \
-        | awk -F/ '$2 <= 24' | sort -u)
-  rm -f "$_f" 2>/dev/null
-  _n=$(printf '%s\n' "$_l" | grep -c .)
-  [ "${_n:-0}" -ge 8 ] || return 1
-  printf '%s\n' "$_l"
-  return 0
-}
-
-# 来源三：本地派生，不联网。
+# 来源二：本地派生，不联网。
 # 把「已经在用的 GitHub IP」折算成 /24：这些 IP 本身就是模块正在接管 / 回源的地址，
 # 覆盖它们的整段邻居比逐条 /32 更有效，且不需要任何外部服务。
 # 纯反代后 hosts 只指回环（v4 127.0.0.1 / v6 ::1），真实 IP 只能从上游候选 hint-all / seed 与动态规则里取。
@@ -248,14 +182,10 @@ meta_refresh() {
   _dm=$(meta_derive)
   _src=
   if [ "$_now" -eq 0 ] || [ $((_now - _ft)) -ge "$META_COOL" ]; then
-    # ① 直连；② 直连堵死就用腾讯 DoH 打通（--resolve 打真 IP，绕开 hosts 劫持）
+    # 只走直连一条路：官方 /meta 抓不到就是抓不到，不再用第三方 DoH 打通
     _o4=
     if meta_fetch_raw; then
       _src=meta
-      _o4=$(meta_parse4) && [ -n "$_o4" ] || _src=
-    fi
-    if [ -z "$_src" ] && meta_fetch_doh; then
-      _src=doh
       _o4=$(meta_parse4) && [ -n "$_o4" ] || _src=
     fi
     if [ -n "$_src" ]; then
@@ -273,16 +203,7 @@ meta_refresh() {
     [ "$_now" -gt 0 ] && echo "$_now" > "$META_FAIL" 2>/dev/null
   fi
 
-  # 二、RIPE ASN 前缀
-  if _out=$(meta_try_ripe) && [ -n "$_out" ]; then
-    { printf '%s\n' "$_out"; printf '%s\n' "$_dm"; } | meta_store
-    date +%s > "$META_STAMP" 2>/dev/null
-    echo ripe > "$META_SRC_FILE" 2>/dev/null
-    META_SRC=ripe
-    return 0
-  fi
-
-  # 三、本地派生
+  # 二、本地派生（不再有 RIPE ASN 备用源）
   if [ -n "$_dm" ]; then
     printf '%s\n' "$_dm" | meta_store
     date +%s > "$META_STAMP" 2>/dev/null

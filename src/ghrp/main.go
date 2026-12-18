@@ -5,7 +5,7 @@
 // 与 Windows 蓝本的两处差异（均由现役进程实测口径定死，不许改动语义）：
 //   1) -uid 不再忽略：root 拉起后在 loadCA 之后、监听之前 Setgroups→Setgid→Setuid，
 //      与现役进程 Uid/Gid=2000、CapEff=0 一致；
-//   2) 内置兜底表从写死 5 域改为 11 域「段族 × 末位族」运行期展开，不写死单个 IP。
+//   2) 地址面没有任何写死的域/IP 表：候选只来自官方 meta 精确地址与运行期解析。
 package main
 
 import (
@@ -151,11 +151,15 @@ type proxy struct {
 	// 官方网段（候选的唯一权威真源）：官方优先、镜像兜底、12h 刷新，见 meta.go。
 	metaMu     sync.RWMutex
 	metaNets   []v4net
+	metaNets6  []*net.IPNet // v6 官方段：归属判据按族比对，v6 不能拿 v4 段去判
 	metaGroups map[string][]v4net
 	metaExact4 []string
 	metaExact6 []string
-	metaSrc    string
-	metaAt     time.Time
+	// metaDomains 是官方 domains 段：服务名 → 承载的域名/通配符。
+	// 部分域官方只声明「由哪个服务承载」，地址在服务组里；这一跳必须运行时反查。
+	metaDomains map[string][]string
+	metaSrc     string
+	metaAt      time.Time
 }
 
 // edgeState 是「某个域 × 某条边缘 IP」的实测状态，键为 host|ip（见 proxy.edges 注释）。
@@ -228,12 +232,12 @@ edgeVerifyTo = 2 * time.Second
 	fastMaxMs = 1200
 )
 
-// ---------- 内置兜底：段族 × 末位族 ----------
+// ---------- 候选来源：官方精确地址 + 运行期解析 ----------
 //
 // hosts 把受管域全指向 127.0.0.1，系统解析拿不到真实地址，二进制自身必须有一份兜底。
-// 候选生成（纯动态，v5.7.0）：官方 /32 与 /128 精确地址 + 官方大段 × 实测学习末位
-// coreNets/azFam 与逐域 case）是“经验值表”，只有人跟着现场改才不失效，与“一劳永逸”
-// 相反。地址面完全由官方 meta（12h、官方优先）与 shell 实时 DoH 解析驱动。
+// 候选生成（纯动态，v5.7.0）：官方 /32 与 /128 精确地址 + 官方大段交给 shell 侧实时解析。
+// 不再有 coreNets/azFam 这类“经验值表”，也没有任何跨轮累积的末位经验表：那类表只有人跟着现场改才不失效，
+// 与“一劳永逸”相反。地址面完全由官方 meta（12h、官方优先）与 shell 实时解析驱动。
 func (p *proxy) candidates(host string) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -247,7 +251,7 @@ func (p *proxy) candidates(host string) []string {
 		}
 	}
 
-	// ② 官方权威段：精确地址 + 大段×学习末位（过滤不制造空池，见 filterGitHub）。
+	// ② 官方权威段：只取官方精确地址；官方只给大段的族不造地址（过滤不制造空池，见 filterGitHub）。
 	add(p.filterGitHub(p.candidatesMeta(host)))
 	return out
 }
@@ -290,18 +294,38 @@ func main() {
 	frontMap = parseFront(*ffront)
 	socksAdr = strings.TrimSpace(*fsocks)
 
-	// 自检口：把受管域的兜底展开结果原样打印出来，用于核对「段族 × 末位族」有没有落进二进制。
+	// 自检口：把受管域的权威候选表打印出来，用于核对「族 × 段」有没有落进二进制。
 	// 判据要求可自证（§14），所以不靠 strings 猜，直接问进程。
+	//
+	// 输出是两段式，不是「每域一行各抄一份」：
+	//   F\t<族>\t<该族地址，逗号分隔>     族只写一次
+	//   D\t<域>\t<族>                    域只写归属
+	// 旧格式 35 个域写了 264 个 (域,IP) 对、去重只有 24 个地址，同一份地址抄了 11 遍；
+	// 抄的时候还按语法定角色，把 pages 的 .153 灌进内容域，整族 502。
 	if *showTable {
 		// 否则打印出来的是“还没起床”的空表，自证会失真。
 		tp := &proxy{}
 		tp.ensureMeta(context.Background())
+		famIP := map[string][]string{}
+		var famOrder []string
 		for _, h := range managedDomains {
-			ips := tp.candidates(h)
-			fmt.Printf("%s\t%d\t%s\n", h, len(ips), strings.Join(ips, ","))
+			f := metaFamily(h)
+			if _, ok := famIP[f]; !ok {
+				// 同族共用一份候选：拿族里第一个域算一次即可，后面同族域不再重复算。
+				famIP[f] = tp.candidates(h)
+				famOrder = append(famOrder, f)
+			}
+		}
+		for _, f := range famOrder {
+			fmt.Printf("F\t%s\t%s\n", f, strings.Join(famIP[f], ","))
+		}
+		for _, h := range managedDomains {
+			fmt.Printf("D\t%s\t%s\n", h, metaFamily(h))
 		}
 		return
 	}
+
+	
 
 	if *logFile != "" {
 		if err := os.MkdirAll(filepath.Dir(*logFile), 0o755); err == nil {
@@ -724,20 +748,33 @@ func (p *proxy) leafFor(sni string) (*tls.Certificate, error) {
 // 一旦扫过（含扫完整族但全不可用），就只返回表里的结果，空即空，由 dialUpstream 秒级失败
 // 并唤醒后台补扫——不许把 36 条盲试重新算进浏览器等待时间。
 func (p *proxy) resolve(host string) []string {
-	// 资源族（Fastly 承载的 19 个 usercontent/githubassets 域）同样走「查表」，
-	// 但它的表由一条**专门的判据**探出来（见 scanner.go probeHTTPS 的 isFastlyFamily 分支）：
-	// 只把「连不上」和「回 Pages 没有这个站点」判死，任何状态码都算活——因为这一族
-	// 的根路径本来就可能回 400/404/500，拿状态码判死会把整表扫空。
-	// 为什么不能「什么都不探、纯直连」：Fastly 的 v6 边缘会抖（实测同一 IP 十分钟前
-	// 200/0.55s、随后 000/8s），不探就不知道这一刻哪条活，首撞吃满 TCP_TO×两波＝5~8s。
-	if ips := p.scan.fastList(host, 3); len(ips) > 0 {
-		return ips
+	// 候选面按「降级不剔除」给：先放扫描表本轮验活的（前排），再把池子里其余候选接在后面。
+	// 旧实现只给 fastList 的 3 条活位，判死的地址连候选都进不去——于是
+	// ①「越早判死越沉底」的排序无从生效；②池子越用越小（现场日志 `全部候选失败（1 个）`）；
+	// ③地址后来恢复了也没有机会被重测回前排。垫后的地址只会在前排全失败时被试到，
+	// 总数封顶到一轮竞速能试完的量（raceN × raceWaves），不会退化成「现场盲试全族」。
+	live := p.scan.fastList(host, 3)
+	pool := p.poolFor(host)
+	seen := make(map[string]bool, len(live)+len(pool))
+	out := make([]string, 0, len(live)+len(pool))
+	add := func(ip string) {
+		ip = strings.TrimSpace(ip)
+		if ip == "" || seen[ip] {
+			return
+		}
+		seen[ip] = true
+		out = append(out, ip)
 	}
-	// 表里没有可用条目时，先由 fastList 交「上轮已验活」；这里再兜一层模板池，
-	// 只为了让「表空」不至于变成秒回 502 的全站黑屏——FastGithub 遇到表空是 DNS 失败
-	// 由上层的下一次查询重来，我们的 hosts 钉死 127.0.0.1 没有这个上层，只能自己给一条
-	// 有界尝试（竞速两波封顶）。真正的主力仍然是上面的表。
-	return p.poolFor(host)
+	for _, ip := range live {
+		add(ip)
+	}
+	for _, ip := range pool {
+		add(ip)
+	}
+	if lim := raceN * raceWaves; len(out) > lim {
+		out = out[:lim]
+	}
+	return out
 }
 
 // poolFor 是候选池的唯一来源：hint 本轮实测 > 内置段族 > seed > 系统解析。
@@ -1250,6 +1287,7 @@ func (p *proxy) rankEdges(host string, ips []string) []string {
 	p.edgeMu.Lock()
 	ms := make(map[string]int64, len(ips))
 	dead := make(map[string]bool, len(ips))
+	deadAt := make(map[string]time.Time, len(ips))
 	for _, ip := range ips {
 		st, ok := p.edges[edgeKey(host, ip)]
 		if !ok || st == nil {
@@ -1260,6 +1298,7 @@ func (p *proxy) rankEdges(host string, ips []string) []string {
 		}
 		if !st.deadAt.IsZero() && now.Sub(st.deadAt) < ipFailTTL {
 			dead[ip] = true
+			deadAt[ip] = st.deadAt
 		}
 	}
 	p.edgeMu.Unlock()
@@ -1270,28 +1309,35 @@ func (p *proxy) rankEdges(host string, ips []string) []string {
 		n++
 	}
 	if n < 2 {
-		return sortByMs(append([]string{}, ips...), ms, dead)
+		return sortByMs(append([]string{}, ips...), ms, dead, deadAt)
 	}
-	head := sortByMs(append([]string{}, ips[:n]...), ms, dead)
-	return append(head, sortByMs(append([]string{}, ips[n:]...), ms, dead)...)
+	head := sortByMs(append([]string{}, ips[:n]...), ms, dead, deadAt)
+	return append(head, sortByMs(append([]string{}, ips[n:]...), ms, dead, deadAt)...)
 }
 
-// sortByMs 层内排序：有该域实测耗时的按升序在前，无实测的保持原序在后；
-// 判死期内的剔除，但整段都被剔空时退回整段——判死可能是父请求被取消造成的误判
-// （实测一次页面切换的取消就能把整族边缘同时记坏），宁可多试一条，
-// 也不能让整个域落到「无候选可用」。
-func sortByMs(ips []string, ms map[string]int64, dead map[string]bool) []string {
+// sortByMs 层内排序：**降级不剔除**。
+//
+//	① 活的在前，按该 (域,IP) 实测耗时升序——又快又稳的排最前；
+//	② 死的排在最后，且「越早判死的越沉底」：判死时刻由近到远排（刚判死的紧跟活的后面，
+//	   最早判死的排末尾），因为它们最可能在更长时间里都不可用。
+//
+// 旧实现把判死项整段剔出候选（`if !dead[ip]`），池子越用越小——现场日志
+// `上游 raw.githubusercontent.com 全部候选失败（1 个）` 就是池被削到 1 条的结果；
+// 而且被剔掉的地址即使后来恢复，也再也没有机会被重测回到前排。
+// 每次取用都重排一次，所以「轮换后活的自己上前、死的自己沉底」是自动发生的，
+// 不需要额外的恢复流程。
+func sortByMs(ips []string, ms map[string]int64, dead map[string]bool, deadAt map[string]time.Time) []string {
 	if len(ips) < 2 {
 		return ips
 	}
 	alive := make([]string, 0, len(ips))
+	bad := make([]string, 0, len(ips))
 	for _, ip := range ips {
-		if !dead[ip] {
+		if dead[ip] {
+			bad = append(bad, ip)
+		} else {
 			alive = append(alive, ip)
 		}
-	}
-	if len(alive) == 0 {
-		alive = ips
 	}
 	sort.SliceStable(alive, func(i, j int) bool {
 		mi, oi := ms[alive[i]]
@@ -1304,7 +1350,15 @@ func sortByMs(ips []string, ms map[string]int64, dead map[string]bool) []string 
 		}
 		return false
 	})
-	return alive
+	// 死的按判死时刻倒序：最近判死的排在死组最前，最早判死的沉到最末。
+	sort.SliceStable(bad, func(i, j int) bool {
+		ti, tj := deadAt[bad[i]], deadAt[bad[j]]
+		if ti.Equal(tj) {
+			return false
+		}
+		return ti.After(tj)
+	})
+	return append(alive, bad...)
 }
 
 // raceWavesFor 按候选条数派生波次数，封顶 raceWaves。

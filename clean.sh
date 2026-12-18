@@ -55,15 +55,15 @@ for p in $(pgrep -f "sentinel" 2>/dev/null); do
   log "哨兵残留已清理 pid=$p"
 done
 
-# 1b. 停火狐看护（lib/ffwatch.sh）。它只按 5 秒轮询等火狐退出，不占端口，
-#     但停服后留着就是空转；目录锁随下面整目录删除一起消失，进程必须自己杀掉。
+# 1b. 火狐看护已并入哨兵 tick（v5.7.2 返工，lib/ffwatch.sh 已删除），这里不再单杀。
+#     仅清历史残留：老版本装过的机子上可能还有 ffwatch.sh 进程在空转。
 for p in $(pgrep -f "lib/ffwatch.sh" 2>/dev/null); do
   case "$(cargs "$p")" in
     *"/data/adb/modules/github-sni-bypass/lib/ffwatch.sh"*) ;;
     *) continue ;;
   esac
   kill "$p" 2>/dev/null
-  log "火狐看护已停止 pid=$p"
+  log "历史火狐看护残留已清理 pid=$p"
 done
 
 # 1c. 停启动预热（lib/warmup.sh）。一次性壳，正常 ≤90s 自己退；被强杀留下时按 argv 收。

@@ -16,10 +16,10 @@
 #   给上游，ghrp 回落 -seed；seed 由 seed_get 从本轮存活候选 + meta 自有段动态
 #   派生，配置里不写死地址。
 #   v4.8.9 起再加两条口径（都不是估出来的，是链路事实）：
-#     ① 候选必须与本机实际出站链路一致才进池。v4 出站被 nat REDIRECT 送进 ciadpi
-#        分片，v6 出站只有在内核有 ip6tables nat 表时才能同样进分片；没有该表的机器
-#        上 v6 是裸连，SNI 抽样下必「此刻探通、几秒后超时」，不能当主候选（见
-#        hint_v6_managed 的判据注释）。
+#     ① 候选与本机实际出站链路是否一致，交给本轮实测判：v4 出站被 nat REDIRECT 送进
+#        ciadpi 分片，v6 出站是裸连；裸连能不能用不靠猜——由证书自证 + 双枪稳定性淘汰，
+#        不再按「内核有无 ip6tables nat 表」把 v6 整族排除（2026-12-18 实测 v6 裸连可用：
+#        2606:50c0:8000::153 → 200/0.66s、8001::153 → 200/2.97s）。
 #     ② 单枪通过不算稳。同一候选同轮连测两枪（hint_score 内部两次完整 TLS 复核），
 #        两枪都过才写 score；只过一枪的正是「池里记它通、ghrp 取用时已死」的来源。
 
@@ -45,7 +45,7 @@ HINT_WEAK_DOMAINS=${HINT_WEAK_DOMAINS:-gist.github.com release-assets.githubuser
 # 对这两个 host 只会回 301 → github.com/github-production-release-asset/…，
 # 主站没有这个路径，前台就是 404。2026-12-17 现场：跳转链 302→301→404 全程实测。
 # 所以这两个域要三个专项处置（都只作用于本清单内的域，其余域代码路径不变）：
-#   ① 解析取两源并集（hint_doh union）：单源只给 2 条，正好都落在死位上；
+#   ① 解析取系统 DNS 的完整应答（hint_sysdns）：一次问全，不再做多源交集；
 #   ② 3xx 跨域跳走一律判坏（hint_tls_once）：杜绝 AFD 假活口 0.3s 抢跑；
 #   ③ 候选排序不抬高自有段（hint_balance noorigin）：否则 Fastly 位被挤出
 #      HINT_POOL_MAX 槽位，连探针机会都没有。
@@ -57,10 +57,10 @@ HINT_ASSET_EDGE_DOMAINS=${HINT_ASSET_EDGE_DOMAINS:-release-assets.githubusercont
 NEG_DIR=${NEG_DIR:-${STATE_DIR:-/data/adb/ghsni}/negcache}
 NEG_TTL=${NEG_TTL:-60}
 
-# DoH 源可用性缓存：某源连不通（curl 非 0 退出）就记一笔，DOH_OK_TTL 内不再问它，
-# 避免每域每轮都白等一次 3s 超时。对应 FastGithub 的 IsDnsAvailableAsync 5 分钟状态缓存。
-DOH_OK_DIR=${DOH_OK_DIR:-${STATE_DIR:-/data/adb/ghsni}/dohstate}
-DOH_OK_TTL=${DOH_OK_TTL:-300}
+# 系统 DNS 服务器清单缓存：每次解析前按「当前默认出口网卡」重新取一次 DNS 服务器，
+# 网卡一换（WiFi ↔ 蜂窝）立刻失效重读，做到动态跟随系统 DNS，不写死任何解析服务器。
+SYSDNS_TTL=${SYSDNS_TTL:-60}
+SYSDNS_SRV_FILE=${SYSDNS_SRV_FILE:-${STATE_DIR:-/data/adb/ghsni}/sysdns.srv}
 
 # 缓存周期跟随解析记录的 TTL：取本轮 DoH 应答里的最小 TTL，夹在 TTL_MIN..TTL_MAX。
 # 对应 FastGithub 的 minTimeToLive 30s / maxTimeToLive 10min。
@@ -69,10 +69,6 @@ TTL_MAX=${TTL_MAX:-600}
 
 # TCP 预筛超时（秒）：80 端口纯 TCP 连接计时，只判「连得上」，不做 TLS。
 TCP_TO=${TCP_TO:-3}
-
-# 每域 v6 候选上限：v4 至少 1 条（有可用 v4 时），v6 最多 2 条。
-# 目的与 FastGithub 一致——候选里必须有两种族别，一种链路塌了还有另一种可换。
-HINT_V6_MAX=${HINT_V6_MAX:-2}
 
 # gh_ip_ok 是「可信前缀族」的唯一实现（hosts-conf.sh 不再重复定义）。
 # 判据只有一条：落在 GH_TRUST 前缀族内（固定基线 + meta/RIPE 公告段）。
@@ -121,30 +117,53 @@ neg_gc() {
   return 0
 }
 
-# ---- DoH 源可用性缓存 ----
-# doh_src_ok <源> → 0 可用（含从未记录）；1 在冷却期内已知不可用
-doh_src_ok() {
-  [ -n "$1" ] || return 1
-  _ds_f="$DOH_OK_DIR/$(neg_key "$1")"
-  [ -f "$_ds_f" ] || return 0
-  _ds_t=$(cat "$_ds_f" 2>/dev/null)
-  case "$_ds_t" in ''|*[!0-9]*) return 0 ;; esac
-  _ds_now=$(date +%s 2>/dev/null); case "$_ds_now" in ''|*[!0-9]*) _ds_now=0 ;; esac
-  [ $((_ds_now - _ds_t)) -lt "${DOH_OK_TTL:-300}" ] && return 1
-  return 0
+# ---- 系统 DNS 服务器（动态跟随）----
+# sysdns_servers → 一行一个当前正在使用的 DNS 服务器地址。
+# 来源：dumpsys connectivity 的「Active default network」网络号，取该网络的 DnsAddresses。
+# 只用系统自己配的服务器，不引入任何第三方解析服务。
+# 缓存按「默认网络号 + 时间」双键失效：换网（WiFi ↔ 蜂窝）网络号就变，立刻重读，不等 TTL。
+sysdns_servers() {
+  _ss_now=$(date +%s 2>/dev/null); case "$_ss_now" in ''|*[!0-9]*) _ss_now=0 ;; esac
+  # dumpsys connectivity 的输出有上百 KB，不能当参数传给 printf/awk（会 E2BIG），先落盘
+  _ss_f="${SYSDNS_SRV_FILE}.dump.$$"
+  dumpsys connectivity > "$_ss_f" 2>/dev/null
+  _ss_net=$(sed -n 's/.*Active default network: *\([0-9]\{1,\}\).*/\1/p' "$_ss_f" | head -n 1)
+  if [ -f "$SYSDNS_SRV_FILE" ] && [ "$(sed -n '2p' "$SYSDNS_SRV_FILE" 2>/dev/null)" = "$_ss_net" ]; then
+    _ss_ts=$(sed -n '1p' "$SYSDNS_SRV_FILE" 2>/dev/null)
+    case "$_ss_ts" in ''|*[!0-9]*) _ss_ts=0 ;; esac
+    if [ $((_ss_now - _ss_ts)) -ge 0 ] && [ $((_ss_now - _ss_ts)) -lt "${SYSDNS_TTL:-60}" ]; then
+      sed -n '3,$p' "$SYSDNS_SRV_FILE" 2>/dev/null
+      rm -f "$_ss_f" 2>/dev/null
+      return 0
+    fi
+  fi
+  _ss_l=$(awk -v net="$_ss_net" '
+    BEGIN { RS = "NetworkAgentInfo\\{" }
+    {
+      if (net != "" && index($0, "network{" net "}") == 0) next
+      if (!match($0, /DnsAddresses: \[ [^]]*\]/)) next
+      s = substr($0, RSTART, RLENGTH)
+      gsub(/DnsAddresses: \[ /, "", s); gsub(/\]/, "", s)
+      n = split(s, v, ",")
+      for (i = 1; i <= n; i++) {
+        sub(/^\//, "", v[i]); gsub(/%[^ ]*$/, "", v[i]); gsub(/[ \t]/, "", v[i])
+        if (v[i] != "") print v[i]
+      }
+    }' "$_ss_f" 2>/dev/null)
+  rm -f "$_ss_f" 2>/dev/null
+  if [ -z "$_ss_l" ]; then
+    [ -f "$SYSDNS_SRV_FILE" ] && sed -n '3,$p' "$SYSDNS_SRV_FILE" 2>/dev/null
+    return 0
+  fi
+  { printf '%s\n' "$_ss_now"; printf '%s\n' "$_ss_net"; printf '%s\n' "$_ss_l"; } \
+    > "$SYSDNS_SRV_FILE" 2>/dev/null
+  printf '%s\n' "$_ss_l"
 }
 
-doh_src_bad() {
-  [ -n "$1" ] || return 0
-  mkdir -p "$DOH_OK_DIR" 2>/dev/null
-  date +%s > "$DOH_OK_DIR/$(neg_key "$1")" 2>/dev/null
-}
-
-doh_src_clear() { rm -f "$DOH_OK_DIR/$(neg_key "$1")" 2>/dev/null; }
-
-doh_gc() {
-  [ -d "$DOH_OK_DIR" ] || return 0
-  find "$DOH_OK_DIR" -type f -mmin +15 -delete 2>/dev/null
+# 网卡切换后旧缓存留着没用，超过 1 小时直接清掉
+sysdns_gc() {
+  [ -f "$SYSDNS_SRV_FILE" ] || return 0
+  find "$SYSDNS_SRV_FILE" -mmin +60 -delete 2>/dev/null
   return 0
 }
 
@@ -187,67 +206,20 @@ tcp_pre() {
   printf '%s' "$_tp_o"
 }
 
-# hint_doh_one <域名> <A|AAAA> <源> → 单源至多两个记录，空格分隔
-# doh.pub 的 type 用字符串（A/AAAA），阿里/360 的 JSON 接口用数字（1=A, 28=AAAA）。
-# 源不可用（冷却期内）直接返回空，不再白等一次超时；应答里的最小 TTL 追加到
-# HINT_TTL_FILE，供缓存周期跟随记录 TTL（对应 FastGithub 的 min/maxTimeToLive）。
-hint_doh_one() {
-  _h1_d=$1; _h1_t=$2; _h1_src=$3
-  doh_src_ok "$_h1_src" || return 0
-  case "$_h1_t" in
-    AAAA) _h1_tq=28 ;;
-    *)    _h1_tq=1; _h1_t=A ;;
-  esac
-  case "$_h1_src" in
-    doh.pub) _h1_url="https://doh.pub/dns-query?name=$_h1_d&type=$_h1_t" ;;
-    *)       _h1_url="https://$_h1_src/resolve?name=$_h1_d&type=$_h1_tq" ;;
-  esac
-  _h1_raw=$(curl -s -m "${GHRP_DOH_TO:-3}" --connect-timeout 2 -H "accept: application/dns-json" "$_h1_url" 2>/dev/null)
-  _h1_rc=$?
-  if [ "$_h1_rc" != "0" ]; then
-    doh_src_bad "$_h1_src"
-    return 0
-  fi
-  doh_src_clear "$_h1_src"
-  if [ -n "${HINT_TTL_FILE:-}" ]; then
-    printf '%s\n' "$_h1_raw" \
-      | tr ',' '\n' | sed -n 's/.*"TTL":\([0-9]\{1,\}\).*/\1/p' >> "$HINT_TTL_FILE" 2>/dev/null
-  fi
-  if [ "$_h1_t" = AAAA ]; then
-    printf '%s\n' "$_h1_raw" \
-      | tr ',' '\n' | sed -n 's/.*"data":"\([0-9a-fA-F][0-9a-fA-F:]*\)".*/\1/p' | head -n 2 | tr '\n' ' '
-  else
-    printf '%s\n' "$_h1_raw" \
-      | tr ',' '\n' | sed -n 's/.*"data":"\([0-9][0-9.]*\)".*/\1/p' | head -n 2 | tr '\n' ' '
-  fi
-}
-
-# hint_doh <域名> <A|AAAA> → 双源答案交集；交集为空再回退任一非空源（随后由归属门剔投毒值）
-# 抗投毒思路：投毒值通常只出现在被污染的单一 DoH 源，两源一致的地址才采信；
-# 只在一个源出现的地址不进交集，避免把投毒 IP 当上游候选喂给 ghrp。
-hint_doh() {
-  _hd_d=$1; _hd_t=${2:-A}; _hd_u=${3:-}
-  set -- ${GHRP_DOH:-doh.pub dns.alidns.com}
-  [ $# -ge 2 ] || { hint_doh_one "$_hd_d" "$_hd_t" "$1"; return $?; }
-  _hd_a=$(hint_doh_one "$_hd_d" "$_hd_t" "$1")
-  _hd_b=$(hint_doh_one "$_hd_d" "$_hd_t" "$2")
-  # 并集模式（资产回源域专用）：交集口径下两源若各给两条互不相同的死位，
-  # 交集为空 → 只回退第一源的两条，第四位（真正活着的那条）永远轮不到。
-  # 这里改成两源全收，扩到最多 4 条，让探针有机会见到 185.199.x.133 全谱。
-  if [ "$_hd_u" = "union" ]; then
-    _hd_all=$( { printf '%s\n' "$_hd_a"; printf '%s\n' "$_hd_b"; } \
-      | tr ' ' '\n' | awk 'NF && !s[$0]++' | tr '\n' ' ')
-    _hd_all=${_hd_all% }
-    [ -n "$_hd_all" ] && { printf '%s' "$_hd_all"; return 0; }
-    return 1
-  fi
-  _hd_inter=
-  for _hd_ip in $_hd_a; do
-    case " $_hd_b " in *" $_hd_ip "*) _hd_inter="$_hd_inter $_hd_ip" ;; esac
-  done
-  if [ -n "$_hd_inter" ]; then printf '%s' "${_hd_inter# }"; return 0; fi
-  [ -n "$_hd_a" ] && { printf '%s' "$_hd_a"; return 0; }
-  [ -n "$_hd_b" ] && { printf '%s' "$_hd_b"; return 0; }
+# hint_sysdns <域名> <A|AAAA> [union] → 当前系统 DNS 的解析结果（空格分隔，至多 4 条）
+# 为什么不走 getaddrinfo / busybox nslookup：受管域的 hosts 已被本模块劫持到 127.0.0.1，
+# 任何读 hosts 的解析器都只会拿回环地址。bin/sysdns 直接按 RFC1035 发报文问系统 DNS 服务器。
+# 第三个参数（union）保留调用口径，系统 DNS 只有一路答案，天然就是全集。
+hint_sysdns() {
+  _hy_d=$1; _hy_t=${2:-A}
+  _hy_bin="${MODDIR:-/data/adb/modules/github-sni-bypass}/bin/sysdns"
+  [ -x "$_hy_bin" ] || return 1
+  _hy_srv=$(sysdns_servers 2>/dev/null | tr '\n' ' ')
+  [ -n "$_hy_srv" ] || return 1
+  _hy_out=$($_hy_bin -t "$_hy_t" "$_hy_d" $_hy_srv 2>/dev/null \
+    | awk 'NF && !s[$0]++' | head -n 4 | tr '\n' ' ')
+  _hy_out=${_hy_out% }
+  [ -n "$_hy_out" ] && { printf '%s' "$_hy_out"; return 0; }
   return 1
 }
 
@@ -262,12 +234,12 @@ hint_cover_fallback() {
   hint_auth_pool "$1" | head -n 3
 }
 
-# ---------- 纯动态候选：权威表（ghrp -table）+ 学习表 ----------
+# ---------- 纯动态候选：权威表（ghrp -table）+ 运行期解析 ----------
 #
-# 地址面的三个来源，全部运行期生成，代码里不再有 IP 字面量：
-#   ① 官方 meta：/32、/128 精确地址直接用；大段只与学习到的末位组合（meta.go）
-#   ② 该域实时 DoH 解析（hint_doh）
-#   ③ 官方 meta 精确地址表 meta.tab（ghrp -table 每轮生成）
+# 地址面的两个来源，全部运行期生成，代码里不再有 IP 字面量：
+#   ① 官方 meta：/32、/128 精确地址直接用；官方只给大段的族不造地址（meta.go）
+#   ② 该域经系统 DNS 实时解析（hint_sysdns，动态跟随当前网络）
+# 没有任何跨轮累积的末位/地址经验表：这类表在本模块永久禁用（check.ps1 有机器判据）。
 HINT_TAB=${HINT_TAB:-${STATE_DIR:-/data/adb/ghsni}/meta.tab}
 
 hint_meta_build() {
@@ -278,11 +250,50 @@ hint_meta_build() {
   return 0
 }
 
-# hint_auth_pool <域名> → 该域权威候选（官方 /32、大段×学习末位、学习表），每行一个
+# hint_auth_pool <域名> → 该域权威候选（官方精确地址，按族取），每行一个
+# hint_family_of <域> → 该域所属的语义族（来自权威表的 D 行）；取不到时输出空。
+# 族是「地址从哪来」的单位：同族域由同一批边缘承载，所以族的地址可以互相借。
+hint_family_of() {
+  [ -s "$HINT_TAB" ] || return 0
+  awk -F'\t' -v d="$1" '$1 == "D" && $2 == d { print $3; exit }' "$HINT_TAB" 2>/dev/null
+}
+
+# hint_family_borrow <族> <本域> → 从同族其它域已入池的地址里借最多 3 条（分号收尾）。
+# 为什么要有这一步：内容族（22 个 *.githubusercontent.com）在官方 meta 里没有域级精确地址，
+# 地址只能来自实时解析；解析被投毒时该族某个域就会没有上游可选。同族各域共用同一批边缘，
+# 任何一域本轮已验活（过证书自证 + 双枪）的地址，对同族其它域一样有效——借的是已证明的地址，
+# 不是猜出来的地址，所以不违反「不造地址」这条。
+hint_family_borrow() {
+  [ -n "$1" ] || return 0
+  [ -s "$HINT_TAB" ] || return 0
+  [ -s "$STATE_DIR/hint-all" ] || return 0
+  # 不用 awk 的双文件 FNR==NR：设备上的 toybox awk 没有 FNR，双文件写法在那里恒为空
+  # （2026-12-18 实测：`hint_family_borrow content raw.githubusercontent.com` 返回空）。
+  _fb_sib=$(awk -F'\t' -v f="$1" -v x="$2" '$1 == "D" && $3 == f && $2 != x { print $2 }' "$HINT_TAB" 2>/dev/null)
+  [ -n "$_fb_sib" ] || return 0
+  _fb_out=
+  for _fb_d in $_fb_sib; do
+    _fb_b=$(awk -v d="$_fb_d" '
+      $1 == d { b = $0; sub(/^[^ ]* /, "", b); if (b != "") { print b; exit } }' \
+      "$STATE_DIR/hint-all" 2>/dev/null)
+    [ -n "$_fb_b" ] && _fb_out="$_fb_out$_fb_b"
+  done
+  [ -n "$_fb_out" ] || return 0
+  printf '%s\n' "$_fb_out" | tr ';' '\n' | awk 'NF && $0 ~ /^[0-9a-fA-F:.]+$/ && !s[$0]++' | head -n 3 | tr '\n' ';'
+}
+
 hint_auth_pool() {
   [ -s "$HINT_TAB" ] || return 0
+  # 权威表是两段式（v5.7.3）：F 行是「族 → 该族地址集」，D 行是「域 → 族」。
+  # 先整体读进来建映射，再按本域所属族取地址——同族多个域共用同一份，不再逐域抄写。
   awk -F'\t' -v d="$1" '
-    $1==d { n=split($3,a,","); for(i=1;i<=n;i++) if(a[i]!="") print a[i] }
+    $1 == "F" { fam[$2] = $3; next }
+    $1 == "D" && $2 == d { want = $3; next }
+    END {
+      if (want == "") exit 0
+      n = split(fam[want], a, ",")
+      for (i = 1; i <= n; i++) if (a[i] != "") print a[i]
+    }
   ' "$HINT_TAB" 2>/dev/null
 }
 
@@ -317,37 +328,6 @@ hint_balance() {
     }'
 }
 
-# hint_v6_exit → 1 本机有 v6 出口，0 没有
-# Android 的默认路由不在主表，而是按网络放在 table 102x；任一表有 default，
-# 且能取到一条全局 v6 源地址，才算 v6 可用。
-hint_v6_exit() {
-  ip -6 route show table all 2>/dev/null | grep -q '^default' \
-    && ip -6 addr 2>/dev/null | grep -q 'inet6 2[0-9a-f]*:.*scope global'
-}
-
-# hint_v6_managed → 0 本机能像 v4 一样把 v6 出站送进分片链路；1 不能。
-# 判据只看内核有没有 ip6tables 的 nat 表：v4 出站靠 nat OUTPUT 的 REDIRECT 进 ciadpi，
-# v6 没有这张表就没有任何等价手段（TPROXY 只作用于 PREROUTING，收不到本机进程的出站）。
-#
-# 上游依据（§3.3 检索记录，2dust/v2rayNG RootProxyManager.kt，2026-12-16 取 SHA 2cf4093）：
-#   原生注释 "Most stock kernels have no ip6tables nat table: skip cleanly instead of failing"，
-#   其 v6 只有两条路——TUN（hev-socks5-tunnel）把整机流量接管，或
-#   `ip6tables -t filter ... REJECT --reject-with icmp6-adm-prohibited` 黑洞 v6 让应用回落 v4。
-#   本模块不引 TUN、也不黑用户别的应用的 v6，所以判据只能是「能不能纳管」。
-#
-# 现场证据（PKR110 / SDK 35）：`ip6tables -t nat -S` 返回
-#   "can't initialize ip6tables table `nat': Table does not exist"，
-# 同一台机器 `ip6tables nat OUTPUT` 为空表、`iptables nat OUTPUT` 有 188 条 REDIRECT。
-#
-# 后果口径：未纳管时 v6 出站是裸连。实测 raw 的 v6 候选 8001::154 两轮都 301（0.55–0.73s），
-# 而 8000/8002::154、8001::153 同刻 000 3.002s，ghrp 取用 8001::154 时又报
-#   "dial tcp [2606:50c0:8001::154]:443: i/o timeout" —— 裸连族在 SNI 抽样下就是时通时断，
-# 这种值不能进主池，否则正是「池里记它通、用时就死」。
-hint_v6_managed() {
-  ip6tables -t nat -S OUTPUT >/dev/null 2>&1
-}
-
-
 # hint_score <域名> <IP> → 本轮实测通且稳定则打印耗时秒数；否则返回 1、无输出
 # 判据：2xx/3xx/4xx 算「通」（资源域根路径 404 是正常响应），5xx 与 000 不采；
 # 耗时超过 HINT_STABLE_TO 视为不稳，不进候选。v6 加方括号，v4 不加。
@@ -378,9 +358,13 @@ hint_v6_managed() {
 #   ③ github.githubassets.com 的裸根路径对 CDN 是 500（不是活口证据），必须打真实资源路径。
 hint_probe_spec() {
   case "$1" in
-    github.githubassets.com) printf '%s' "/favicons/favicon.svg 10 23" ;;
-    *githubusercontent.com|*githubassets.com) printf '%s' "/ 10 234" ;;
-    *) printf '%s' "/ 5 23" ;;
+    github.githubassets.com) printf '%s' "/favicons/favicon.svg 4 23" ;;
+    # 资源族超时 10s → 4s（v5.7.6）：进到 TLS 这一步的候选都已经过 TCP 443 预筛，
+    # 「连得上但 10s 完不成握手」在本网段就是被中途干扰，等满 10s 只是白等。
+    # 实测国内到 Fastly 边缘的可用握手都在 3s 内（camo 2.85 / media 1.81），4s 留足余量。
+    # 代价：省下的是每个死候选 6 秒，全量候选一轮能省十几分钟。
+    *githubusercontent.com|*githubassets.com) printf '%s' "/ 4 234" ;;
+    *) printf '%s' "/ 3 23" ;;
   esac
 }
 
@@ -475,7 +459,13 @@ hint_score() {
 
 # hint_build → "域名 IP;域名 IP;…" 串，覆盖 GHRP_DOMAINS 全部域。
 hint_build() {
+  # 域范围：默认全表（GHRP_DOMAINS）；由 _hb_doms_arg 限定成子集时只构建这些域。
+  # 单域补位就靠这条路——某域上游全死时只重测它，不把整张表重跑一遍。
+  _hb_doms=${_hb_doms_arg:-$(echo "${GHRP_DOMAINS:-}" | tr ',' ' ')}
   _hb_dir=${STATE_DIR:-/data/adb/ghsni}/.hb.$$
+  # 被 kill -9 中断的那一轮会把 .hb.<pid> 留在原地，久了堆一堆垃圾目录。
+  # 只清一天前的（不碰本次自己的和正在跑的），成本一次 find。
+  find "${STATE_DIR:-/data/adb/ghsni}" -maxdepth 1 -name '.hb.*' -type d -mmin +1440 -exec rm -rf {} + 2>/dev/null
   rm -rf "$_hb_dir" 2>/dev/null
   mkdir -p "$_hb_dir" 2>/dev/null
   : > "$_hb_dir/cand"
@@ -483,21 +473,16 @@ hint_build() {
   : > "$_hb_dir/ttl"
   HINT_TTL_FILE=$_hb_dir/ttl
 
-  # v6 参与条件：只有内核具备 ip6tables nat 表（v6 出站能像 v4 一样 REDIRECT 进 ciadpi 分片）时
-  # v6 才进候选。v5.0.3 曾按「受管域恒指回环、用户侧不再裸连，ghrp 自己承接 v6 出站」放开这一门，
-  # 该假设已被现场推翻：ghrp 以 uid2000 拨上游，v4 443 正好命中 `iptables nat OUTPUT` 的 REDIRECT
-  # 进入 ciadpi(1081) 分片，v6 443 没有任何规则命中——`ip6tables -t nat -S OUTPUT` 在本机直接报
-  # `can't initialize ip6tables table 'nat': Table does not exist`，于是 ghrp 的 v6 回源是裸连。
-  # 后果（2026-12-17 实测）：hint 里 avatars/media/private-user-images 全是 2606:50c0:800x::133，
-  # 竞速按建连耗时挑中 v6（401ms 最快），拿回来的首响应不合格被判坏边缘，三波全灭 → 12 个域 502；
-  # 同刻同族 v4 185.199.108/109/110.133 都是 200（1.9/4.8/2.3s）。管不到的族不许进池。
-  _hb_v6=0
-  if hint_v6_exit && hint_v6_managed; then
-    _hb_v6=1
-  fi
+  # v4 / v6 同一个候选池，族别不设门槛也不分配名额：
+  #   ① 准入门只看证书自证——用该域 SNI 握手，链要过、SAN 要认这个域，才算「能进 GitHub 的 IP」；
+  #      落在哪个段不再是闸（段只用来生成候选，v4.7.1 起已不做准入闸）。
+  #   ② 稳定性与耗时由 hint_score 实测给出，族别不参与打分。
+  # 历史口径留案：v5.0.3 曾担心 ghrp 的 v6 回源是裸连（本机 `ip6tables -t nat` 表不存在）。
+  # 实测 2026-12-18：2606:50c0:8000::153 → 200/0.66s、8001::153 → 200/2.97s，
+  # 裸连本身可用；坏边缘由证书自证与稳定性阈值淘汰，不再整族排除。
 
   hint_meta_build
-  for _hb_x in $(echo "${GHRP_DOMAINS:-}" | tr ',' ' '); do
+  for _hb_x in $_hb_doms; do
     # 资产回源域取两源并集、且候选排序不抬高自有段（见 HINT_ASSET_EDGE_DOMAINS 注释）。
     _hb_ae=0
     for _hb_ad in ${HINT_ASSET_EDGE_DOMAINS:-}; do
@@ -505,13 +490,14 @@ hint_build() {
     done
     _hb_du=
     [ "$_hb_ae" = "1" ] && _hb_du=union
-    _hb_d4=$(hint_doh "$_hb_x" A "$_hb_du")
-    if [ "$_hb_v6" = "1" ]; then
-      _hb_d6=$(hint_doh "$_hb_x" AAAA "$_hb_du")
-      _hb_list=$( { echo "$_hb_d6"; echo "$_hb_d4"; hint_auth_pool "$_hb_x"; } | awk 'NF && !seen[$0]++' )
-    else
-      _hb_list=$( { echo "$_hb_d4"; hint_auth_pool "$_hb_x"; } | awk 'NF && !seen[$0]++' )
-    fi
+    _hb_d4=$(hint_sysdns "$_hb_x" A "$_hb_du")
+    _hb_d6=$(hint_sysdns "$_hb_x" AAAA "$_hb_du")
+    # 候选来源只有两处，都是“官方/现场给的原值”，模块侧不造地址、不扫段、不攒经验：
+    # ① 权威表里该族地址（官方 meta 点名的精确地址 / 段内已声明地址）；
+    # ② 本域当轮系统 DNS 解析值（被投毒则由证书自证淘汰）。
+    # 官方对某族没给域级地址时，这一族就没有表内地址，只靠解析值——这是官方口径，不补。
+    _hb_ap=$(hint_auth_pool "$_hb_x")
+    _hb_list=$( { echo "$_hb_d6"; echo "$_hb_d4"; printf '%s\n' "$_hb_ap"; } | awk 'NF && !seen[$0]++' )
     # 段间轮转入探：Fastly 共享段按 /24 分桶交错，避免后段 PoP 被顺序截断挤出配额；
     # 自有段（20./140.82.）在 balance 内保持优先，不参与轮换。
     # 资产回源域例外（参数 1）：那两个 host 的自有段（AFD）只会回跨域 301，
@@ -521,6 +507,13 @@ hint_build() {
     _hb_list=$(printf '%s\n' "$_hb_list" | hint_balance "$_hb_bal")
     # DoH 投毒/空解析导致清单为空时，核心域从 meta 自有段取代表地址补位，不靠公共 DNS 猜。
     [ -z "$_hb_list" ] && _hb_list=$(hint_cover_fallback "$_hb_x")
+    # 入口不再按 HINT_CAND_MAX / HINT_POOL_MAX 截断：这两个值管的是「入池几条」，
+    # 不是「测几条」。旧写法（v5.7.1 候选面收敛）在探针之前就把队列截到 4~10 条，
+    # 等于用官方 JSON 的排列顺序决定谁能被测到——content 族 53 条官方 /32 里只有前 8 条
+    # 进过探针，其余从未上过秤，于是「最快 8 条」退化成「前 8 条」。
+    # 现在全量上探（HINT_SCAN_MAX 兜成本上限），入池仍按当轮实测耗时取最快的 HINT_CAND_MAX 条。
+    # 成本：全量候选 ÷ HINT_PARA 并发 × 单条超时，实测一轮数分钟，由哨兵后台周期触发，不堵启动路径。
+    _hb_cap=${HINT_SCAN_MAX:-256}
     _hb_pn=0
     for _hb_ip in $_hb_list; do
       gh_ip_ok "$_hb_ip" || continue
@@ -532,7 +525,7 @@ hint_build() {
       # 未探过的末位（154/215）顺移不进来，探针预算反复砸在刚证死的地址上。
       neg_is_bad "$_hb_x $_hb_ip" && continue
       _hb_pn=$((_hb_pn + 1))
-      [ "$_hb_pn" -le "${HINT_POOL_MAX:-6}" ] || break
+      [ "$_hb_pn" -le "$_hb_cap" ] || break
       printf '%s %s\n' "$_hb_x" "$_hb_ip" >> "$_hb_dir/cand"
     done
   done
@@ -547,33 +540,82 @@ hint_build() {
   # 所以不能按 IP 去重后把某个域的结论复用给其它域。旧写法 score 只记「IP 耗时」，
   # 再按 IP join 回所有域，等于把 uploads 的"通过"广播给了 github/api/codeload/gist 四个池，
   # 前台表现为主站与资源域全 400。缓存键与判据必须同粒度：域 + IP。
-  _hb_n=0
-  while read -r _hb_x _hb_ip; do
-    [ -n "$_hb_x" ] && [ -n "$_hb_ip" ] || continue
-    _hb_k="$_hb_x $_hb_ip"
-    # 负缓存：TTL 内刚探死的「域×IP」本轮跳过，不重复打；探针成功即解除。
-    neg_is_bad "$_hb_k" && continue
-    if command -v rl_allow >/dev/null 2>&1 && ! rl_allow "$_hb_x" "$_hb_ip"; then
-      # 限流拒绝只跳过、不判死：本轮不探也不把旧记录写进 score，下一轮候选仍在池里再打。
-      continue
-    fi
-    ( if _hb_t=$(hint_score "$_hb_x" "$_hb_ip"); then
-        printf '%s %s %s\n' "$_hb_x" "$_hb_ip" "$_hb_t" >> "$_hb_dir/score"
-        neg_clear "$_hb_k"
-      else
-        neg_mark "$_hb_k"
-      fi ) &
-    _hb_n=$((_hb_n + 1))
-    if [ $((_hb_n % HINT_PARA)) -eq 0 ]; then
+  # 逐域分批上探（v5.7.5）：同一 host 的并发上限由 HINT_HOST_PARA 管（默认 4）。
+  # 为什么必须按域收口：候选面放开到全量后，单域一次要打几十条。旧的单层循环把全部域
+  # 全部候选混在一起，按 HINT_PARA 一次并发十几个——对同一个 host 短窗口连打十几次，
+  # 边缘直接按异常访问处理，实测表现为整域 000、core/api 从 8 条掉到 1 条、gist 整域全灭。
+  # 判据：请求总数不是问题，同一 host 的并发密度才是。所以并发闸按域算。
+  # 域间并行（v5.7.6）：不同域是不同的 host，彼此不算连打，所以「每域 4 条」之外再开
+  # HINT_DOM_PARA 个域同时跑。串行时 1121 个「域×地址」对要跑二十多分钟，并行后约 1/4。
+  # 总并发 = HINT_DOM_PARA × HINT_HOST_PARA，单 host 仍严格 4 条。
+  _hb_hp=${HINT_HOST_PARA:-4}
+  case "$_hb_hp" in ''|*[!0-9]*) _hb_hp=4 ;; esac
+  [ "$_hb_hp" -ge 1 ] 2>/dev/null || _hb_hp=4
+  [ "$_hb_hp" -gt "${HINT_PARA:-12}" ] 2>/dev/null && _hb_hp=${HINT_PARA:-12}
+  # 总并发令牌桶（HINT_POOL_TOKENS，默认 33）：域数 × 单域并发 不得超过它。
+  # 33 是「跑得完、又不会把边缘打到异常判定」的水位；单 host 仍严格 HINT_HOST_PARA 条。
+  _hb_tok=${HINT_POOL_TOKENS:-33}
+  case "$_hb_tok" in ''|*[!0-9]*) _hb_tok=33 ;; esac
+  [ "$_hb_tok" -ge 1 ] 2>/dev/null || _hb_tok=33
+  _hb_dp=${HINT_DOM_PARA:-8}
+  case "$_hb_dp" in ''|*[!0-9]*) _hb_dp=8 ;; esac
+  [ "$_hb_dp" -ge 1 ] 2>/dev/null || _hb_dp=8
+  _hb_dmax=$((_hb_tok / _hb_hp))
+  [ "$_hb_dmax" -lt 1 ] && _hb_dmax=1
+  [ "$_hb_dp" -gt "$_hb_dmax" ] && _hb_dp=$_hb_dmax
+  # 候选起点按时间轮转（每 2 分钟挪一格）：凑够就停意味着每轮只测队首那一小段，
+  # 起点固定的话队尾地址永远轮不到。轮转只影响「先测谁」，不记录任何历史结论。
+  _hb_off=$(( $(date +%s) / 120 ))
+  _hb_dn=0
+  for _hb_x in $_hb_doms; do
+    # 每域独立清单文件：域间并行时共用同一个 ipl 会互相覆盖，读到的就是别人的地址。
+    awk -v d="$_hb_x" -v off="$_hb_off" '
+        $1 == d { a[++n] = $2 }
+        END {
+          if (n == 0) exit
+          s = off % n
+          for (i = 1; i <= n; i++) print a[(s + i - 1) % n + 1]
+        }' "$_hb_dir/cand" 2>/dev/null > "$_hb_dir/ipl.$_hb_x"
+    [ -s "$_hb_dir/ipl.$_hb_x" ] || continue
+    (
+      _hb_hpn=0
+      while read -r _hb_ip; do
+        [ -n "$_hb_ip" ] || continue
+        _hb_k="$_hb_x $_hb_ip"
+        # 负缓存：TTL 内刚探死的「域×IP」本轮跳过，不重复打；探针成功即解除。
+        neg_is_bad "$_hb_k" && continue
+        if command -v rl_allow >/dev/null 2>&1 && ! rl_allow "$_hb_x" "$_hb_ip"; then
+          # 限流拒绝只跳过、不判死：本轮不探也不把旧记录写进 score，下一轮候选仍在池里再打。
+          continue
+        fi
+        ( if _hb_t=$(hint_score "$_hb_x" "$_hb_ip"); then
+            printf '%s %s %s\n' "$_hb_x" "$_hb_ip" "$_hb_t" >> "$_hb_dir/score"
+            neg_clear "$_hb_k"
+          else
+            neg_mark "$_hb_k"
+          fi ) &
+        _hb_hpn=$((_hb_hpn + 1))
+        if [ $((_hb_hpn % _hb_hp)) -eq 0 ]; then
+          wait
+          # 够数就停：本域本轮已凑够入池条数（HINT_CAND_MAX），剩下的候选不再打。
+          # 不够就一定测到底——候选全死时这一轮自然跑满整个清单，不需要另开「全量补测」路径。
+          _hb_ok=$(awk -v d="$_hb_x" '$1 == d { c++ } END { print c + 0 }' "$_hb_dir/score" 2>/dev/null)
+          [ "${_hb_ok:-0}" -ge "${HINT_CAND_MAX:-4}" ] && break
+        fi
+      done < "$_hb_dir/ipl.$_hb_x"
+      wait
+    ) &
+    _hb_dn=$((_hb_dn + 1))
+    if [ $((_hb_dn % _hb_dp)) -eq 0 ]; then
       wait
     fi
-  done < "$_hb_dir/cand"
+  done
   wait
 
   # 补救轮：核心域「有解析值但全探死」时，仍从 meta 公告段取 /32 单地址补位再探一次。
   # 原逻辑只在「解析清单为空」时才补位，核心域有 DoH 值却全部不过探针就永远轮不到，
   # 补位机制空转——实测正是这个原因导致 hint-all 里核心 4 域整行缺失。
-  for _hb_x in $(echo "${GHRP_DOMAINS:-}" | tr ',' ' '); do
+  for _hb_x in $_hb_doms; do
     awk -v d="$_hb_x" '$1 == d { f = 1 } END { exit f ? 0 : 1 }' "$_hb_dir/score" 2>/dev/null && continue
     _hb_fb=$(hint_cover_fallback "$_hb_x")
     [ -n "$_hb_fb" ] || continue
@@ -589,39 +631,25 @@ hint_build() {
           neg_mark "$_hb_x $_hb_ip"
         fi ) &
     done
+    # 补救轮同样按域收口：全部域的补位地址一起并发，等于又对每个 host 连打一轮。
+    wait
   done
-  wait
 
   _hb_out=
-  for _hb_x in $(echo "${GHRP_DOMAINS:-}" | tr ',' ' '); do
-    # 稳定候选已在 hint_score 里过阈值；这里按耗时升序取前 N，再做族别配额：
-    # v4 至少 1 条（有可用 v4 时无条件占位），v6 最多 HINT_V6_MAX 条。
-    # 目的照 FastGithub 的候选池——同一域必须同时握着两种族别，一族链路塌了还能换。
+  for _hb_x in $_hb_doms; do
+    # 族别不参与选路：证书自证（链要过、SAN 要认这个域）与稳定性阈值已在 hint_score 判完，
+    # 这里只按实测耗时升序取前 HINT_CAND_MAX 条。v4 / v6 同池同一把尺——谁更快更稳谁进，
+    # 不再为「两族各留一条」而挤掉更优地址（旧的 v6 配额键与 v4 保底位已退役）。
     _hb_best=$(awk -v d="$_hb_x" '
         NR == FNR { t[$1 " " $2] = $3; next }
         $1 == d { k = $1 " " $2; if (k in t) print t[k], $2 }
       ' "$_hb_dir/score" "$_hb_dir/cand" 2>/dev/null \
       | sort -g \
-      | awk -v cap="${HINT_CAND_MAX:-3}" -v v6max="${HINT_V6_MAX:-2}" '
+      | awk -v cap="${HINT_CAND_MAX:-3}" '
         { if (seen[$2]++) next
-          fam = (index($2, ":") > 0) ? 6 : 4
-          if (fam == 4) {
-            if (n < cap) { out[n++] = $2; v4 = 1 } else { q4[++nq4] = $2 }
-            next
-          }
-          if (v6 < v6max && n < cap) { out[n++] = $2; v6++ }
+          if (n < cap) out[n++] = $2
         }
-        END {
-          if (v4 == 0 && nq4 > 0) {
-            if (n >= cap) {
-              j = -1
-              for (i = n - 1; i >= 0; i--) if (index(out[i], ":") > 0) { j = i; break }
-              if (j >= 0) { for (i = j; i < n - 1; i++) out[i] = out[i + 1]; n-- }
-            }
-            if (n < cap) out[n++] = q4[1]
-          }
-          for (i = 0; i < n; i++) print out[i]
-        }')
+        END { for (i = 0; i < n; i++) print out[i] }')
     _hb_sel=$_hb_best
     # 主池只收本轮整轮通过的候选：本轮通过几条就给几条，不把「证书过但响应/耗时不过」
     # 的次优地址补进主序列。ghrp 上游是启动时的内存快照、运行期不重读磁盘，单条一抖
@@ -630,8 +658,9 @@ hint_build() {
     # 未终止的最后一行吞掉（purity 的清洗就是这么把池清成 0 字节的）。
     _hb_line=
     for _hb_ip in $_hb_sel; do
-      [ -n "$_hb_ip" ] && _hb_line="$_hb_line$_hb_x $_hb_ip;"
+      [ -n "$_hb_ip" ] && _hb_line="$_hb_line$_hb_ip;"
     done
+    [ -n "$_hb_line" ] && _hb_line="$_hb_x $_hb_line"
     # 域覆盖保持（v5.0.3）：本域本轮候选全灭时，从上一份快照里沿用该域已验活过的条目。
     # 为什么这是根因修而不是兜底：hint-all 是「每域一行”的覆盖表，缺一行 = ghrp 取用时
     # 直接报「解析不到上游 IP」整域 502（现场 08:16:58 githubassets.com 就是这么 502 的）。
@@ -647,12 +676,28 @@ hint_build() {
             n = split(line, a, ";")
             for (i = 1; i <= n; i++) {
               ip = a[i]; gsub(/[ ,]/, "", ip)
-              if (ip == "" || done[ip]++) continue
-              printf "%s %s;", d, ip
+              # 旧版本写坏的行是「域 ip1;域 ip2;」，token 里会混进域名——
+              # 带字母或点号之外字符的一律不认，避免把脏 token 当候选沿用下去。
+              if (ip == "" || ip ~ /[^0-9a-fA-F:.]/ || done[ip]++) continue
+              out = (out == "") ? ip ";" : out ip ";"
             }
+            if (out != "") printf "%s %s", d, out
             exit
           }' "$STATE_DIR/hint-all" 2>/dev/null)
         [ -n "$_hb_line" ] && _hb_carry=$((_hb_carry + 1))
+      fi
+    }
+    # 族内互借：本域本轮全灭、上一份快照里也没有它的行时，从同族其它域已入池的地址借。
+    # 典型场景是内容族：官方 meta 没有域级精确地址，实时解析一被投毒这个域就成了空池；
+    # 同族 22 个域本来就压在同一个 /22 上，借的是本轮已过证书自证 + 双枪的地址。
+    [ -n "$_hb_line" ] || {
+      _hb_fam=$(hint_family_of "$_hb_x")
+      if [ -n "$_hb_fam" ]; then
+        _hb_borrow=$(hint_family_borrow "$_hb_fam" "$_hb_x")
+        if [ -n "$_hb_borrow" ]; then
+          _hb_line="$_hb_x $_hb_borrow"
+          _hb_borrowed=$((_hb_borrowed + 1))
+        fi
       fi
     }
     [ -n "$_hb_line" ] || continue
@@ -679,6 +724,12 @@ hint_build() {
   else
     rm -f "${STATE_DIR:-/data/adb/ghsni}/hint.carry" 2>/dev/null
   fi
+  # 借用条数落盘只为可观测：借用不改变准入判据，借来的地址同样是本轮已过证书自证的地址。
+  if [ "${_hb_borrowed:-0}" -gt 0 ]; then
+    printf '%s\n' "$_hb_borrowed" > "${STATE_DIR:-/data/adb/ghsni}/hint.borrow" 2>/dev/null
+  else
+    rm -f "${STATE_DIR:-/data/adb/ghsni}/hint.borrow" 2>/dev/null
+  fi
 
   rm -rf "$_hb_dir" 2>/dev/null
   printf '%s\n' "$_hb_out"
@@ -698,12 +749,70 @@ cache_ttl() {
   printf '%s' "$_ct"
 }
 
-# hint_get → 优先读缓存，过期或缺失才重建并落盘
+# hint_fast → 只按「系统 DNS 当前解析」直出候选表，每域一行「域 ip;ip;」。
+# 与 hint_build 的分工（v5.7.1 起）：
+#   ① hint_fast 是主路径的第一段——跟随系统 DNS 拿到权威地址后立刻落盘，ghrp 启动即有池；
+#   ② hint_build 的逐候选双枪实测只负责把可疑边缘筛掉、收敛条数，在后台跑完再覆盖同一份文件。
+# 不在这里探测不是放弃判据：ghrp 取用时逐条真握手验活，失败进 60s 失败表再换下一条。
+hint_fast() {
+  _hf_out=
+  for _hf_x in $(echo "${GHRP_DOMAINS:-}" | tr ',' ' '); do
+    _hf_a=$(hint_sysdns "$_hf_x" A 2>/dev/null)
+    # AAAA 与 A 同轮取：v4/v6 同池竞速，不再按族别总开关把 v6 整族挡在门外。
+    # 必须用 printf 显式加换行分隔两段：hint_sysdns 的输出末尾没有换行，
+    # 拼在命令替换里会把 v6 末条与 v4 首条粘成一个无效地址（实测 `…::154185.199.109.133`）。
+    _hf_v6=$(hint_sysdns "$_hf_x" AAAA 2>/dev/null)
+    # 交错排列（v6[1],v4[1],v6[2],v4[2]…）：fast 路径不做实测，若整族排在前面，
+    # 取前 HINT_CAND_MAX 就等于把名额全给一族。交错只保证两族都有机会被取到，
+    # 不代表族别优先级——真正的取舍由 hint_build 的实测耗时决定。
+    _hf_l=$(printf '%s\n---\n%s\n' "$_hf_v6" "$_hf_a" | awk '
+      /^---$/ { f = 1; next }
+      NF == 0  { next }
+      { if (f) b[++nb] = $0; else a[++na] = $0 }
+      END { for (i = 1; i <= na || i <= nb; i++) { if (i <= na) print a[i]; if (i <= nb) print b[i] } }')
+    _hf_line=
+    _hf_n=0
+    for _hf_ip in $_hf_l; do
+      gh_ip_ok "$_hf_ip" || continue
+      _hf_n=$((_hf_n + 1))
+      [ "$_hf_n" -le "${HINT_CAND_MAX:-4}" ] || break
+      _hf_line="$_hf_line$_hf_ip;"
+    done
+    [ -n "$_hf_line" ] || continue
+    # 域名只能写一次、放在行首：旧写法把「域」拼在每条候选前面，一个域 4 条候选就写成
+    # 「域 ip1;域 域ip2;…」，解析方按 `$1` 取域、其余当候选，第 2 条起全是废地址
+    # （实测 avatars0/4、private-user-images 三行都是这个样子）。
+    _hf_line="$_hf_x $_hf_line"
+    if [ -z "$_hf_out" ]; then
+      _hf_out=$_hf_line
+    else
+      _hf_out=$(printf '%s\n%s' "$_hf_out" "$_hf_line")
+    fi
+  done
+  printf '%s\n' "$_hf_out"
+}
+
+# hint_get → 优先读缓存；缺失/过期时先用 hint_fast 落一份系统 DNS 直出表，
+# 再把 hint_build（逐候选实测收敛）丢到后台覆盖同一份文件，启动不等它。
 hint_get() {
   _hg_f=$STATE_DIR/hint-all
   if [ -s "$_hg_f" ]; then
     _hg_age=$(( $(date +%s) - $(date -r "$_hg_f" +%s 2>/dev/null || echo 0) ))
     [ "$_hg_age" -ge 0 ] && [ "$_hg_age" -lt "$(cache_ttl)" ] && { cat "$_hg_f"; return 0; }
+  fi
+  # 第一段：系统 DNS 直出，秒级可用。
+  _hg_fast=$(hint_fast)
+  if [ -n "$_hg_fast" ]; then
+    _hg_ft=$_hg_f.$$
+    printf '%s\n' "$_hg_fast" > "$_hg_ft" 2>/dev/null && mv -f "$_hg_ft" "$_hg_f" 2>/dev/null
+    chmod 644 "$_hg_f" 2>/dev/null
+    # 第二段：后台按同一份系统 DNS 清单做实测收敛，跑完覆盖（失败保留 fast 表）。
+    ( _hg_bg=$(hint_build); [ -n "$_hg_bg" ] || exit 0
+      _hg_bt=$_hg_f.$$
+      printf '%s\n' "$_hg_bg" > "$_hg_bt" 2>/dev/null && mv -f "$_hg_bt" "$_hg_f" 2>/dev/null
+      chmod 644 "$_hg_f" 2>/dev/null ) >/dev/null 2>&1 &
+    cat "$_hg_f"
+    return 0
   fi
   _hg_new=$(hint_build)
   if [ -n "$_hg_new" ]; then
@@ -781,17 +890,51 @@ seed_get() {
 #     刚探死的「域×IP」不重复打。
 #   - 构建为空时不覆盖旧池（同 hint_get/seed_get 的防空池保护），疑值交给反代握手验活。
 hint_refresh() {
-  _hr_new=$(hint_build)
+  # 参数语义（v5.7.8）：不带参数 = 全表重建；带域名 = 只重测这些域，结果按域合并回 hint-all。
+  # 后者是「某域上游全死」的即时补位路径：只补这一个域，不把整张表重跑一遍。
+  _hrf_doms="$*"
+  # 单实例闸（v5.7.5）：同时只允许一份全量实测在跑。
+  # 三个调用方都会打到这里——哨兵的周期刷新、健康巡检的陈旧重建、人工触发的验收。
+  # 并发跑不是「更快」，是「对同一批 host 同时连打」：实测四份并发时 core 只剩 1 条、
+  # gist 整域归零，全是假 000。拿到锁的那份才写 hint-all / seed，其余直接返回。
+  _hrf_lk=
+  if [ -z "${HINT_REFRESH_LOCKED:-}" ]; then
+    _hrf_lk=${STATE_DIR:-/data/adb/ghsni}/hint.refresh.lk
+    # 残留锁回收：进程被 kill -9 时来不及清锁，按 30 分钟判过期，不让人为中断变成永久死锁
+    if [ -d "$_hrf_lk" ]; then
+      _hrf_age=$(( $(date +%s) - $(stat -c %Y "$_hrf_lk" 2>/dev/null || echo 0) ))
+      [ "$_hrf_age" -gt 1800 ] 2>/dev/null && rmdir "$_hrf_lk" 2>/dev/null
+    fi
+    mkdir "$_hrf_lk" 2>/dev/null || return 0
+    HINT_REFRESH_LOCKED=1
+  fi
+  _hr_new=$( _hb_doms_arg="$_hrf_doms"; hint_build )
   if [ -n "$_hr_new" ]; then
     _hr_f=$STATE_DIR/hint-all
     _hr_t=$_hr_f.$$
-    printf '%s\n' "$_hr_new" > "$_hr_t" 2>/dev/null && mv -f "$_hr_t" "$_hr_f" 2>/dev/null
+    if [ -n "$_hrf_doms" ]; then
+      # 子集模式：只替换这些域的行，其它域原样留着（补一个域不能把别的域打回空）
+      awk -v k="$_hrf_doms" 'BEGIN { n = split(k, a, " "); for (i = 1; i <= n; i++) s[a[i]] = 1 }
+           !($1 in s)' "$_hr_f" > "$_hr_t" 2>/dev/null
+      printf '%s\n' "$_hr_new" >> "$_hr_t" 2>/dev/null
+      mv -f "$_hr_t" "$_hr_f" 2>/dev/null
+    else
+      printf '%s\n' "$_hr_new" > "$_hr_t" 2>/dev/null && mv -f "$_hr_t" "$_hr_f" 2>/dev/null
+    fi
     chmod 644 "$_hr_f" 2>/dev/null
   fi
-  _sg_new=$(seed_build)
-  if [ -n "$_sg_new" ]; then
-    _sg_f=$STATE_DIR/seed
-    printf '%s' "$_sg_new" > "$_sg_f.$$" 2>/dev/null && mv -f "$_sg_f.$$" "$_sg_f" 2>/dev/null
-    chmod 644 "$_sg_f" 2>/dev/null
+  # seed 是整表的派生物，单域补位不动它
+  if [ -z "$_hrf_doms" ]; then
+    _sg_new=$(seed_build)
+    if [ -n "$_sg_new" ]; then
+      _sg_f=$STATE_DIR/seed
+      printf '%s' "$_sg_new" > "$_sg_f.$$" 2>/dev/null && mv -f "$_sg_f.$$" "$_sg_f" 2>/dev/null
+      chmod 644 "$_sg_f" 2>/dev/null
+    fi
+  fi
+  # 只释放本次持锁的那一份；嵌套调用（HINT_REFRESH_LOCKED 已置）不动别人的锁
+  if [ -n "$_hrf_lk" ]; then
+    rmdir "$_hrf_lk" 2>/dev/null
+    HINT_REFRESH_LOCKED=
   fi
 }

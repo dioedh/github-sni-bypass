@@ -8,10 +8,10 @@
 // 周期：12 小时（metaRefresh）。拉取失败不降级成“无网段”，沿用上一份，
 // 并在日志里写明来源与失败原因，不静默。
 //
-// 代码里不允许出现任何 IP 字面量：候选地址只有三个来源——官方 /32 与 /128 精确地址、
+// 代码里不允许出现任何 IP 字面量：候选地址只有两个来源——官方 /32 与 /128 精确地址、
 // 该域运行期 DNS 解析结果（shell 侧 hint 采集）。
-// 大段（如 140.82.112.0/20、185.199.108.0/22）只按“学习到的末位”组合展开，
-// 末位集合为空就跳过该段并记日志——末位来自运行期实测，不写死。
+// 大段（如 140.82.112.0/20、185.199.108.0/22）官方没给具体地址，本模块不自己造末位、
+// 也不积累任何末位经验表：这类族的候选一律来自运行期实时解析。
 package main
 
 import (
@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -38,9 +39,12 @@ const (
 	metaCacheSrc    = "/data/local/tmp/ghsni-meta.src"
 	metaRefresh     = 12 * time.Hour
 	metaFetchTo     = 10 * time.Second
-	// metaCandCap 单域由 meta 段生成的候选上限：候选面宽度直接决定探针预算，
-	// 大段 × 学习末位不加限会一次吐几百条，把扫描器拖成全量测速。
-	metaCandCap = 16
+	// metaCandCap 单域由 meta 段生成的候选上限（v4+v6 合计）。
+	// v4 与 v6 共用这一个上限，不各占一半——族别不分配名额，谁过判据快、稳谁排前面。
+	// 取值必须覆盖官方 /32 全量（实测 205 条），否则族内靠前的地址把池子占满、
+	// 后面的地址永远不被实测，选路退化成「按官方 JSON 顺序取前几条」。
+	// 真正的收口在 shell 侧：全部候选都上探针，按当轮实测耗时取前 HINT_CAND_MAX 条入池。
+	metaCandCap = 256
 )
 
 // ghMeta 对应 FastGithub Meta.cs 的字段集合（json 名与官方 meta.json 一致）。
@@ -54,6 +58,19 @@ type ghMeta struct {
 	Importer   []string `json:"importer"`
 	Actions    []string `json:"actions"`
 	Dependabot []string `json:"dependabot"`
+	// copilot 是 `*.githubusercontent.com` 这一通配符的官方归属之一。
+	Copilot []string `json:"copilot"`
+	// Domains 是官方原文的 domains 段：服务名 → 该服务承载的域名/通配符清单。
+	// 官方用「域名 → 服务 → 地址」两跳表达归属；只看服务组名会漏掉第二跳。
+	// 这一段有两种写法：多数服务是字符串数组，actions_inbound / artifact_attestations
+	// 是 {full_domains, wildcard_domains} 对象。保留原始 JSON，由 parseMeta 分别拆。
+	Domains map[string]json.RawMessage `json:"domains"`
+}
+
+// domainGroup 是 domains 段里嵌套对象形态的写法。
+type domainGroup struct {
+	Full     []string `json:"full_domains"`
+	Wildcard []string `json:"wildcard_domains"`
 }
 
 // group 按角色名取该组原始 CIDR 清单。
@@ -77,6 +94,8 @@ func (m *ghMeta) group(name string) []string {
 		return m.Actions
 	case "dependabot":
 		return m.Dependabot
+	case "copilot":
+		return m.Copilot
 	}
 	return nil
 }
@@ -134,25 +153,36 @@ func (n v4net) has(ipStr string) bool {
 	return v&n.mask == n.base
 }
 
-// metaLoad 是解析结果：角色网段 + 精确地址 + 全量网段。
+// metaLoad 是解析结果：角色网段 + 精确地址 + 全量网段（v4 / v6 分族保存）。
 type metaLoad struct {
-	groups  map[string][]v4net
-	exact4  []string // 所有 /32 精确地址（官方声明“服务就在这条地址上”）
-	exact6  []string // 所有 /128 精确地址
-	rawNets []v4net
+	groups   map[string][]v4net
+	exact4   []string // 所有 /32 精确地址（官方声明“服务就在这条地址上”）
+	exact6   []string // 所有 /128 精确地址
+	rawNets  []v4net
+	rawNets6 []*net.IPNet // v6 全量网段：既含 /128 也含大段，供归属判据使用
+	// domains 原样保留官方 domains 段，供运行时反查「谁声明承载这个域」。
+	domains map[string][]string
 }
 
 func parseMeta(m *ghMeta) metaLoad {
-	res := metaLoad{groups: map[string][]v4net{}}
-	for _, name := range []string{"web", "api", "git", "pages", "packages", "hooks", "importer", "actions", "dependabot"} {
+	res := metaLoad{groups: map[string][]v4net{}, domains: parseDomains(m.Domains)}
+	for _, name := range []string{"web", "api", "git", "pages", "packages", "hooks", "importer", "actions", "dependabot", "copilot"} {
 		for _, s := range m.group(name) {
 			s = strings.TrimSpace(s)
 			if s == "" {
 				continue
 			}
 			if strings.Contains(s, ":") {
+				// v6 段必须整段留下来：归属判据 inGitHub 按族比对，
+				// 丢了 v6 段就等于把每一条 v6 候选都判成「非官方网段」丢掉。
 				if strings.HasSuffix(s, "/128") {
 					res.exact6 = append(res.exact6, strings.TrimSuffix(s, "/128"))
+				}
+				if _, n, err := net.ParseCIDR(s); err == nil {
+					res.rawNets6 = append(res.rawNets6, n)
+				} else if ip := net.ParseIP(s); ip != nil && ip.To4() == nil {
+					// 裸 v6 地址等同 /128。
+					res.rawNets6 = append(res.rawNets6, &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)})
 				}
 				continue
 			}
@@ -174,6 +204,32 @@ func parseMeta(m *ghMeta) metaLoad {
 		}
 	}
 	return res
+}
+
+// parseDomains 把官方 domains 段摊平成「服务名 → 域名清单」。
+// 两种官方写法都要读：字符串数组，以及 {full_domains, wildcard_domains} 对象。
+func parseDomains(raw map[string]json.RawMessage) map[string][]string {
+	out := make(map[string][]string, len(raw))
+	for svc, body := range raw {
+		if len(body) == 0 {
+			continue
+		}
+		var list []string
+		if err := json.Unmarshal(body, &list); err == nil {
+			if len(list) > 0 {
+				out[svc] = list
+			}
+			continue
+		}
+		var g domainGroup
+		if err := json.Unmarshal(body, &g); err == nil {
+			merged := append(append([]string{}, g.Full...), g.Wildcard...)
+			if len(merged) > 0 {
+				out[svc] = merged
+			}
+		}
+	}
+	return out
 }
 
 func ipStr(v uint32) string {
@@ -248,14 +304,16 @@ func (p *proxy) ensureMeta(ctx context.Context) {
 	}
 	p.metaMu.Lock()
 	p.metaNets = load.rawNets
+	p.metaNets6 = load.rawNets6
 	p.metaGroups = load.groups
 	p.metaExact4 = load.exact4
 	p.metaExact6 = load.exact6
+	p.metaDomains = load.domains
 	p.metaSrc = src
 	p.metaAt = time.Now()
 	p.metaMu.Unlock()
-	log.Printf("[meta] 权威段就绪（来源=%s）：%d 段 / v4 精确 %d 条 / v6 精确 %d 条（web %d api %d git %d pages %d）",
-		src, len(load.rawNets), len(load.exact4), len(load.exact6),
+	log.Printf("[meta] 权威段就绪（来源=%s）：%d 段 / v4 精确 %d 条 / v6 精确 %d 条 / v6 段 %d 条（web %d api %d git %d pages %d）",
+		src, len(load.rawNets), len(load.exact4), len(load.exact6), len(load.rawNets6),
 		len(load.groups["web"]), len(load.groups["api"]), len(load.groups["git"]), len(load.groups["pages"]))
 }
 
@@ -313,10 +371,29 @@ type errIsNot200 int
 func (e errIsNot200) Error() string { return "meta 返回 HTTP " + strconv.Itoa(int(e)) }
 
 // inGitHub 判定一条 IP 是否落在 GitHub 官方网段内。未加载网段时返回 true（fail-open）。
+// 必须按族比对：v4 地址只对 v4 段、v6 地址只对 v6 段。
+// 旧实现只拿 v4 段去比，v6 地址永远不匹配 → 每条 v6 候选都被判「非官方网段」丢弃，
+// 表现就是 meta.tab 里 v6 恒为 0（2026-12-18 现场：日志 `丢弃非官方网段候选：2606:50c0:8000::153`）。
 func (p *proxy) inGitHub(ip string) bool {
 	p.metaMu.RLock()
 	nets := p.metaNets
+	nets6 := p.metaNets6
 	p.metaMu.RUnlock()
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil {
+		return true
+	}
+	if parsed.To4() == nil {
+		if len(nets6) == 0 {
+			return true
+		}
+		for _, n := range nets6 {
+			if n.Contains(parsed) {
+				return true
+			}
+		}
+		return false
+	}
 	if len(nets) == 0 {
 		return true
 	}
@@ -376,41 +453,120 @@ func (p *proxy) filterGitHub(ips []string) []string {
 	return out
 }
 
-// ---------- 候选生成：角色 → 官方段 → 精确地址 / 学习末位 ----------
+// ---------- 候选生成：族 → 官方段 → 官方精确地址 ----------
 
-// metaRoles 是“域名 → 官方 json 角色”的静态映射。它只描述“这个域由哪一组官方段承载”，
-// 不含任何地址；地址一律从官方 meta 与实时解析里来。
-func metaRoles(host string) []string {
+// metaFamily 把受管域归到一个语义族。族是「地址从哪来」的单位，不是展示分类：
+// 同一族的域由同一批边缘承载，候选只算一次、共用一份。
+//
+// 为什么要分族（2026-12-18 现场）：35 个受管域的权威表写了 264 个 (域,IP) 对，
+// 去重后只有 24 个地址，同一份地址被逐域抄了 11 遍；而抄的时候按「域名的语法大类」
+// 取组，`.githubusercontent.com` 吃到 `pages` 组的 .153，那是 pages 才认的地址，
+// 内容域连上去只会 502。族就是把「谁和谁共用同一批边缘」写成数据。
+func metaFamily(host string) string {
 	switch {
+	case host == "github.githubassets.com":
+		// 资产族：官方 meta 没给它精确地址，活位末位（215）只能由实时解析给出。
+		return "assets"
+	case host == "github.io":
+		// Pages 族：官方 pages 组只有 .153 那一批精确地址。
+		return "pages"
+	case strings.HasSuffix(host, ".githubusercontent.com"):
+		// 内容族：官方没把这个域点名到单条地址，但在 domains 段声明了
+		// 「*.githubusercontent.com 由 website / copilot / packages 承载」，
+		// 第②跳的地址在那三个服务组里，由 rolesForHost 反查取用。
+		return "content"
 	case host == "github.dev":
-		// github.dev 是独立 vhost（Azure Static Web Apps），官方 web/git 段里没有它的边缘：
-		// 用 web/git 候选只会拿到 github.com 的证书（x509 valid for github.com），必须交给 DoH 实时解析。
-		return nil
-	case host == "github.com", host == "githubapp.com",
-		host == "central.github.com", host == "collector.github.com",
-		host == "education.github.com", host == "resources.github.com",
-		host == "archiveprogram.github.com":
-		return []string{"web", "git"}
+		// 独立 vhost（Azure Static Web Apps），官方 web/git 段里没有它的边缘。
+		return "solo"
 	case host == "api.github.com":
-		return []string{"api"}
-	case host == "gist.github.com", host == "codeload.github.com", host == "uploads.github.com":
-		return []string{"git", "web"}
-	case host == "github.io", host == "githubstatus.com":
-		return []string{"pages"}
-	case strings.HasSuffix(host, ".githubusercontent.com"), strings.HasSuffix(host, ".githubassets.com"):
-		return []string{"pages", "git"}
+		// API 族：api 组有一套独立于 web 的精确地址（20.205.243.168、20.27.177.116 …），
+		// 并进 core 会把它自己的地址换掉。
+		return "api"
 	}
-	return []string{"web", "git"}
+	// 主站族：github.com / api / gist / codeload / uploads / central / collector /
+	// education / resources / archiveprogram / githubapp。
+	return "core"
+}
+
+// domMatch 判官方 domains 段里的一条清单项是否覆盖 host。
+// 官方写法有两类：精确域名（objects.githubusercontent.com）与通配符（*.githubusercontent.com）。
+func domMatch(pattern, host string) bool {
+	pattern = strings.ToLower(strings.TrimSpace(pattern))
+	host = strings.ToLower(strings.TrimSpace(host))
+	if pattern == "" || host == "" {
+		return false
+	}
+	if strings.HasPrefix(pattern, "*.") {
+		suffix := pattern[1:] // ".githubusercontent.com"
+		return strings.HasSuffix(host, suffix) && len(host) > len(suffix)
+	}
+	return pattern == host
+}
+
+// domRoles 读官方 domains 段反查：哪些服务声明承载 host。
+// 官方对一部分域不给单条地址，只给「这个域由哪个服务承载」这一跳；
+// 拿到服务名后再去同名组里取 /32，才是完整的官方两跳，不用任何推测。
+func domRoles(host string, domains map[string][]string) []string {
+	if len(domains) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(domains))
+	for svc := range domains {
+		names = append(names, svc)
+	}
+	sort.Strings(names)
+	var out []string
+	for _, svc := range names {
+		for _, p := range domains[svc] {
+			if domMatch(p, host) {
+				out = append(out, svc)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// familyRoles 族 → 官方 json 角色组。只描述「这个族由哪几组官方段承载」，不含地址。
+func familyRoles(fam string) []string {
+	switch fam {
+	case "pages":
+		return []string{"pages"}
+	case "api":
+		return []string{"api"}
+	case "core":
+		return []string{"web", "git"}
+	}
+	// content / assets / solo：官方按域点名的组为空，但 domains 段声明了承载服务，
+	// 那一路由 rolesForHost 的 domRoles 补齐。这里返回空是「按域点名为空」，不是「官方没有地址」。
+	return nil
+}
+
+// rolesForHost 决定某个域的官方组来源，按官方声明的精度分层，两层不重叠：
+//   ① 官方按域点名了组（core→web+git、api→api、pages→pages）：直接用，这就是官方对
+//      「这个域的地址在哪几组」的原话，不叠加任何别的推导；
+//   ② 官方没按域点名（content / assets / solo）：读 domains 段的「这个域由哪个服务承载」，
+//      再去那个服务组取 /32——官方两跳里的第二跳。
+//
+// 为什么不把两层并起来：domains 段里 actions_inbound 也列了 github.com，但那是
+// 「Actions 服务需要访问 github.com」的入站清单，方向是「服务 → 目标域」，
+// 不是「域 → 承载它的边缘」。并进来会把 core 的 web/git 地址挤掉，换成 Actions 的地址。
+func rolesForHost(host string, domains map[string][]string) []string {
+	if roles := familyRoles(metaFamily(host)); len(roles) > 0 {
+		return roles
+	}
+	return domRoles(host, domains)
 }
 
 // candidatesMeta 按官方权威段生成候选：
 //   - /32、/128 精确地址 → 直接进候选（官方声明“服务就在这条地址上”）
-//   - 大段 → 只与“学习到的末位”组合；没有末位就跳过并记日志
+//   - 大段不展开：官方没给具体主机位，这里不造、也不留任何末位经验
 func (p *proxy) candidatesMeta(host string) []string {
 	p.metaMu.RLock()
 	groups := p.metaGroups
 	exact4 := p.metaExact4
 	exact6 := p.metaExact6
+	domains := p.metaDomains
 	p.metaMu.RUnlock()
 	if len(groups) == 0 && len(exact4) == 0 && len(exact6) == 0 {
 		return nil
@@ -423,49 +579,69 @@ func (p *proxy) candidatesMeta(host string) []string {
 		return nil
 	}
 
-	var nets []v4net
-	for _, role := range metaRoles(host) {
-		nets = append(nets, groups[role]...)
-	}
-	var out []string
-	seen := map[string]bool{}
-	add := func(ip string) bool {
-		ip = strings.TrimSpace(ip)
-		if ip == "" || seen[ip] {
-			return false
-		}
-		seen[ip] = true
-		out = append(out, ip)
-		return len(out) >= metaCandCap
+	fam := metaFamily(host)
+	roles := rolesForHost(host, domains)
+	if len(roles) == 0 {
+		// 官方既没在 domains 段声明承载它的服务，也没按域族点名组：
+		// 此时官方原文里确实没有它的地址，候选只来自实时解析。
+		logProbeOnce("meta空族", host, "", "官方 domains 与族归属均未声明该域，候选只来自实时解析")
+		return nil
 	}
 
-	// ① 精确地址优先：官方 /32 不需要猜末位。
+	var nets []v4net
+	for _, role := range roles {
+		nets = append(nets, groups[role]...)
+	}
+	// v4 / v6 进同一个候选池：不按族别分配名额，也不给某一族设门槛。
+	// 谁能进池由 shell 侧同一套判据决定——证书自证（SNI 握手链要过、SAN 认这个域）
+	// + 稳定 + 耗时，排序时族别不参与打分。
+	var v4, v6 []string
+	seen := map[string]bool{}
+	add := func(dst *[]string, ip string) {
+		ip = strings.TrimSpace(ip)
+		if ip == "" || seen[ip] {
+			return
+		}
+		seen[ip] = true
+		*dst = append(*dst, ip)
+	}
+
+	// ① 精确地址：官方 /32 直接进候选，不需要猜末位。
 	for _, n := range nets {
-		if n.bits() == 32 && add(ipStr(n.base)) {
-			return out
+		if n.bits() == 32 {
+			add(&v4, ipStr(n.base))
 		}
 	}
 	for _, ip := range exact4 {
-		if !ipInNets(ip, nets) {
-			continue
-		}
-		if add(ip) {
-			return out
+		if ipInNets(ip, nets) {
+			add(&v4, ip)
 		}
 	}
-	roles := metaRoles(host)
-	wantV6 := (len(roles) > 0 && roles[0] == "pages") || strings.HasSuffix(host, ".githubusercontent.com") ||
-		strings.HasSuffix(host, ".githubassets.com")
+	// ② 官方 /128：只有 pages 族确实由这批 /128 承载，才收。
+	//    这和族别配额无关，是「这条地址是不是这个族的」判定：官方 /.128 全是 ::153，
+	//    内容域认它只会 502（内容族真身是 ::154，来自实时解析）。
+	wantV6 := fam == "pages"
 	if wantV6 {
 		for _, ip := range exact6 {
-			if add(ip) {
-				return out
-			}
+			add(&v6, ip)
 		}
 	}
 
-	// ② 官方大段（/20、/22 这种）官方没有给具体地址，本模块不再自己造末位：
-	//    这些域的地址一律来自 shell 侧实时 DoH 解析（每轮重新解析、与官方网段求交后入池）。
+	// ③ 交错输出：v4[0],v6[0],v4[1],v6[1]…，直到 cap。
+	//    cap 覆盖官方 /32 全量，避免「族内靠前的地址占满池子、后面的从不实测」。
+	//    交错只为让两族都有同等机会被 shell 侧探到，不代表族别优先级。
+	out := make([]string, 0, metaCandCap)
+	for i := 0; len(out) < metaCandCap && (i < len(v4) || i < len(v6)); i++ {
+		if i < len(v4) && len(out) < metaCandCap {
+			out = append(out, v4[i])
+		}
+		if i < len(v6) && len(out) < metaCandCap {
+			out = append(out, v6[i])
+		}
+	}
+
+	// ④ 官方大段（/20、/22 这种）官方没有给具体地址，本模块不再自己造末位：
+	//    这些域的地址一律来自 shell 侧实时解析（每轮重新解析、与官方网段求交后入池）。
 	if len(out) == 0 {
 		logProbeOnce("meta大段", host, "", "官方只给段不给地址，候选由实时解析补位")
 	}

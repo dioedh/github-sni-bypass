@@ -35,9 +35,9 @@ log() { type pb_log_cap >/dev/null 2>&1 && pb_log_cap; echo "$(date '+%F %T') $*
 # 火狐运行中不写：SharedPreferences 走内存缓存，退出时回写磁盘，运行中改会被覆盖甚至损坏文件。
 # 写入前后保留原属主/权限/SELinux 隔离 category，否则火狐读不到（丢了 app_data_file 的 c 标签等于目录隔离失效）。
 # 火狐退出后补写：服务启动时火狐正在跑的话，上面只能跳过。
-# ff_pref / ff_pref_js / ff_pref_watch 的实现全部在 lib/fftrust.sh（唯一真源），
-# 看护进程本体是独立入口 lib/ffwatch.sh —— 必须有自己的 argv，否则每热重启就多留一个
-# 同 argv 的壳，撞单实例判据还白耗电。
+# ff_pref / ff_pref_js / ff_pref_watch / ff_pref_tick 的实现全部在 lib/fftrust.sh（唯一真源）。
+# v5.7.2 返工：独立看护 lib/ffwatch.sh 已删除，改由哨兵 tick 每轮调用 ff_pref_tick 补写，
+# 常驻 sh 由 2 个收敛为 1 个（只有哨兵）。
 
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 [ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
@@ -48,7 +48,7 @@ CIPORT=${CIPORT:-1081}
 type state_gc >/dev/null 2>&1 && state_gc
 type rl_gc >/dev/null 2>&1 && rl_gc
 type neg_gc >/dev/null 2>&1 && neg_gc
-type doh_gc >/dev/null 2>&1 && doh_gc
+type sysdns_gc >/dev/null 2>&1 && sysdns_gc
 ARGS_BASE=${ARGS_BASE:-"-E -i 127.0.0.1"}
 # 出站切法唯一真源在 config.conf 的 ST_CIADPI_EXTRA：
 #   -r 1+s:4  TLS record 在 SNI 处切断并分 4 段重发（常规分片）

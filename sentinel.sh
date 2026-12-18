@@ -285,6 +285,22 @@ ghrp_health_guard() {
     pr_set ghrp_bad_streak "$hg_streak"
     log "上游巡检：控制面 $hg_bad 域不通:$hg_badlist（连续第 $hg_streak 轮）"
     [ "$hg_asset_bad" -gt 0 ] && log "  资源域不通（不触发重建）:$hg_asset_list"
+    # 单域即时补位（v5.7.8）：某个域上游不通就立刻只重测这一个域，不等整轮陈旧计数。
+    # 旧口径要连续 ST_GHRP_FAILS 轮才整表重建，那段时间该域的 4 条全死、前台一直 502。
+    # 判据不变：仍是该域自己的真连接实测，凑够 HINT_CAND_MAX 条就停；
+    # 补完写回 hint-all 只替换这些域的行，其它域原样保留，然后热重载给 ghrp。
+    _hg_fa=$(pr_get hint_fill_after 2>/dev/null)
+    case "$_hg_fa" in ''|*[!0-9]*) _hg_fa=0 ;; esac
+    if [ "$now_hg" -ge "$_hg_fa" ] 2>/dev/null; then
+      pr_set hint_fill_after $((now_hg + ${ST_FILL_EVERY:-300}))
+      log "单域即时补位：重测$hg_badlist $hg_asset_list（每域凑够 ${HINT_CAND_MAX:-4} 条即停）"
+      (
+        hint_refresh $hg_badlist $hg_asset_list
+        # 热快照必须落在 /data/local/tmp：/data/adb 下 adb_data_file 标签，uid2000 的 ghrp 读不到
+        cp -f /data/adb/ghsni/hint-all /data/local/tmp/ghsni-hint 2>/dev/null
+        chmod 0644 /data/local/tmp/ghsni-hint 2>/dev/null
+      ) >/dev/null 2>&1 &
+    fi
     # 落地状态不在这里判：本函数的探针带 --resolve 钉回 127.0.0.1，hosts 没接管时它照样全通，
     # 用「探针不通」当落地嫌疑的触发条件，就永远等不到触发（2026-12-17 实测：空窗 8 小时无人重落）。
     # 落地校验统一由 hosts_guard() 每 ST_HOSTS_EVERY 秒直接量 hosts 自己。
@@ -319,6 +335,37 @@ ghrp_health_guard() {
   [ "$hg_rc" != "0" ] && log "ERROR ghrp 快照重载后仍未就绪（rc=$hg_rc），下一轮再试"
 }
 
+# 候选池周期全量刷新（ST_HINT_EVERY 秒，默认 7200）。
+# 为什么需要它：池子的主路径是「当轮实测、按耗时取最快 N 条」，但重建时机过去只有
+# 「ghrp 连续陈旧」这一个被动触发点，长期不重建就一直沿用旧快照——地址劣化后要等用户
+# 撞上 502 才会被发现。这里补的是「什么时候重测」，判据仍只来自当轮实测：
+# 不记录历史地址、不优先任何上轮结果，只有「本轮谁最快谁进池」。
+# 后台执行：单次全量实测要数分钟，跟哨兵巡检串行会把整轮巡检一起堵住。
+hint_periodic_guard() {
+  [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
+  _hpg_every=${ST_HINT_EVERY:-7200}
+  _hpg_now=$(date +%s)
+  _hpg_last=$(pr_get hint_last_full 2>/dev/null)
+  case "$_hpg_last" in ''|*[!0-9]*) _hpg_last=0 ;; esac
+  [ $((_hpg_now - _hpg_last)) -ge "$_hpg_every" ] || return 0
+  # 单实例：上一轮全量还没跑完就不叠第二轮（锁目录由后台子 shell 收尾时删除）
+  _hpg_lk=/data/local/tmp/ghsni-hintfull.lk
+  mkdir "$_hpg_lk" 2>/dev/null || return 0
+  pr_set hint_last_full "$_hpg_now"
+  log "候选池周期全量刷新（周期 ${_hpg_every}s）→ 后台执行"
+  (
+    hint_refresh
+    # 热快照必须落在 /data/local/tmp：/data/adb 下 adb_data_file 标签，uid2000 的 ghrp 读不到
+    cp -f /data/adb/ghsni/hint-all /data/local/tmp/ghsni-hint 2>/dev/null
+    chmod 0644 /data/local/tmp/ghsni-hint 2>/dev/null
+    _hpg_carry=$(cat /data/adb/ghsni/hint.carry 2>/dev/null)
+    [ -n "$_hpg_carry" ] && log "周期刷新：$_hpg_carry 个域本轮候选全灭，按域覆盖沿用上轮已验活条目"
+    log "候选池周期全量刷新完成"
+    rmdir "$_hpg_lk" 2>/dev/null
+  ) >/dev/null 2>&1 &
+  return 0
+}
+
 tick() {
   # v2.4.0：代理/规则健康判定收敛到唯一负责人 fallback.sh 的 guard（每 60s 一次，
   # 它处理「代理死但规则还挂着」这个真故障，并按 ST_FB_TRY_EVERY 节流重试拉起主路径，不回纯直连）。
@@ -344,6 +391,10 @@ tick() {
   # 反代上游快照巡检（v4.8.4）：连续陈旧则重建池并热重启 ghrp，只动 ghrp 不重拉主路径
   if [ "${GHRP_ENABLE:-0}" = "1" ] && type ghrp_health_guard >/dev/null 2>&1; then
     ghrp_health_guard
+  fi
+  # 候选池周期全量刷新：按 ST_HINT_EVERY 主动重测一遍全量候选，不依赖「撞上 502」才重建
+  if [ "${GHRP_ENABLE:-0}" = "1" ] && type hint_periodic_guard >/dev/null 2>&1; then
+    hint_periodic_guard
   fi
   # v2.3.0：兜底自检（默认 60s）。只处理一种真故障——代理死了但 443 重定向还挂着，
   # 那时 GitHub 全被导向无人监听的端口、秒拒，比不通更糟。轻量：两次 iptables -S + pidof。
@@ -376,6 +427,12 @@ tick() {
       CERT_NEXT=$((now_c + ${ST_CERT_EVERY:-900}))
       ff_trust
     fi
+  fi
+  # 火狐第三方根开关看护（v5.7.2 返工）：原来是独立常驻进程 lib/ffwatch.sh（5 秒轮询，
+  # 最长 1 小时），与哨兵一起构成两个常驻 sh。现在并入本 tick：火狐在跑就置标记，
+  # 退出后补写一次，常驻 sh 收敛为 1 个。
+  if type ff_pref_tick >/dev/null 2>&1; then
+    ff_pref_tick
   fi
 }
 

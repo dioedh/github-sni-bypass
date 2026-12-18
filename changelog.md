@@ -1,4 +1,51 @@
-## v5.7.0 (331)
+## v5.7.9 (340) 候选池收口到每域 4 条 + CA 的 DER 自动派生（修火狐被反复结束）
+
+- **候选池**：`HINT_CAND_MAX` 8→4、`HINT_POOL_TOKENS=33`、`HINT_DOM_PARA=8`；每域凑够 4 条即停测，峰值并发 8×4=32 不越 33。
+- **单域补位**：哨兵巡检发现某域池空，立刻只对该域跑 `hint_refresh`（300s 节流），凑够 4 条即停，不等 2 小时周期；其它域的表行字节不动。
+- **按域子集重建**：`hint_build` 支持 `_hb_doms` 入口，`hint_refresh` 接受域列表，写回按域过滤替换。
+- **根因修复（火狐被反复结束）**：`ca.der` 缺失时 `ff_ca_audit` 的期望值为空，用户库任何文件都对不上 → 每轮判缺项 → 每轮补装并重写指纹戳 → 正在跑的 Firefox 永远「启动早于戳」被结束。新增 `ff_ca_ensure_der` 从 `ca.crt` 派生 DER，判据②加空值保护，指纹戳只在内容变化时写，`ff_trust` 增加 `_fct_ok` 才允许结束进程。
+- **验收**：`release-check.ps1` 0 失败 0 警告；设备 35 域实测 33 通，`objects`/`release-assets` 因官方候选面过窄不通。
+## v5.7.2 (333) 返工（不升版本）：权威表按语义族成表（族定义 + 域归属），去掉逐域抄写与跨族串地址
+- **需求**：35 个受管域的权威表重复率太高，要按域分档、每域各成一类，而不是把同一份地址抄 35 遍。
+- **现象**：`meta.tab` 35 行、264 个 (域,IP) 对，去重后只有 **24 个 IP**；按「候选地址集」分档只有 4 组（21 域 / 11 域 / 2 域 / 1 域）。重复比 11:1。
+- **根因**：①表是「每域一行、各抄一份」的结构，同族地址被复制 11 遍；②`metaRoles(host)` 按域名的语法大类映射角色，`.githubusercontent.com` 直接吃 `pages+git` 两组，于是 pages 组的 `.153` 被灌进内容域（内容域只认 `.133`，`.153` 必 502）；③内容域真身 `.133` 与 v6 `::154` 根本不在官方 meta 里，meta 只能靠大段×学习末位猜，猜出来的 `192.30.252.153` 这类地址同样是死位。
+- **落地**：①`src/ghrp/meta.go`：新增 `metaFamily(host)`（`core`/`api`/`pages`/`content`/`assets`/`solo`）与 `familyRoles(fam)`，族只决定取哪组官方段；`candidatesMeta` 改按族取段，`content`/`assets`/`solo` 官方无精确地址时返回空（不再拿别族大段猜末位）；v6 `/128` 只归 `pages` 族。②`src/ghrp/main.go`：`-table` 输出改两段式——`F\t<族>\t<地址集>` 每族只写一次、`D\t<域>\t<族>` 每域写归属。③`lib/hint.sh`：`hint_auth_pool` 改为先建族映射再按族取地址。④`tools/check.local.ps1`：第 32 项判据改按族（`metaFamily` + 默认 `core` 分支 + `github.io`/`githubusercontent`/`api`/`github.dev` 专属分支）加两段式表与消费侧断言。⑤`features.md` 同步口径。
+- **护栏（同轮补）**：`content` 族清空官方地址后，官方表里没有它的域级地址，实时解析一旦被投毒该域就是空池——于是补了「族内互借」：`hint_family_of` 取域所属族，`hint_family_borrow` 从同族其它域**本轮已过证书自证 + 双枪**的地址里借最多 3 条，`hint_build` 在本域全灭且无历史可沿用时调用；借来的地址同样过准入，不造任何地址。借用数落盘 `hint.borrow` 便于观测。单测（设备上，伪造 meta.tab + hint-all）：`raw` 从 `cloud` 借到 `185.199.110.133;185.199.111.133;`，`cloud` 排除自己返回空，未知族返回空。
+- **验证**：`check.ps1` **0 项失败 / 1 项警告**（WARN 仍是「没有上传基线」）；设备上跑新 `bin/ghrp -table` 输出 5 族（`core` 8 条、`api` 8 条、`pages` 8 条含 v6 `::153`、`content`/`assets`/`solo` 空）+ 每域归属行；新 `hint_auth_pool` 按族取回同一份地址（`github.com`/`api.github.com`/`github.io` 有值，`raw.githubusercontent.com`、`github.githubassets.com` 为空即交给实时解析）。
+- **影响面**：`src/ghrp/meta.go`、`src/ghrp/main.go`、`lib/hint.sh`、`tools/check.local.ps1`、`features.md`。版本保持 v5.7.2 (333)（未装机验收，不升版）；`meta.tab` 由 35 行 264 对降为 5 行族定义 + 35 行归属。
+
+## v5.7.2 (333) 返工（不升版本）：候选「降级不剔除」排序 + 每域候选行格式修
+- **需求**：①判死的候选不要剔除，只降级——又快又稳的排前面，死的排最后，其中**越早判死的越往沉**；②每轮请求重排，活过来的自己爬回前排。③（现场表格式）`hint-all` 每域必须一行「域 ip;ip;」。
+- **根因**：①`sortByMs` 把 `dead` 直接丢弃，死地址永久退出候选，池越用越小（现场 `全部候选失败（1 个）` 累计 368 次）；②`resolve()` 只返回 `scan.fastList(host,3)` 的「本轮验活」3 条，死的连候选都进不去，`rankEdges` 的降级排序无从生效；③`hint_fast`/`hint_build` 拼行时把域名写在每条候选前（`_line="$_line$域 $ip;"`），一个域 4 条候选就写成 `域 ip1;域 域ip2;…`，解析方只取首条有效，其余全是废地址（实测 `avatars0`/`avatars4`/`private-user-images` 三行如此）。
+- **落地**：①`src/ghrp/main.go`：`sortByMs` 新增 `deadAt`，活组按实测耗时升序、死组整组垫底且组内按判死时刻**倒序**（最近判死在前、最早判死沉底）；`rankEdges` 收集 `deadAt` 并传参；②`resolve()` 改为「live 3 条（`fastList`）+ `poolFor` 全池」去重合并，封顶 `raceN×raceWaves`=24，让判死的地址仍留在候选里只被降级；③`lib/hint.sh`：三处拼行改为「域名只写一次、放行首，IP 逐条追加」——`hint_fast` 主写入、`hint_build` 主写入、`hint_build` 的「沿用上一轮」awk（原 `printf "%s %s;", d, ip` 在循环内，同样把域名写在每条候选前）；沿用路径同时加 token 白名单（只认 `[0-9a-fA-F:.]`），防止把旧脏 token 再抄回池里。
+- **验证**：`check.ps1` **0 项失败 / 1 项警告**（WARN 仍为「没有上传基线」）；`bin/ghrp` 7,143,584 B，包 38 文件 / 4071.4 KB / SHA256 `55b02915…`。真机：常驻 3 进程（`ghrp`/`ciadpi`/单 `sentinel.sh`，PID 21124 PPID=1）；`hint-all` 34 行、**0 行格式异常**；`全部候选失败（1 个）` 计数 **0**；竞速条数分布 6 条 89 次、5 条 2 次、4 条 7 次、1 条 1 次（`github.dev` 仅 seed 单条）；35 域两轮验收 **34/35 → 35/35**（首轮 `resources.github.com` 502 属瞬时，日志随后「换边缘重放成功」308/6.8s）。
+- **遗留（非本轮引入）**：`gist.github.com` 系统 DNS 返回投毒值（`37.61.54.158`/`159.106.121.75`/`2001::1`），`hint_build` 判掉后该域在 `hint-all` 缺席（34 行），运行期靠 meta 次优地址仍可 302 连通；该域要修属 DNS 投毒面，不在排序口径内。
+- **影响面**：`src/ghrp/main.go`、`lib/hint.sh`、`changelog.md`。版本号保持 v5.7.2 (333)。
+
+## v5.7.2 (333) 返工（不升版本）：v4/v6 同池竞速 + 单域候选 16 → 8
+- **需求**：①v4 与 v6 要「同等竞速」——不拆成两个 IP 家族各占名额；②准入顺序是「能进 GitHub（证书自证）→ 稳定 → 快慢」，不是只比快；③单域 16 条候选太宽，砍到 8。
+- **根因**：①`candidatesMeta()` 先铺满 16 条 v4 才轮到 v6（两个 `return` 都在 v4 填满时提前返回），v6 永无位置——`meta.tab` 实测 v4=518 / v6=0，`meta6.cidrs` 那 6 条 `/128` 从未被使用；②`hint.sh` 选路 awk 按族别分配名额（v4 保底 1 条 + v6 上限 `HINT_V6_MAX`），族别参与排序；③`hint_fast()` 与 `hint_build()` 各有一道 `hint_v6_managed` 总开关（内核无 `ip6tables nat` 表就整族排除），准入被族别而非证书决定；④16 条里 `raw.githubusercontent.com` 只有 `185.199.108–111.153` 4 条是真身，其余 12 条是别家后端，75% 探针预算花在必死地址上。
+- **落地**：①`src/ghrp/meta.go`：`metaCandCap` 16 → 8；`candidatesMeta()` 改为单池——v4 精确地址与 v6 `/128` 交错输出（`v4[0],v6[0],v4[1],v6[1]…`），族别不分配名额，总数仍受 `metaCandCap` 约束；②`lib/hint.sh`：删 `hint_v6_exit`/`hint_v6_managed` 与 `_hb_v6`/`_hf_v6` 开关，`hint_build` 与 `hint_fast` 都同轮取 A+AAAA；选路 awk 去掉 `v6max` 与 `q4` 保底队列，只按实测耗时取前 `HINT_CAND_MAX`；③`config.conf`：删除 `HINT_V6_MAX`（键退役），注释改为族别不分配名额；④`tools/check.local.ps1`：两条判据按新口径重写（同池无配额、A/AAAA 同轮且无族别总开关），新增 `HINT_V6_MAX` 残留检测。
+- **装机后现场缺陷（已修）**：①`hint_fast` 里 `hint_sysdns` 输出末尾无换行，命令替换把 v6 末条与 v4 首条粘成 `…::154185.199.109.133` 这种无效地址 → 改用 `printf '%s\n---\n%s\n'` + awk 两族交错输出；②`inGitHub` 只拿 v4 段集合判归属，v6 地址必然不匹配 → 每条 v6 候选都被 `filterGitHub` 判「非官方网段」丢弃（`meta.tab` v6 恒为 0 的真因，日志 `丢弃非官方网段候选：2606:50c0:8000::153`）→ `parseMeta` 保留 v6 全量段到 `rawNets6`，`inGitHub` 按族比对（v4 对 v4 段、v6 对 v6 段）；③`HINT_CAND_MAX` 4 → 6：v6 单个 PoP 死活不一（实测 `8000::153` 200/0.76s、`8001::153` 000/8s），4 条时撞两条死 PoP 就整域 502，多留两条活边缘不设族别名额。
+- **验证**：`check.ps1` **0 项失败 / 1 项警告**（WARN 为「没有上传基线」，非本轮引入）；`bin/ghrp` 重编 7,143,584 B；最终包 38 文件 / 4070.9 KB / SHA256 `ad1c818b…`。真机验收：常驻 3 进程（`ghrp`/`ciadpi`/唯一 `sentinel.sh`）；`meta.tab` 每域上限 8 条、v6 已进表；`hint-all` 里 v6 真实进池；35 域实测 **30 通 / 5 不通**，不通全为 `*.githubusercontent.com`；同刻手测 `8000::154` 301/0.66s、`8001::153` 000/8s、v4 `185.199.108.133` 000/10s、`185.199.111.133` 301/1.6s —— 属边缘 PoP 死活不一，不是判据问题。
+- **影响面**：`src/ghrp/meta.go`、`lib/hint.sh`、`config.conf`、`tools/check.local.ps1`、`features.md`、`README.txt`。版本号保持 v5.7.2 (333)。
+
+## v5.7.2 (333) 返工（不升版本）：常驻 sh 2 → 1
+- **需求**：真机「进程管理」里能看到一串同名 `sh`，要求把模块常驻进程收成一个。
+- **根因**：①`lib/ffwatch.sh` 是独立常驻看护（`while pidof 火狐; sleep 5`，最长 1 小时），与哨兵并存 → 常驻 sh 永远是 2 个以上；②巡检期多出来的同名 `sh` 是命令替换 `$(...)` 的瞬态子壳（busybox/mksh 子壳继承 argv，`ps` 里显示成同一脚本名），会随该轮结束退出，不是泄漏。
+- **落地**：①`lib/fftrust.sh` 的 `ff_pref_watch` 改为「火狐在跑只置 `ffpref.pending` 标记，否则立即写」，新增 `ff_pref_tick` 供哨兵每轮巡检调用（标记存在且火狐已退出才补写一次）；②`sentinel.sh` 的 `tick` 末尾接管 `ff_pref_tick`；③删除 `lib/ffwatch.sh`；④`clean.sh` 对 `ffwatch.sh` 只保留历史残留清理；⑤同步 `service.sh`/`warmup.sh` 失实注释。
+- **验证（真机 PKR110 / Android 14）**：全停后单次启动，稳态 **3 个进程**：`sentinel.sh`（唯一 sh）+ `ghrp` + `ciadpi`，`ffwatch` 归零；`ghrp` 监听 127.0.0.1:443 与 [::1]:443，`ciadpi` 监听 1081；日志「预热完成：35 域各撞一次，失败 0」；35 域验收 **33 通 / 2 不通**（`github.io`、`github.githubassets.com` 仍为已知 Fastly 边缘 502）。
+- **影响面**：`lib/fftrust.sh`、`sentinel.sh`、`clean.sh`、`service.sh`、`lib/warmup.sh`、`config.conf`（`DOM_CORE` 同步去掉 `githubstatus.com`，否则静态检查报「分组与受管清单不一致」）。版本号保持 v5.7.2 (333)，包重打 38 文件 / 4071.1 KB / SHA256 `c7b974e3…`。
+
+## v5.7.1 (332) 返工（不升版本）
+- **需求**：彻底砍掉全部第三方解析通道（腾讯 `doh.pub`、阿里 `dns.alidns.com`、RIPE ASN、学习表），上游候选只「动态跟随系统 DNS」。
+- **落地**：①新增 `src/sysdns/main.go` + `bin/sysdns`（原始 RFC1035 报文，A/AAAA，UDP 1.5s，TC 转 TCP），直接问当前活动网络的 `DnsAddresses`，绕开受管域被 hosts 劫持成 `127.0.0.1` 的回环答案；②`lib/hint.sh` 删 `doh_src_*`/`hint_doh*`/`doh_gc`，新增 `sysdns_servers`（按活动网络号取服务器、`SYSDNS_TTL=60` 缓存、换网立即重读）、`sysdns_gc`、`hint_sysdns`；③`lib/meta.sh` 删 `meta_doh`/`meta_fetch_doh`/`meta_try_ripe` 及其分支；④`config.conf` 删 6 个第三方解析键、新增 `SYSDNS_TTL=60`。
+- **启动期缺陷（本轮真根因）**：`ghrp_start` 先 `cat hint-all` 再起进程，而 `hint_build` 是 36 域 × 每域最多 `HINT_POOL_MAX=10` 条的真 TLS 实测（每条 1 次 TCP + 2 次 TLS、间隔 2s、并发 `HINT_PARA=5`），实测一轮 **>5 分钟**；冷启读到空串 → `-hint ""`、`-hintfile` 不存在 → `ghrp` 以空池启动，受管域全 502 秒拒（日志「扫描表里该域暂无可用边缘」）。
+- **修法**：①新增 `hint_fast()`：只按系统 DNS 直出候选（每域 ≤ `HINT_CAND_MAX` 条，不做 TLS 实测），设备实测 **11 秒出 35 域**；②`hint_get` 改为「fast 先落盘 → 后台 `hint_build` 收敛后覆盖同一份文件」；③`ghrp_start` 读到空 `hint-all` 时用 `hint_fast` 顶上再起进程；④系统 DNS 有答案时单域候选面由 `HINT_POOL_MAX` 收敛到 `HINT_CAND_MAX`；⑤`HINT_PARA` 5 → 12。
+- **验证（真机 PKR110 / Android 14）**：36 域 uid2000 经本机反代实测 **33/36 首轮通过**（改前 27/36），剩余 `githubstatus.com`、`avatars3.githubusercontent.com` 重测即 301/302 通过；`github.io` 边缘抖动（502、502、第三次 301/10.7s）。静态检查 `0 失败 / 1 警告`（唯一 WARN 为「没有上传基线」，改前既有）。
+- **影响面**：`src/sysdns/*`、`bin/sysdns`、`lib/hint.sh`、`lib/meta.sh`、`lib/ghrp.sh`、`service.sh`、`config.conf`、`tools/check.local.ps1`、`README.md`、`README.txt`、`features.md`。版本号保持 v5.7.1 (332)，`dist\github-sni-bypass-v5.7.1.zip` 覆盖重打（39 文件 / 4071.7 KB / SHA256 `f635eb03…`）。
+
+
 - **现象（真机现场）**：模块自签 CA 登记进用户库后，系统挂出「受到不明第三方的监控」常驻通知（`pkg=android` / `tag=DevicePolicyManager` / `id=33` / `channel=SECURITY`）；同时火狐对用户库锚的枚举不稳。
 - **证据（SDK35 设备逐目录对照）**：reader（`AndroidCAStore` / 无参 `TrustedCertificateStore` 构造）实测只枚举 `/data/misc/keychain/cacerts-added`；上一版 writer 写到 `/data/misc/user/0/cacerts-added` 那份 reader 扫不到（`present=0`）；把同一张 `ca.crt`（PEM 680B）拷进 legacy 目录并 `chown 1000:1000` / `chmod 644` / 沿用目录 `keychain_data_file` 标签后，helper `present=1 alias=user:ab6d7867.0 roots=1`。
 - **根因（writer 与 reader 目录不一致）**：`CertHelper` 的 writer（反射三参构造器）显式传 per-user 目录，reader（无参构造 + `AndroidCAStore`）走 Conscrypt 默认用户库根 `/data/misc/keychain`；登记落进了 reader 不扫的目录，等于用户库条目对枚举方不存在。

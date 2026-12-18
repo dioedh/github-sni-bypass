@@ -1,9 +1,9 @@
 {
-  "version": "v5.7.1",
-  "versionCode": 332,
-  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v5.7.1/github-sni-bypass-v5.7.1.zip",
-  "sha256": "e84b06c9d8426eeccfc63c570c082f5a2ae8d0797b4ba3988f961350d6abfbea",
-  "zipSize": 3235495,
-  "changelog": "反代接管口径按现状重写：自签 CA 系统库供 Chrome/系统浏览器、用户库供火狐导入（不再标「仅火狐」）；观测日志路径对齐状态目录；卸载补清打点数据目录。",
-  "changelogFull": "v5.7.1（332）：①主页与介绍口径按当前本机回环反代版本重写，信任链改为双轨——系统库 bind 供走系统 Conscrypt 的 Chrome/系统浏览器，用户库登记供火狐导入，去掉旧版「仅火狐」表述；②分层观测日志 stage.log 默认路径从旧模块 id 目录对齐到状态目录 /data/adb/ghsni/log，避免卸载残留；③uninstall.sh 补清骨架约定的打点数据根 /data/adb/<id>/run。系统库 bind、nat 分流、ghrp 二进制、hint 选路与常驻进程数未动。"
+  "version": "v5.7.9",
+  "versionCode": 340,
+  "zipUrl": "https://github.com/dioedh/github-sni-bypass/releases/download/v5.7.9/github-sni-bypass-v5.7.9.zip",
+  "sha256": "479119e4c8c3fd87946cc2f547c730ccd81ba868f9de98cbbc51bd5eb128c2bc",
+  "zipSize": 4178745,
+  "changelog": "候选池改为每域 4 条、实测并发令牌桶 33；某域池空立刻只补该域；CA 的 DER 自动派生，修掉火狐被反复结束。",
+  "changelogFull": "v5.7.9（340）：①hint_build 支持按域子集重建，hint_refresh 可只刷指定域；②config 调为 HINT_CAND_MAX=4、HINT_POOL_TOKENS=33、HINT_DOM_PARA=8；③哨兵巡检发现死域时只对该域即时补位（300s 节流），凑够 4 条即停，不等 2 小时周期；④新增 ff_ca_ensure_der，ca.der 缺失时从 ca.crt 派生，修掉 ff_ca_audit 期望值为空导致每轮判缺项、每轮重写指纹戳、正在跑的火狐被反复结束；⑤ff_trust 增加 _fct_ok，证书确实就位才允许结束火狐进程。"
 }

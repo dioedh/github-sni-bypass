@@ -1,10 +1,10 @@
 #!/system/bin/sh
 # lib/warmup.sh —— 启动预热（独立入口，独立 argv）
 #
-# 从 service.sh 的内联子壳拆出来的原因同 lib/ffwatch.sh：fork 出来的子壳继承父进程
-# argv，命令行仍是 `sh …/service.sh`，每热重启就多留一个同 argv 的壳，撞单实例判据、
-# 白耗电。独立成文件后 argv 是 warmup.sh，归属判据数得清。
-# 单实例锁同 ffwatch：mkdir 原子；上次被 kill -9 留下的死锁靠 kill -0 判活后清掉。
+# 从 service.sh 的内联子壳拆出来的原因同当年拆 lib/ffwatch.sh（该文件已于 v5.7.2 并入哨兵删除）：
+# fork 出来的子壳继承父进程 argv，命令行仍是 `sh …/service.sh`，每热重启就多留一个同 argv 的壳，
+# 撞单实例判据、白耗电。独立成文件后 argv 是 warmup.sh，归属判据数得清。
+# 单实例锁：mkdir 原子；上次被 kill -9 留下的死锁靠 kill -0 判活后清掉。
 
 MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass

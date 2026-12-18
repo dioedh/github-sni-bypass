@@ -303,11 +303,11 @@ if ($hintTxt -match '/32') {
 #     记录 TTL；族别配额。准入只认本轮实测：不存在好值免探档与 spare 补位档。
 foreach ($pair in @(
     @{ File = 'lib/hint.sh'; Sym = 'tcp_pre' },
-    @{ File = 'lib/hint.sh'; Sym = 'doh_src_ok' },
-    @{ File = 'lib/hint.sh'; Sym = 'doh_src_bad' },
+    @{ File = 'lib/hint.sh'; Sym = 'sysdns_servers' },
+    @{ File = 'lib/hint.sh'; Sym = 'hint_sysdns' },
     @{ File = 'lib/hint.sh'; Sym = 'cache_ttl' },
     @{ File = 'service.sh'; Sym = 'neg_gc' },
-    @{ File = 'service.sh'; Sym = 'doh_gc' }
+    @{ File = 'service.sh'; Sym = 'sysdns_gc' }
 )) {
     $p = Join-Path $Root $pair.File
     if (-not (Test-Path -LiteralPath $p)) {
@@ -330,27 +330,21 @@ if ($hintTxt -match 'tcp_pre "\$2"' -and $hintTxt -match '--resolve' -and $hitRe
 } else {
     Add-Result 'FAIL' ("hint_score 判据断裂或已退役档回潮：{0}" -f ($hitRetired -join ', '))
 }
-# 族别配额：选取 awk 必须带 v6 上限与 v4 补位队列
-if ($hintTxt -match 'v6max' -and $hintTxt.Contains('q4[++nq4]')) {
-    Add-Result 'OK' '候选选取带族别配额（v4 至少一条 / v6 上限）'
+# 族别同池：选取 awk 不得再按族别分配名额（无 v6max、无 v4 保底队列），只按耗时取前 N
+if ($hintTxt -notmatch 'v6max' -and -not $hintTxt.Contains('q4[++nq4]') -and $hintTxt -match 'if \(n < cap\) out\[n\+\+\] = \$2') {
+    Add-Result 'OK' '候选选取同池竞速：族别不分配名额，按耗时取前 N'
 } else {
-    Add-Result 'FAIL' '候选选取缺族别配额，同族候选仍可占满名额'
+    Add-Result 'FAIL' '候选选取仍按族别配额（v6max / v4 保底位），v4 与 v6 未同池竞速'
 }
-# 12) v6 纳管门：v6 族只有当内核有 ip6tables nat 表（能 REDIRECT 进 ciadpi 分片）时才进候选。
-#     反向探针：只要出现 hint_v6_exit 单独决定 _hb_v6（没有 hint_v6_managed 与它同条件），
-#     就等于把「有 v6 出口但管不到」的裸连值放回主池——那正是 raw/release-assets 整域 502 的来路。
-#     判据出处：2dust/v2rayNG RootProxyManager.kt "Most stock kernels have no ip6tables nat table"。
-if (-not $hintTxt.Contains('hint_v6_managed()')) {
-    Add-Result 'FAIL' '缺 hint_v6_managed 判据：v6 未纳管仍会进候选，裸连族无拦'
-} elseif ($hintTxt -match 'if\s+hint_v6_exit\s*&&\s+hint_v6_managed') {
-    Add-Result 'OK' 'v6 纳管门在役：无 ip6tables nat 表时 v6 不进候选（有出口但管不到则留空给 -seed）'
-} elseif ($hintTxt -match 'GHRP_ENABLE' -and $hintTxt -match '_hb_v6\s*=\s*1') {
-    # v5.0.3 曾以「纯反代下用户侧不裸连」为由，让 GHRP_ENABLE=1 也放 v6 进候选。
-    # 该前提已被 2026-12-17 现场推翻：ghrp 以 uid2000 回源，v4 443 命中 REDIRECT 进 ciadpi，
-    # v6 443 无任何规则（内核无 ip6tables nat）——v6 候选就是裸连，竞速赢了也拿不回合格首响应。
-    Add-Result 'FAIL' 'v6 纳管门被 GHRP_ENABLE 绕过：ghrp 自身 v6 回源仍是裸连，v6 不许进候选'
+# 12) v4/v6 同池：候选清单必须同时取 A 与 AAAA，且不得存在按族别把整族挡在门外的 _hb_v6 开关。
+#     旧「v6 纳管门」（只在内核有 ip6tables nat 表时才收 v6）已退役：准入交给证书自证，
+#     2026-12-18 实测 2606:50c0:8000::153 → 200/0.66s、8001::153 → 200/2.97s，裸连可用。
+if ($hintTxt -match '_hb_v6\s*=') {
+    Add-Result 'FAIL' '仍有 _hb_v6 族别总开关：v6 会被整族排除，v4/v6 未同等竞速'
+} elseif ($hintTxt -match 'hint_sysdns\s+"?\$_hb_x"?\s+AAAA' -and $hintTxt -match 'hint_sysdns\s+"?\$_hb_x"?\s+A\s') {
+    Add-Result 'OK' 'v4/v6 同池参与：A 与 AAAA 同轮解析，无族别总开关'
 } else {
-    Add-Result 'FAIL' 'v6 纳管门未接线：_hb_v6 仍只由 hint_v6_exit 判定'
+    Add-Result 'FAIL' '候选清单未同时取 A/AAAA，v6 无法与 v4 同池竞速'
 }
 # 13) 双枪确认：hint_score 必须对同一候选连打两枪 TLS，两枪都过才写 score。
 #     反向探针：只有一次 hint_tls_once 调用（单枪）等于把抖动样本当稳态。
@@ -371,6 +365,27 @@ if ($hintNoTmpl -and $hintIpHit.Count -eq 0 -and $v4cfgLeft.Count -eq 0 -and $au
     Add-Result 'OK' '候选面纯动态：无写死段/末位/第三方池，无 IPv4 字面量；权威表已接入，无自建学习表'
 } else {
     Add-Result 'FAIL' ("候选面仍有静态残留：模板已删={0}，IPv4 字面量行={1}，退役键残留={2}，接线={3}" -f $hintNoTmpl, $hintIpHit.Count, $v4cfgLeft.Count, $authWired)
+}
+# 14b) 学习表永久禁用（用户 2026-12-18 明令）：跨轮累积“学过的末位/学过的地址”这类表一律不许再出现。
+#     为什么用机器判据而不是写在文档里：这类表写进去当年是为了让大段能展开，但它会把投毒值、
+#     旧 PoP 的末位固化下来，越跑越偏；靠人记“别再用了”必然会回潮，所以把它做成红了就过不去的检查。
+#     扫描面 = 全部 sh + Go 源码 + config（不含 tools 自身，避免判据字符串自匹配）。
+$learnPat = '学习表|学习末位|hint_learn|learn\.v4|learnedTable|learned_table'
+$learnFiles = @(
+    (Get-ChildItem -LiteralPath $Root -Filter *.sh -File -ErrorAction SilentlyContinue),
+    (Get-ChildItem -LiteralPath (Join-Path $Root 'lib') -Filter *.sh -File -ErrorAction SilentlyContinue),
+    (Get-ChildItem -LiteralPath (Join-Path $Root 'src/ghrp') -Filter *.go -File -ErrorAction SilentlyContinue),
+    (Get-Item -LiteralPath (Join-Path $Root 'config.conf') -ErrorAction SilentlyContinue)
+) | Where-Object { $_ }
+$learnHit = @()
+foreach ($f in $learnFiles) {
+    $hits = Select-String -LiteralPath $f.FullName -Pattern $learnPat -Encoding UTF8 -ErrorAction SilentlyContinue
+    foreach ($h in $hits) { $learnHit += ('{0}:{1}: {2}' -f $h.Filename, $h.LineNumber, $h.Line.Trim()) }
+}
+if ($learnHit.Count -eq 0) {
+    Add-Result 'OK' '学习表已彻底退役：全部 sh/Go/config 中无“学习表/学习末位/learn 表”引用（永久禁用，机器判据）'
+} else {
+    Add-Result 'FAIL' ('学习表回潮（用户明令禁止）：' + ($learnHit -join ' | '))
 }
 # 15) 证书巡检（v5.6.5）：用户库目录对齐本机 reader 实测枚举口径，巡检入口只有一个，缺项要能补装。
 #     口径：SDK35 实测 AndroidCAStore 只枚举 /data/misc/keychain/cacerts-added（Conscrypt 默认
@@ -418,12 +433,19 @@ if ($null -ne $negTtl -and $cfgRetired.Count -eq 0) {
 } else {
     Add-Result 'FAIL' ("负缓存缺失或退役配置未清：{0}" -f ($cfgRetired -join ', '))
 }
-foreach ($kv in @('DOH_OK_TTL', 'TTL_MIN', 'TTL_MAX', 'TCP_TO', 'HINT_V6_MAX')) {
+foreach ($kv in @('SYSDNS_TTL', 'TTL_MIN', 'TTL_MAX', 'TCP_TO')) {
     if ($cfgTxt -cmatch ("(?m)^" + $kv + "\s*=\s*\d+")) {
         Add-Result 'OK' ("config.conf {0} 在役" -f $kv)
     } else {
         Add-Result 'FAIL' ("config.conf 缺 {0}" -f $kv)
     }
+}
+# HINT_V6_MAX 已退役（族别不再分配名额）：config.conf 与 hint.sh 都不得再出现这个键
+$v6MaxLeft = @(@{n='config.conf'; t=$cfgTxt}, @{n='lib/hint.sh'; t=$hintTxt}) | Where-Object { $_.t -match 'HINT_V6_MAX' }
+if ($v6MaxLeft.Count -eq 0) {
+    Add-Result 'OK' 'HINT_V6_MAX 已彻底退役（配置与脚本均无残留）'
+} else {
+    Add-Result 'FAIL' ("HINT_V6_MAX 仍残留在：{0}" -f (($v6MaxLeft | ForEach-Object { $_.n }) -join ', '))
 }
 # 缓存周期跟随记录 TTL：必须落 hint.ttl 且 hint_get/seed_get 经 cache_ttl 读它
 if ($hintTxt -match 'hint\.ttl' -and $hintTxt -match 'cache_ttl') {
@@ -1051,13 +1073,23 @@ $n32cfg = if ($cd32.Count -gt 0) {
 $ok32cfg = ($n32cfg -ge 18) -and ($n32cfg -eq $gAll.Count)
 $ok32n = $g31 -match 'flag\.String\("domains"' -and $g31.Contains('managedDomains := splitList(*domains)') -and
     -not ($g31 -match 'var managedDomains = \[\]string\{')
-# 纯动态（v5.7.0）：候选不再由写死族生成。覆盖性由 metaRoles 保证——每个受管域都有角色，
-# 未列出的域必须落到默认 web/git 分支；官方 pages / 资源域 / v6 精确地址各有专门分支。
+# 纯动态（v5.7.3 起按语义族）：候选不再由写死族生成。覆盖性由 metaFamily 保证——
+# 每个受管域都能落到一个族，未列出的域必须落到默认 core 分支；pages / api / content /
+# assets / solo 各有专门分支，族只决定「取哪组官方段」，不再按域名的语法大类乱配。
 $g32m = [IO.File]::ReadAllText((Join-Path $Root 'src\ghrp\meta.go'), [Text.Encoding]::UTF8)
-$ok32v6 = $g32m.Contains('func metaRoles(host string) []string') -and $g32m.Contains('return []string{"web", "git"}')
-$ok32v6b = $g32m.Contains('host == "github.io", host == "githubstatus.com"') -and
-    $g32m.Contains('strings.HasSuffix(host, ".githubusercontent.com")')
-$ok32assets = $g32m.Contains('wantV6') -and $g32m.Contains('metaCandCap')
+$ok32v6 = $g32m.Contains('func metaFamily(host string) string') -and $g32m.Contains('return "core"')
+$ok32v6b = $g32m.Contains('host == "github.io"') -and
+    $g32m.Contains('strings.HasSuffix(host, ".githubusercontent.com")') -and
+    $g32m.Contains('host == "api.github.com"') -and $g32m.Contains('host == "github.dev"')
+# 权威表必须是两段式：F 行「族→地址集」只写一次，D 行「域→族」写归属；
+# 消费方 hint_auth_pool 必须按族取，不许再按域逐行抄。
+$h32 = [IO.File]::ReadAllText((Join-Path $Root 'lib\hint.sh'), [Text.Encoding]::UTF8)
+$ok32assets = $g31.Contains('fmt.Printf("F\t%s\t%s\n"') -and $g31.Contains('fmt.Printf("D\t%s\t%s\n"') -and
+    $h32.Contains('$1 == "F"') -and $h32.Contains('$1 == "D"')
+# 族内互借护栏：内容族的域级地址只能来自实时解析，解析被投毒时该域就是空池。
+# 同族各域共用同一批边缘，必须能借用同族已验活的地址，否则「分类」会变成「整域上不去」。
+$ok32borrow = $h32.Contains('hint_family_borrow()') -and $h32.Contains('hint_family_of()') -and
+    $h32.Contains('_hb_borrow=$(hint_family_borrow') -and $h32.Contains('hint_family_of "$_hb_x"')
 # 候选生成只许一条路：candidates() 调 candidatesMeta()；写死 expand/weave 已整段退役。
 $ok32origin = (-not ($codeOnly -match 'expand\(|expand6\(|weave\(')) -and $g31.Contains('p.candidatesMeta(host)')
 $w32 = [IO.File]::ReadAllText((Join-Path $Root 'lib\warmup.sh'), [Text.Encoding]::UTF8)
@@ -1068,10 +1100,10 @@ $ok32warm = $w32.Contains('${GHRP_DOMAINS}') -and $w32.Contains("tr ',' ' '") -a
 # 把整串当一个 token，只撞 1 次、必失败。
 $g32b = [IO.File]::ReadAllText((Join-Path $Root 'lib\ghrp.sh'), [Text.Encoding]::UTF8)
 $ok32pre = $g32b.Contains("for _d in `$(printf '%s' `"`${GHRP_DOMAINS:-}`" | tr ',' ' ')")
-if ($ok32cfg -and $ok32n -and $ok32v6 -and $ok32v6b -and $ok32assets -and $ok32origin -and $ok32warm -and $ok32pre) {
-    Add-Result 'OK' "纳管域 $n32cfg 个与候选面同步（纯动态：metaRoles 覆盖全部角色且有默认分支、无写死 expand/weave、预热清单从 GHRP_DOMAINS 派生且按逗号切分）"
+if ($ok32cfg -and $ok32n -and $ok32v6 -and $ok32v6b -and $ok32assets -and $ok32borrow -and $ok32origin -and $ok32warm -and $ok32pre) {
+    Add-Result 'OK' "纳管域 $n32cfg 个与候选面同步（纯动态：metaFamily 覆盖全部族且有默认分支、权威表两段式、族内可互借已验活地址、无写死 expand/weave、预热清单从 GHRP_DOMAINS 派生且按逗号切分）"
 } else {
-    Add-Result 'FAIL' "纳管面缺项：cfg=$n32cfg($ok32cfg) go=$ok32n 角色覆盖=$ok32v6 专属分支=$ok32v6b 动态上限=$ok32assets 无写死族=$ok32origin warm=$ok32warm pre=$ok32pre"
+    Add-Result 'FAIL' "纳管面缺项：cfg=$n32cfg($ok32cfg) go=$ok32n 族覆盖=$ok32v6 专属分支=$ok32v6b 两段式表=$ok32assets 族内互借=$ok32borrow 无写死族=$ok32origin warm=$ok32warm pre=$ok32pre"
 }
 
 # ---- 33. /proc/<pid>/cmdline 只许走有界封装（v5.5.8 根因修复）------------------------

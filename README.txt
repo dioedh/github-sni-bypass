@@ -12,7 +12,7 @@
 - **只管 GitHub 的流量**。iptables 只把 GitHub 网段与动态 `/32` 的出站 TCP 443 重定向到本地代理，其它网站的 443 完全不碰。
 - **TLS 分片过阻断**。在 ClientHello 的 SNI 位置切出 TLS 记录，让中间设备拼不出完整 SNI。
 - **hosts 自己写自己挂**。受管域条目写进工作副本并 bind mount 到 `/system/etc/hosts`，一律指到本机回环 `127.0.0.1` 与 `::1`；真实 v4/v6 只作为反代上游候选喂给 ghrp，不写进 hosts。
-- **上游候选不盲信**。双 DoH 源答案取交集，单源独有的投毒值不进池；每条上游 IP 先过可信前缀族，再过归属门（先剔回环 / 私网等保留段，再按基线 ∪ meta 公告段判归属）；两级判活——先过纯 TCP 预筛，再经带 CA 校验的 GET 实测，双枪确认才入池；坏节点进短负缓存复查，缓存周期跟随解析记录 TTL；核心域解析为空或全部探死时，取 meta 公告 `/32` 单地址补救。
+- **上游候选不盲信**。地址只来自当前网络的系统 DNS（动态跟随：按活动网络取 DNS 服务器，换网立即重读；解析走 `bin/sysdns` 直发报文，绕开受管域被 hosts 劫持的回环答案），不用任何第三方公共解析；每条上游 IP 先过可信前缀族，再过归属门（先剔回环 / 私网等保留段，再按基线 ∪ meta 公告段判归属）；两级判活——先过纯 TCP 预筛，再经带 CA 校验的 GET 实测，双枪确认才入池；坏节点进短负缓存复查，缓存周期跟随解析记录 TTL；核心域解析为空或全部探死时，取 meta 公告 `/32` 单地址补救。
 - **表外的 GitHub IP 也管**。反代上游已在用、但不在云端网段里的地址，自动补成 `/32` 重定向规则，上游候选一刷新就同步。
 - **哨兵自愈**。进程或规则丢了自动拉起；单实例按 PID 选主，内存跑飞由看护重建；上游快照陈旧按阈值处置，不回纯直连。
 - **本地 CA 信任**。CA 挂进系统证书库供 Chrome / 系统应用；另经 helper 登记进 Conscrypt 用户库供火狐企业根枚举。模块在火狐未运行时自动打开「允许第三方 CA」引擎开关，卸载回退该键；不装私钥、不加 trust-all hook。
@@ -53,8 +53,9 @@ adb shell su -c "sh /data/adb/modules/github-sni-bypass/action.sh status"
 编辑 `/data/adb/modules/github-sni-bypass/config.conf`，主要分组：
 
 - **分片 / 端口**：`ARGS_BASE`、`CIPORT`、`TCP_PORT`。
-- **上游选路**：`HINT_POOL_MAX`、`HINT_CAND_MAX`、`HINT_PARA`、`HINT_STABLE_TO`、`TCP_TO`、`HINT_V6_MAX`、`NEG_TTL`、`TTL_MIN` / `TTL_MAX`、`SEED_MAX`、`DYN_RULES` / `DYN_MAX` / `DYN_SUFFIX`。
-- **纯净归属**：`GH_TRUST`、`ST_PURITY_EVERY`、`GHRP_DOH` / `GHRP_DOH_TO`。
+- **上游选路**：`HINT_POOL_MAX`、`HINT_CAND_MAX`、`HINT_PARA`、`HINT_STABLE_TO`、`TCP_TO`、`NEG_TTL`、`TTL_MIN` / `TTL_MAX`、`SEED_MAX`、`DYN_RULES` / `DYN_MAX` / `DYN_SUFFIX`。
+- **族别口径**：v4 / v6 同池竞速，不分配名额；准入统一为「证书自证 → 纯净 → 稳定 → 耗时」。
+- **纯净归属**：`GH_TRUST`、`ST_PURITY_EVERY`、`SYSDNS_TTL`（系统 DNS 清单缓存秒数，换网立即重读）。
 - **哨兵巡检**：`ST_INTERVAL`、`ST_FAILS`、`ST_REVIVE_COOLDOWN`、`ST_FB` / `ST_FB_EVERY` / `ST_FB_TRY_EVERY`、`ST_GHRP_EVERY` / `ST_GHRP_FAILS` / `ST_GHRP_RETRY_EVERY` / `ST_GHRP_TO`、`ST_CERT` / `ST_CERT_EVERY`、`ST_RSS_LIMIT_MB`。
 - **清单分组**：`GHRP_DOMAINS`（受管域名唯一真源）、`DOM_CORE` / `DOM_ASSET` / `DOM_STATIC`、`RS_HOSTS_SKIP`。
 - **日志**：`LOG_MAX`、`GHLOG_MAX`、`STAGE_LOG`。

@@ -234,9 +234,6 @@ func (p *proxy) scanOne(ctx context.Context, host, ip string) (*scanCtx, bool) {
 	hctx, hcancel := context.WithTimeout(ctx, scanHTTPSTimeout)
 	c.avail = p.probeHTTPS(hctx, host, ip)
 	hcancel()
-	if c.avail {
-		// 纯动态候选的大段末位只认这份表，不学习就等于每次都从零猜。
-	}
 
 	// ③ ScanElapsedMiddleware：总耗时即 Elapsed（端口 + 握手 + 首响应）。
 	c.elaps = time.Since(t0)

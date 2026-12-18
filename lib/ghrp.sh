@@ -47,6 +47,12 @@ ghrp_start() {
   # 改为：启动只读上一轮快照（纯文件读，毫秒级）立刻拉起 ghrp；重建丢后台，结果写回
   # hint-all 后 cp 到 -hintfile，由二进制 watchHint（20s 周期内容比对）原地换池。
   _gp_hint=$(cat "${STATE_DIR:-/data/adb/ghsni}/hint-all" 2>/dev/null)
+  # 冷启无快照时用系统 DNS 直出表顶上（v5.7.1）：hint_fast 只发 DNS 查询、不做 TLS 实测，
+  # 36 域约 10 秒出全表；否则这里读到空串，ghrp 以空池启动，受管域全部 502 秒拒。
+  if [ -z "$_gp_hint" ]; then
+    _gp_hint=$(hint_fast 2>/dev/null)
+    [ -n "$_gp_hint" ] && printf '%s\n' "$_gp_hint" > "${STATE_DIR:-/data/adb/ghsni}/hint-all" 2>/dev/null
+  fi
   _gp_seed=$(cat "${STATE_DIR:-/data/adb/ghsni}/seed" 2>/dev/null)
   # 热重载文件的落点必须在降权进程读得到的 SELinux 标签下：
   # /data/adb/ghsni 下全是 u:object_r:adb_data_file:s0，uid2000 实测 open 直接 EACCES；
