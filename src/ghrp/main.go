@@ -1126,14 +1126,19 @@ func isFastlyFamily(host string) bool {
 		"github.githubassets.com":
 		return true
 	}
-	// 下载域（objects / release-assets）刻意不走这一族：现场 `全部候选失败（24 个）`
-	// 的成因就是内置段族占了首波，把这轮实测可用的 hint 候选（如 20.207.73.89）
-	// 推到 15s 预算之外，好 IP 一次都没被试到。它们改走 hint 前置，
-	// 竞速/首响应校验/判死淘汰/成功记忆全部不变，地址仍由实测与 meta 驱动，不写死。
-	if host == "objects.githubusercontent.com" || host == "release-assets.githubusercontent.com" {
-		return false
-	}
 	return false
+}
+
+// raceOnlyHost 报告该域是否必须每轮实测竞速选路，不许用缓存的好 IP 直取。
+//
+// 资产下载域（objects / release-assets）刻意不归入 Fastly 族：现场「全部候选失败
+// （24 个）」的成因是内置段族占了首波，把这轮实测可用的 hint 候选（如 20.207.73.89）
+// 推到 15s 预算之外，好 IP 一次都没被试到，故它们改走 hint 前置。
+// 它们同时也不许走「已知好 IP 直取」：可用边缘漂移后，缓存的旧 IP 要先吃满一次
+// 拨号超时才回落竞速，实测首包被拖到 8~10s。竞速、首响应校验、判死淘汰、成功记忆
+// 全部保留，地址仍由本轮实测与官方 meta 驱动，不写死任何 IP。
+func raceOnlyHost(host string) bool {
+	return host == "objects.githubusercontent.com" || host == "release-assets.githubusercontent.com"
 }
 
 func isGitHubWeb(host string) bool {
@@ -1192,7 +1197,12 @@ func (p *proxy) dialUpstream(ctx context.Context, host string) (net.Conn, string
 	// 就同时要几十×4 个拨号令牌，全部挤在 dialSem 上排队，就绪被拖到 8 秒
 	// （现场 raw 就绪=7.957s）。稳态下这一条已知好 IP 就够用，只有它拨不通
 	// （该域上已被判死或真挂了）才回落到竞速重选，把「正常浏览」和「重新选路」拆开。
-	if !directHost && good != "" && !p.edgeDead(host, good) {
+	// 资产下载域（objects / release-assets）不走快速通道：这两域的可用边缘随分发
+	// 漂移到别的段，缓存的「已知好 IP」往往已死，直取要先吃满一次拨号超时才回落竞速，
+	// 实测把首包拖到 8~10s（ghrp.log：已知好 IP 185.199.109/111.133 拨号失败
+	// context deadline exceeded，回落竞速）。两域候选本来就短，直接按实测毫秒竞速
+	// 择优即可；候选仍来自它自己的权威清单，不写死任何 IP。
+	if !directHost && good != "" && !p.edgeDead(host, good) && !raceOnlyHost(host) {
 		tFast := time.Now()
 		tc, err := p.upstreamTLS(ctx, good, host, false, 0)
 		fastMs := time.Since(tFast).Milliseconds()
