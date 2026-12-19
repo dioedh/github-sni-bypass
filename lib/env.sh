@@ -35,9 +35,18 @@ fi
 # 纯净度门：依赖上面 meta 算出的 GH_COVER / GH_V6_COVER 作权威段集
 [ -f "$MODDIR/lib/purity.sh" ] && . "$MODDIR/lib/purity.sh"
 
-# 火狐信任层：证书装配/巡检 + shared_prefs 与 Gecko 开关。只定义函数，载入无副作用。
+# 火狐信任层：用户库登记 + 巡检 + shared_prefs 与 Gecko 开关。只定义函数，载入无副作用。
 # 必须挂在这里：service.sh（开机）与 sentinel.sh（周期巡检）都要用 ff_trust，
-# 各入口自己 . 一遍就会出现两处定义漂移（v4.9.1 之前 service.sh 就自带一份）。
+# 各入口自己 . 一遍就会出现两处定义漂移。
 [ -f "$MODDIR/lib/fftrust.sh" ] && . "$MODDIR/lib/fftrust.sh"
+
+# 系统"证书监控"通知自动收起：service.sh 开机收一次，sentinel.sh 按周期再收
+# （通知会在重启/证书变动后重新出现，且 snooze 有期限）。只定义函数，载入无副作用。
+[ -f "$MODDIR/lib/notify.sh" ] && . "$MODDIR/lib/notify.sh"
+
+# 证书库装配（含跨命名空间修复）：只定义函数与路径变量，载入无副作用。
+# service.sh 开机调用 ca_install_all + ca_heal_ns，sentinel.sh 按周期调 ca_heal_ns，
+# 两处共用一个实现，避免各写一份判据。
+[ -f "$MODDIR/lib/cacert.sh" ] && . "$MODDIR/lib/cacert.sh"
 
 export MODDIR

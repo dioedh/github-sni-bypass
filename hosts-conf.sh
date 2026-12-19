@@ -78,7 +78,7 @@ dyn_wanted() {
 
 # 把已加的动态规则全部撤掉（开关关掉、hosts 关掉、模块卸载时都要用）
 dyn_purge() {
-  port=${CIPORT:-1081}
+  port=${COVERPORT:-${GHRP_PORT:-443}}
   n=0
   if [ -f "$DYNSTATE" ]; then
     for ip in $(cat "$DYNSTATE" 2>/dev/null); do
@@ -188,7 +188,7 @@ dyn_apply() {
 _dyn_apply_core() {
   # v1.4.5：关掉开关要顺手把已经加进去的规则撤掉，不能只是「以后不再加」
   if [ "${DYN_RULES:-1}" != "1" ]; then dyn_purge; return 0; fi
-  port=${CIPORT:-1081}
+  port=${COVERPORT:-${GHRP_PORT:-443}}
   # v4.5.2：先把「不分片段」条重排回 uid0 之后、所有 443 段规则之上。
   # 放在这里是因为本函数是规则表的唯一对齐点（分钟级 tick 都会走到），
   # 只在启动时插一次会被后面新插的段规则压到链尾（实测 raw 因此仍走分片）。

@@ -457,6 +457,17 @@ hint_score() {
 # 历史留案 pool / rs-map 旧直连选路层已退役：shell 层不再读写这些文件。
 # pool/ 目录现存的带计数文件由 ghrp 二进制自身回写，仅供其内部复用，本层不读取。
 
+# hint_skip_mirror：镜像映射的下载域（RS_MIRROR 等号左边）不参与 hint。
+# 它们不走 GitHub 边缘，逐候选探活必失败，只会把启动期实测时间和「全部候选失败」
+# 噪声白耗在这两个域上。真源是 config 的 RS_MIRROR，这里不另抄清单。
+hint_skip_mirror() {
+  [ -n "${RS_MIRROR:-}" ] || return 1
+  for _hsm in $RS_MIRROR; do
+    [ "${_hsm%%=*}" = "$1" ] && return 0
+  done
+  return 1
+}
+
 # hint_build → "域名 IP;域名 IP;…" 串，覆盖 GHRP_DOMAINS 全部域。
 hint_build() {
   # 域范围：默认全表（GHRP_DOMAINS）；由 _hb_doms_arg 限定成子集时只构建这些域。
@@ -483,6 +494,8 @@ hint_build() {
 
   hint_meta_build
   for _hb_x in $_hb_doms; do
+    # 镜像域不走 GitHub 边缘（ghrp 改写为镜像站前缀代取），探活必失败，跳过。
+    hint_skip_mirror "$_hb_x" && continue
     # 资产回源域取两源并集、且候选排序不抬高自有段（见 HINT_ASSET_EDGE_DOMAINS 注释）。
     _hb_ae=0
     for _hb_ad in ${HINT_ASSET_EDGE_DOMAINS:-}; do
@@ -757,6 +770,8 @@ cache_ttl() {
 hint_fast() {
   _hf_out=
   for _hf_x in $(echo "${GHRP_DOMAINS:-}" | tr ',' ' '); do
+    # 镜像域在 ghrp 侧改写为镜像站前缀，系统 DNS 直出的边缘地址没有意义，跳过。
+    hint_skip_mirror "$_hf_x" && continue
     _hf_a=$(hint_sysdns "$_hf_x" A 2>/dev/null)
     # AAAA 与 A 同轮取：v4/v6 同池竞速，不再按族别总开关把 v6 整族挡在门外。
     # 必须用 printf 显式加换行分隔两段：hint_sysdns 的输出末尾没有换行，

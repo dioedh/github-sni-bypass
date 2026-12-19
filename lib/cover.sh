@@ -66,16 +66,25 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   type redir_anchor >/dev/null 2>&1 || return 1
 
   _crs_exp=$(cover_expected)
-  _crs_port=${CIPORT:-1081}
+  # 接管落点 = ghrp（竞速 + 坏边剔除 + 资源镜像 + 好 IP 直取），不是 ciadpi 单路分片。
+  # 旧口径指向 CIPORT，导致「自己解析真实 IP」的应用（火狐）被塞进单路，页面内部资源全慢。
+  _crs_port=${COVERPORT:-${GHRP_PORT:-443}}
   _crs_want=$(printf '%s\n' "$_crs_exp" | grep -c .)
 
   # 快路径：覆盖文件没变、且 nat 规则数已不少于期望值，则无事可做。
   # force 用于「动态 /32 刚写进去，MSS 要跟着补」这类规则集扩大的场景。
   _crs_ck=$(cksum "${META_FILE:-/data/adb/github-sni-bypass/meta.cidrs}" 2>/dev/null | awk '{print $1"-"$2}')
   _crs_applied=$(cat "$COVER_APPLIED" 2>/dev/null)
-  _crs_have=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- "--dport 443")
+  # 只数「指向当前接管端口」的条：旧口径数所有 --dport 443，导致端口换过之后
+  # 旧端口那批规则把计数顶上去了，快路径直接 return，迁移永远不执行。
+  _crs_have=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "--to-ports $_crs_port")
+  # 指向「别的端口」的接管残留（端口迁移、旧构建遗留）必须挡住快路径：
+  # 否则条数已达标就 return，迁移与清理永远不执行，两套规则长期并存。
+  _crs_stale=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
+    | grep -v -- '--comment ghsni-dyn' | grep -v -- "--uid-owner ${GHRP_UID:-2000}" \
+    | grep -vc -- "--to-ports $_crs_port")
   if [ "$1" != "force" ] && [ -n "$_crs_ck" ] && [ "$_crs_ck" = "$_crs_applied" ] \
-     && [ "${_crs_have:-0}" -ge "$_crs_want" ]; then
+     && [ "${_crs_have:-0}" -ge "$_crs_want" ] && [ "${_crs_stale:-0}" -eq 0 ]; then
     return 0
   fi
 
@@ -90,12 +99,23 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
     iptables -t nat -I OUTPUT "$_p" -p tcp -m owner ! --uid-owner 0 -d "$_c" --dport 443 \
       -j REDIRECT --to-ports "$_crs_port" 2>/dev/null && _crs_n=$((_crs_n + 1))
   done
-  # 清失效：不在覆盖内、也不落在任何覆盖网段内的 443 规则（历史残留 /32、
-  # 已被移出覆盖的段）。dyn 一类由其自身机制管，这里不碰。
+  # 清失效，两条判据分开做，都不依赖 sed 的可选分组（toybox sed 对 `\(...\)\?`
+  # 支持不稳，实测解析出空串 → 整段 purge 被 continue 跳过，旧规则一条都删不掉）：
+  #   A. 端口迁移：指向旧接管端口的接管条，直接删（dyn 自管、uid 规则是 ghrp 出站，都不碰）
   iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
     | grep -v -- '--comment ghsni-dyn' \
+    | grep -v -- "--uid-owner ${GHRP_UID:-2000}" \
+    | grep -v -- "--to-ports $_crs_port" \
+    | while read -r _pl; do
+        set -- $_pl; shift
+        iptables -t nat -D "$@" 2>/dev/null
+      done >/dev/null 2>&1
+  #   B. 目标已不在覆盖内（历史残留 /32、被移出覆盖的段）。dst 用 awk 取，取不到就跳过。
+  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
+    | grep -v -- '--comment ghsni-dyn' \
+    | grep -v -- "--uid-owner ${GHRP_UID:-2000}" \
     | while read -r _ol; do
-        _od=$(printf '%s\n' "$_ol" | sed -n 's/.*-d \([0-9][0-9.]*\(\/[0-9]*\)\?\) .*/\1/p')
+        _od=$(printf '%s\n' "$_ol" | awk '{ for (i = 1; i <= NF; i++) if ($i == "-d") print $(i + 1) }')
         [ -n "$_od" ] || continue
         cover_within "$_od" && continue
         set -- $_ol; shift

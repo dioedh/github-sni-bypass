@@ -1,4 +1,20 @@
-## v5.8.2 (343) 修复：日志时区 / 资源域验收探针 / 双栈判据读注释 / 私有判据加载范围
+## v5.8.4 (345) 返工（不升版本）：证书库就地同步 + 跨命名空间自愈；火狐同走证书，透传整条拆除
+- **现象与根因**：Chrome 与火狐同时报证书错误、任何站点都打不开。旧 `lib/cacert.sh` 每次装配都 `rm -rf $STORE` 再 `mv` 新目录，把别的命名空间正挂着的挂载源删掉——`mountinfo` 出现 `/adb/github-sni-bypass/ca/store//deleted`，Chrome 与 zygote 视角下 `/apex/com.android.conscrypt/cacerts` 变成 0 张空壳，全机等于没有根证书。依据 `mount_namespaces(7)` 脚注 6：挂载点在某个命名空间被 unlink 后，该命名空间里的挂载点即被移除；平台真正读的是 APEX 那条库（设备 `conscrypt.jar` 的 dex 字面量实证）。
+- **修 1｜就地同步，永不换 inode**：新增 `sync_store()`，逐文件 `cmp -s` 差异后 `cp -f` 覆盖进 `$STORE`，多余文件 `rm -f`，`chmod 755` + `set_context` 沿用目录标签；`ca_install_all` 不再 umount+删源，只有首次装配才 `mv`；`install_ca` 识别 `*deleted*` 空壳挂载先 umount 再重挂。
+- **修 2｜跨命名空间自愈（新增 `ca_heal_ns`）**：遍历 `/proc/*/ns/mnt` 按 `mnt:[inode]` 去重，先用 `mountinfo` 过滤（挂载根是 `*/ca/store` 直接跳过、不起子进程），对不达标的命名空间用 `nsenter -t <pid> -m` 进去 `umount` 后 `mount --bind` 现役 `$STORE` 再回读。判据是「里面有没有 `$HASH` 这张」而非「张数是否为 0」——实测 3 个命名空间是 145 张（ROM 原库、缺我们这张），按 0 张判会漏。自身命名空间跳过。入口：`service.sh` 装配后即补、`sentinel.sh` 按 `ST_CERT_EVERY` 周期补、`lib/env.sh` 统一载入。
+- **修 3｜火狐也走证书**：`lib/fftrust.sh` 取回并接线（用户库 `user:` 登记、writer 对齐实测 reader 目录 `/data/misc/keychain/cacerts-added`、Fenix `pref_key_allow_third_party_cert_roots` 与各 profile `user.js` 双写、开机一次 + 周期补装）。
+- **修 4｜删除并存的第二条路**：`-passaddr`/`passLoop`/`passConn`/`closeWrite`/`dialTCP`/`raceTCP`、`GHRP_PASS_PORT`/`GHRP_PASS_ENABLE`、`ff_pass_sync`/`ff_pass_purge`/`ghsni-ffpass`、UDP443 REJECT、`clean.sh`/`uninstall.sh` 的透传清理段全部删除；`bin/ghrp` 重编 7,143,584 B（与引入透传前同尺寸）。
+- **验收**：`verify.sh` 恢复「用户库信任 / 火狐进程快照 / 火狐第三方根」，新增「进程命名空间」（按命名空间核有没有现役库，只看自己这层会假绿）；`features.md` 恢复对应三行；`check.local.ps1` 第 15 段回「证书巡检三件套」、第 37 段反转为「透传层不得回潮」、第 13.1 段新增跨命名空间判据，并删掉逐字重复的一段判据。
+- **检查器补洞（骨架 suite 42→43）**：`tools/check.ps1` 先 `Parser` 解析私有判据再执行，语法不通过直接 FAIL 并写明「整份私有判据未执行，结论不可信」。此前 `check.local.ps1` 被写成无 BOM UTF-8、中文全崩，dot-source 只抛解析错误、`$script:fail` 不增加，检查照报 0 项失败——最坏的一种假绿。已用故意写坏的样本验证闸门会拦住。
+- **设备实测**：122 个命名空间，117 个当时是 0 张空壳，全部补到 146 张（Chrome、火狐 5 个进程、zygote64、system_server 均在内）。
+
+## v5.8.3 (344) 改动：两个下载域改为镜像站前缀直拼
+- **需求**：点击官方下载链接时，只要把它改成「镜像站前缀 + 原链接」即可，不要围绕进程自己连镜像站派生一堆机制。
+- **机制（只有一条）**：`serveMirror` 回 302，`Location = https://<镜像站>/https://<原域><EscapedPath>?<RawQuery>`（非 GET/HEAD 用 307 保方法）；文件由镜像站直接传给客户端，数据面不经本进程；签名参数一字节不动。
+- **删掉的东西（不留旧实现）**：进程内代取、镜像站地址解析（`-mirrorip`）、系统根池装配、候选 IP 择优、`mirror-good` 记录——这些全部是为「进程要自己连镜像站」而派生的复杂度，前缀直拼后不再需要。`src/ghrp/mirror.go` 由 350 行降为 40 行，`bin/ghrp` 回到 7,143,584 B。
+- **配置**：`RS_MIRROR` 两个下载域统一指向 `v4.gh-proxy.org`。
+- **验证（设备 uid2000 实跑）**：直连 `release-assets.githubusercontent.com` 得 `HTTP/1.1 302 Found`，`Location: https://v4.gh-proxy.org/https://release-assets.githubusercontent.com/…`，日志 `下载域前缀转发 …`；整链（github.com → release-assets → 镜像站）带 `--resolve` 实测 `code=200 size=4181362 t=3.16s speed=1324KB/s`。`curl` 不带 `--resolve` 会停在 302，是因为 uid2000 自身无 DNS，浏览器不受影响。
+- **影响面**：`src/ghrp/mirror.go`（重写）、`bin/ghrp`（重编译）、`lib/ghrp.sh`、`config.conf`、`module.prop`。## v5.8.2 (343) 修复：日志时区 / 资源域验收探针 / 双栈判据读注释 / 私有判据加载范围
 - **需求**：四个"测不出来"的缺陷从根因上消除——日志时间对不上、资源域坏了照样报绿、双栈判据被一句注释骗过、模块私有判据把 selftest 夹具污染。
 - **现象**：①`ghrp.log` 写 `11:5x`，设备 `date` 是 `19:5x`，差 8 小时，排错时把刚写的日志读成"没写"；②`verify.sh` 的 `camo/raw/avatars/...` 只打根路径，4xx 即判 OK，业务路径或证书坏了也绿；③`check.ps1` 对只靠 hosts `::1` 接管的模块判「IPv4 与 IPv6 成对接管」，依据是 `hint.sh` 一句注释里的 `ip6tables`；④模块 `selftest-check.ps1` 跑 39 个探针漏 1 个（「独立模块上传提醒」），骨架跑同一批 0 漏检。
 - **根因**：①ghrp 用 `log.LstdFlags`（走 `time.Local`），而二进制是 `GOOS=linux` 交叉编译；Android 无 `/etc/localtime`、`/system/usr/share/zoneinfo` 只有打包 `tzdata` 单文件，Go 初始化 `time.Local` 两条来源都失败 → UTC。设备实测 `TZ=Asia/Shanghai`、`TZ=UTC-8`、`ZONEINFO=zoneinfo.zip`、`TZ` 指 tzdata 单文件四种全无效；②判据把「能握手」当「资源可用」，没有可证伪的业务路径，`curl -s` 又把证书错配（rc=60/51）和 404 一起吞成绿；③族别证据扫的是含注释的原始文本，且 `ipv6` 这种宽泛词也算 v6 证据——判据读的是文字，不是接管动作；④`check.ps1` 用 `$PSScriptRoot` 找 `check.local.ps1`，`-Root` 指夹具时仍加载本模块私有判据，夹具缺 `lib/*.sh` → 整片 FAIL → 上传提醒被 FAIL 闸门压掉 → 文案不含「未上传仓库」→ 探针漏检。

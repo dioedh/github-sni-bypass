@@ -14,6 +14,7 @@ umask 022
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 [ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 CIPORT=${CIPORT:-1081}
+COVERPORT=${COVERPORT:-443}
 FBS=/data/adb/github-sni-bypass/fb
 FBT=/data/adb/github-sni-bypass/fb-try
 PIDS=${GHSNI_TMP:-/data/local/tmp}/ciadpi.pid
@@ -26,7 +27,7 @@ LOG=/data/adb/github-sni-bypass/log
 logf() { type pb_log_cap >/dev/null 2>&1 && pb_log_cap; echo "$(date '+%F %T') [fb] $*" >> "$LOG"; }
 
 fb_rules() {
-  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "--to-ports $CIPORT"
+  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "--to-ports $COVERPORT"
 }
 fb_alive() {
   [ -n "$(pidof ciadpi 2>/dev/null)" ] || return 1
@@ -59,7 +60,7 @@ rss_over_limit() {
 fb_clear() {
   _n=0
   while :; do
-    _l=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -- "--to-ports $CIPORT" | head -n 1)
+    _l=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -- "--to-ports $COVERPORT" | head -n 1)
     [ -z "$_l" ] && break
     set -- $_l; shift
     iptables -t nat -D "$@" 2>/dev/null || break

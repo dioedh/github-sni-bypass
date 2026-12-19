@@ -193,19 +193,16 @@ fi
 [ "$_ca" = "1" ] && echo "  系统库：已入库 $_ch" || echo "  系统库：缺失或格式不符"
 _cu=$(/system/bin/app_process64 -Djava.class.path="$MODDIR/bin/cert-helper.dex" / CertHelper status /data/adb/github-sni-bypass/ca/ca.crt 2>/dev/null | sed -n 's/^alias=//p' | head -n1)
 [ -n "$_cu" ] && echo "  用户库：已登记 $_cu" || echo "  用户库：未登记"
-_ffd=$(sed -n 's/^FF_PREFS_DIR=//p' "$MODDIR/config.conf" 2>/dev/null | head -n1 | tr -d '"')
-_ffk=$(sed -n 's/^FF_PREF_KEY=//p' "$MODDIR/config.conf" 2>/dev/null | head -n1 | tr -d '"')
-_ffn=0
-_ffoff=""
-for _ffl in "$_ffd"/*.xml; do
-  [ -f "$_ffl" ] || continue
-  grep -q "name=\"$_ffk\"" "$_ffl" 2>/dev/null || continue
-  _ffn=$((_ffn + 1))
-  grep -q "name=\"$_ffk\" value=\"true\"" "$_ffl" 2>/dev/null || _ffoff="$_ffoff ${_ffl##*/}"
-done
-if [ "$_ffn" -eq 0 ]; then echo "  火狐第三方根：未安装"
-elif [ -z "$_ffoff" ]; then echo "  火狐第三方根：已开启（$_ffn 个库）"
-else echo "  火狐第三方根：未开启（$_ffoff）"; fi
+# 火狐信任层（v5.9.1 恢复）：系统库 + 用户库两轨，火狐只认用户库里 user: 前缀的条目。
+_ffp=$(sed -n 's/^FF_PKG=//p' "$MODDIR/config.conf" 2>/dev/null | head -n1 | tr -d '"')
+_ffd="/data/data/${_ffp:-org.mozilla.firefox}"
+if [ -d "$_ffd" ]; then
+  _fen=$(grep -l 'name="pref_key_allow_third_party_cert_roots" value="true"' "$_ffd/shared_prefs"/*.xml 2>/dev/null | wc -l | tr -d ' ')
+  _fge=$(grep -l 'security.enterprise_roots.enabled", true' "$_ffd"/files/mozilla/*/user.js 2>/dev/null | wc -l | tr -d ' ')
+  echo "  火狐开关：Fenix=${_fen:-0} Gecko=${_fge:-0}（都应为 ≥1）"
+else
+  echo "  火狐开关：火狐未安装"
+fi
 
 echo "=== 最近日志 ==="
 tail -8 /data/adb/github-sni-bypass/log 2>/dev/null

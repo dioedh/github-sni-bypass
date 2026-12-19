@@ -28,5 +28,13 @@ fi
 
 ca_install_all || ca_log "系统库装配未完成（原因见上方 ERROR）"
 
+# 把用户库里的 CA 登记为"已确认"，让系统那条「已安装证书授权服务/受到不明第三方的监控」
+# 通知压根不生成（依据见 lib/certack.sh 顶部注释里的 AOSP 判据）。
+# 必须在这里做：zygote 之前写盘，system_server 加载登记表时就已匹配，pending 恒 0。
+if [ -f "$MODDIR/lib/certack.sh" ]; then
+  . "$MODDIR/lib/certack.sh"
+  certack_apply || certack_log "登记未完成（不影响证书装配）"
+fi
+
 date +%s > "$RUN/pfd.end" 2>/dev/null
 exit 0

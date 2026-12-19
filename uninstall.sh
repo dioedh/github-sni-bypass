@@ -29,7 +29,7 @@ for p in $(pidof ciadpi); do kill -9 "$p" 2>/dev/null; done
 # 以前是「凡是带 --dport 443 的规则全删」，用户再装别的代理模块时会把对方的规则一起清掉。
 n_del=0
 while :; do
-  line=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport 443" | grep -- "--to-ports $CIPORT" | head -n 1)
+  line=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport 443" | grep -E -- "--to-ports (\$CIPORT|\$\{COVERPORT:-443\})" | head -n 1)
   [ -z "$line" ] && break
   set -- $line
   shift
@@ -91,6 +91,30 @@ if [ -n "$_UCHP" ]; then
   rm -f /data/misc/keychain/cacerts-added/"$_UCHP".* 2>/dev/null
 fi
 
+# 火狐 Gecko 强制层回退（原来完全没清，属于卸载留渣）：
+# user.js 被不可变位锁着，必须先 chattr -i，否则删不掉、改不动，卸载后仍在强制企业根。
+# 同时清 prefs.js 里我们加的两条。sed -i 会重建文件、属主变 root，所以逐个还原属主。
+for _ufj in /data/data/"$FF_PKG"/files/mozilla/*/user.js; do
+  [ -f "$_ufj" ] || continue
+  chattr -i "$_ufj" 2>/dev/null
+  _ufju=$(stat -c %u "$_ufj" 2>/dev/null); _ufjg=$(stat -c %g "$_ufj" 2>/dev/null)
+  sed -i '/security.enterprise_roots.enabled/d; /security.enterprise_roots.auto-enabled/d; /security.certerrors.mitm.auto_enable_enterprise_roots/d' "$_ufj" 2>/dev/null
+  if [ -s "$_ufj" ]; then
+    [ -n "$_ufju" ] && chown "$_ufju:$_ufjg" "$_ufj" 2>/dev/null
+    chmod 600 "$_ufj" 2>/dev/null
+  else
+    rm -f "$_ufj" 2>/dev/null
+  fi
+done
+for _ufp in /data/data/"$FF_PKG"/files/mozilla/*/prefs.js; do
+  [ -f "$_ufp" ] || continue
+  _ufpu=$(stat -c %u "$_ufp" 2>/dev/null); _ufpg=$(stat -c %g "$_ufp" 2>/dev/null); _ufpc=$(stat -c %C "$_ufp" 2>/dev/null)
+  sed -i '/security.enterprise_roots.enabled/d; /security.certerrors.mitm.auto_enable_enterprise_roots/d' "$_ufp" 2>/dev/null
+  [ -n "$_ufpu" ] && chown "$_ufpu:$_ufpg" "$_ufp" 2>/dev/null
+  chmod 600 "$_ufp" 2>/dev/null
+  [ -n "$_ufpc" ] && chcon "$_ufpc" "$_ufp" 2>/dev/null
+done
+
 # 火狐第三方根开关回退：删掉模块写入的键，回到默认未设置（等价 false）。
 # 同样只在火狐未运行时改；保留属主/权限/SELinux 隔离标签。运行中跳过，避免被回写覆盖。
 # 库按 FF_PREFS_DIR 枚举，凡含该键的文件都回退（写和删必须是同一口径，否则会留一个 true）。
@@ -98,6 +122,7 @@ if [ -d "$FF_PREFS_DIR" ] && ! pidof "$FF_PKG" >/dev/null 2>&1; then
   for _uff in "$FF_PREFS_DIR"/*.xml; do
     [ -f "$_uff" ] || continue
     grep -q "name=\"$FF_PREF_KEY\"" "$_uff" 2>/dev/null || continue
+    chattr -i "$_uff" 2>/dev/null
     _ufu=$(stat -c %u "$_uff" 2>/dev/null)
     _ufg=$(stat -c %g "$_uff" 2>/dev/null)
     _ufc=$(stat -c %C "$_uff" 2>/dev/null)

@@ -90,7 +90,7 @@ rm -rf /data/adb/github-sni-bypass/svc.lock.d
 # 3. 删本模块的 443 重定向规则（v1.6.1：只删指到本端口的，不碰用户别的代理模块）
 del=0
 while :; do
-  r=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport 443" | grep -- "--to-ports $CIPORT" | head -n 1)
+  r=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- "--dport 443" | grep -E -- "--to-ports (\$CIPORT|\$\{COVERPORT:-443\})" | head -n 1)
   [ -z "$r" ] && break
   set -- $r
   shift

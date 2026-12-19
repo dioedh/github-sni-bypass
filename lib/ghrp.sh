@@ -76,8 +76,11 @@ ghrp_start() {
   _gp_mm=$(printf '%s' "$_gp_z" | cut -c4-5)
   _gp_off=$(( 10#$_gp_hh * 3600 + 10#$_gp_mm * 60 ))
   [ "$(printf '%s' "$_gp_z" | cut -c1)" = '-' ] && _gp_off=$(( 0 - _gp_off ))
+  # -mirror：下载域改用镜像站前缀（镜像站/https://域/path）。config 空格分隔，ghrp 收逗号分隔。
+  _gp_mirror=$(printf '%s' "${RS_MIRROR:-}" | tr ' ' ',')
   nohup "$MODDIR/bin/ghrp" -addr "127.0.0.1:$_gp" -ca /data/adb/github-sni-bypass/ca \
     -utcoffset "$_gp_off" \
+    -mirror "$_gp_mirror" \
     -log /data/adb/github-sni-bypass/ghrp.log -uid 2000 \
     -allow "$(ghrp_allow_suffix)" \
     -domains "${GHRP_DOMAINS}" \

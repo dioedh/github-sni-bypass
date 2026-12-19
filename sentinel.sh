@@ -27,6 +27,8 @@ TEST_URL=${ST_URL:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/ma
 TEST_URL2=${ST_URL2:-https://api.github.com/}
 MIN_KBPS=${ST_MIN_KBPS:-20}
 CIPORT=${CIPORT:-1081}
+# 接管落点：ghrp。CIPORT 只是 ciadpi 监听口，不能再拿它当接管目标（见 config.conf 注释）
+COVERPORT=${COVERPORT:-443}
 
 log() { pb_logf st "$*"; }
 
@@ -90,7 +92,7 @@ kbps() { # size time
 # （静态规则被清掉、只剩动态 /32 时，旧判据依然返回「有」，自愈就失效了）
 rules_ok() {
   for c in $GH_COVER; do
-    iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null \
+    iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$COVERPORT" 2>/dev/null \
       || { log "重定向规则缺失：$c"; return 1; }
   done
   return 0
@@ -173,18 +175,18 @@ prio_guard() {
   esac
   [ -z "$_r443" ] && return 0
   case "$_r443" in
-    *"--to-ports $CIPORT") return 0 ;;
+    *"--to-ports $COVERPORT") return 0 ;;
   esac
   log "优先级：本模块 443 规则被别的模块插队（当前链首 443 指向别处），重新插回链首"
   for c in $GH_COVER; do
-    while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null; do :; done
+    while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$COVERPORT" 2>/dev/null; do :; done
     _p0=$(dyn_ret_pos 2>/dev/null)
     [ -z "$_p0" ] && _p0=0
     [ "$_p0" = "0" ] && _p0=2
     # 锚点由 dyn_ret_pos → redir_anchor 负责，恒在 uid0 RETURN 之后。
     # 不按「最后一条 443」二次覆盖：443 被整批删掉重建的瞬间，那个值会落到规则之前，
     # 直接把接管条顶成死规则（C14 越位=1 就是这条路径）。
-    iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null || iptables -t nat -I OUTPUT "$_p0" -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$CIPORT" 2>/dev/null
+    iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$COVERPORT" 2>/dev/null || iptables -t nat -I OUTPUT "$_p0" -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$COVERPORT" 2>/dev/null
   done
   # v3.2.9：上面这一轮插完，再把链序收口一次（uid0 RETURN 必须仍在所有 REDIRECT 之前）
   ipt_uid0_ensure >/dev/null 2>&1 && : || log "优先级：uid 0 例外被顶到重定向之后，已拉回链首"
@@ -367,6 +369,9 @@ hint_periodic_guard() {
 }
 
 tick() {
+  # 证书监控通知不再靠轮询：lib/certack.sh 在 post-fs-data 阶段把用户 CA 登记为
+  # "已确认"，CertificateMonitor 的 pending 恒为 0，通知压根不生成（源码判据见该文件）。
+  # 这里不再做任何周期性 dumpsys，常态零额外开销。
   # v2.4.0：代理/规则健康判定收敛到唯一负责人 fallback.sh 的 guard（每 60s 一次，
   # 它处理「代理死但规则还挂着」这个真故障，并按 ST_FB_TRY_EVERY 节流重试拉起主路径，不回纯直连）。
   # 只有把兜底层整体关掉（ST_FB=0）时，才由哨兵自己承担这项巡检，避免两处重复判断。
@@ -417,22 +422,21 @@ tick() {
       purity_reconcile >> "$LOG" 2>&1
     fi
   fi
-  # 证书巡检（v5.6.5）：用户库不是一装永逸——系统会在重启、切换用户、清凭据时重建
-  # 用户库目录，只靠开机装一次会长时间假绿。
-  # 只靠开机装一次，之后整段时间都是假绿；按 ST_CERT_EVERY 周期复用同一个 ff_trust 入口：
-  # audit 三处全过只记一行，缺一处才补装，补装后再 audit 并如实记结果。
+  # 火狐信任巡检：用户库登记 + 企业根开关都可能被火狐自身抹掉（升级、清数据、
+  # 运行中退出回写覆盖 shared_prefs），按 ST_CERT_EVERY 周期复用同一个 ff_trust 入口。
   if type ff_trust >/dev/null 2>&1 && [ "${ST_CERT:-1}" = "1" ]; then
     now_c=$(date +%s)
     if [ "${CERT_NEXT:-0}" -le "$now_c" ] 2>/dev/null; then
       CERT_NEXT=$((now_c + ${ST_CERT_EVERY:-900}))
-      ff_trust
+      ff_trust >> "$LOG" 2>&1
+      if type ff_pref_tick >/dev/null 2>&1; then
+        ff_pref_tick
+      fi
+      # 同一周期顺带补一遍跨命名空间的空壳/缺库（新起的进程可能继承到旧命名空间）
+      if type ca_heal_ns >/dev/null 2>&1; then
+        ca_heal_ns >> "$LOG" 2>&1
+      fi
     fi
-  fi
-  # 火狐第三方根开关看护（v5.7.2 返工）：原来是独立常驻进程 lib/ffwatch.sh（5 秒轮询，
-  # 最长 1 小时），与哨兵一起构成两个常驻 sh。现在并入本 tick：火狐在跑就置标记，
-  # 退出后补写一次，常驻 sh 收敛为 1 个。
-  if type ff_pref_tick >/dev/null 2>&1; then
-    ff_pref_tick
   fi
 }
 

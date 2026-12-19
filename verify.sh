@@ -123,7 +123,7 @@ _dom=$(sed -n 's/^GHRP_DOMAINS=//p' "$MOD/config.conf" 2>/dev/null | tr -d '"')
 l_n=0; l_bad4=0; l_bad6=0
 for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
   [ -z "$_d" ] && continue
-  # 资产回源域按设计不写 hosts（见 resolve.sh RS_HOSTS_SKIP），不计入落地核对。
+  # 跳过清单里仍按设计不写 hosts 的域（当前 RS_HOSTS_SKIP 为空：下载域已改为镜像代取，照常落表）。
   rs_skip_host "$_d" && continue
   l_n=$((l_n + 1))
   grep -qE "^127\.0\.0\.1[[:space:]]+${_d}$" /system/etc/hosts 2>/dev/null || l_bad4=$((l_bad4 + 1))
@@ -163,8 +163,8 @@ _dom=$(sed -n 's/^GHRP_DOMAINS=//p' "$MOD/config.conf" 2>/dev/null | tr -d '"')
 _alive=0; _dead=0; _deadlist=""
 for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
   [ -z "$_d" ] && continue
-  # 资产回源域按设计不写 hosts（见 config.conf RS_HOSTS_SKIP）：根路径能否出结果由真实边缘自己决定，
-  # 同一条 000/404 不再算模块回归，只作提示，不计 FAIL。
+  # 跳过清单里的域不落表，只作提示（当前清单为空：下载域改走镜像，hosts 照常落表、
+  # 照常探针；404+rc=0 即镜像站代取成功，证书链在出站一跳按系统根池校验）。
   if rs_skip_host "$_d"; then
     p "连通 $_d|OK|不写 hosts（系统 DNS 真实边缘 → nat 进反代），根路径仅作提示"
     continue
@@ -235,6 +235,33 @@ if [ -n "$_h" ]; then
   fi
 fi
 if [ "$_ca_st" = "0" ]; then p "根证书|OK|" "$_ca_msg"; else p "根证书|FAIL|" "$_ca_msg"; fail=$((fail + 1)); fi
+
+# 9.0.1) 跨进程命名空间：Android 11+ 每个进程各自持有挂载命名空间，模块的挂载只对
+#        「此后新起」的进程生效。已起的进程（Chrome、火狐、system_server）若还看到空壳
+#        或 ROM 原库，前台照样报证书错误——而验收脚本自己这个 shell 是新起的、看得到
+#        证书，只看上一条就会假绿（这正是历史上「日志全绿、用户每个浏览器都报错」的形态）。
+#        判据：每个命名空间眼里 /apex/com.android.conscrypt/cacerts 的挂载根，必须是我们
+#        的现役库（*/ca/store）；空壳（*/ca/store//deleted）、未挂、ROM 原库都算不合格。
+if [ -n "$_h" ]; then
+  _ns_bad=0; _ns_seen=""
+  for _p in /proc/[0-9]*; do
+    _ns=$(readlink "$_p/ns/mnt" 2>/dev/null) || continue
+    [ -n "$_ns" ] || continue
+    case " $_ns_seen " in *" $_ns "*) continue ;; esac
+    _ns_seen="$_ns_seen $_ns"
+    _ns_root=$(awk -v t=/apex/com.android.conscrypt/cacerts '$5==t {print $4; exit}' "$_p/mountinfo" 2>/dev/null)
+    case "$_ns_root" in
+      */ca/store) continue ;;
+    esac
+    _ns_bad=$((_ns_bad + 1))
+  done
+  if [ "$_ns_bad" = "0" ]; then
+    p "进程命名空间|OK|" "$(echo $_ns_seen | wc -w | tr -d ' ') 个命名空间全部挂在现役库上"
+  else
+    p "进程命名空间|FAIL|" "$_ns_bad 个命名空间未见现役库（那些进程会报证书错误）；重跑 service.sh 或点模块「操作」触发 ca_heal_ns"
+    fail=$((fail + 1))
+  fi
+fi
 
 # 9.1) 用户证书库：火狐 EnterpriseRoots 只枚举 AndroidCAStore 里前缀为 user: 的条目。
 #      经 helper status 走官方 store 枚举，能枚举出 user:<hash>.<n> 才算登记成功；

@@ -482,6 +482,30 @@ if ($puTxt -match 'while' -and $puTxt -notmatch '\$\(\(\s*2\s*\*\*') {
     Add-Result 'FAIL' '归属门 v4 掩码仍用指数计算，低版本 shell 下误杀 v4'
 }
 
+# 13.1) 跨命名空间修复（v5.9.2）：只挂好自己这层是不够的——已经在跑的 Chrome/火狐
+#       各自持有一份挂载命名空间，看不到新挂载就在前台报证书错误；而验收脚本自己是
+#       新起的进程、看得到证书，于是检查全绿。必须有 ca_heal_ns：用 nsenter 进每个
+#       命名空间、按「里面有没有 $HASH 这张」判定并补挂，开机与周期巡检两条路都要挂。
+$caTxt = [IO.File]::ReadAllText((Join-Path $Root 'lib\cacert.sh'), [Text.Encoding]::UTF8)
+$healMissing = @()
+if ($caTxt -notmatch 'ca_heal_ns\(\)') { $healMissing += 'lib/cacert.sh 缺 ca_heal_ns' }
+if ($caTxt -notmatch 'nsenter -t') { $healMissing += 'ca_heal_ns 未用 nsenter 进目标命名空间' }
+if ($caTxt -notmatch 'ns/mnt') { $healMissing += 'ca_heal_ns 未按 mnt 命名空间去重（同一空间会被重复处理）' }
+if ($caTxt -match '(?m)^\s*rm -rf\s+"?\$STORE"?\s*$') { $healMissing += 'cacert.sh 又直接删 $STORE（会制造空挂载，历史事故）' }
+if ($caTxt -notmatch 'sync_store') { $healMissing += 'cacert.sh 缺 sync_store（就地同步，永不换 inode）' }
+$svcX = [IO.File]::ReadAllText((Join-Path $Root 'service.sh'), [Text.Encoding]::UTF8)
+if ($svcX -notmatch 'ca_heal_ns') { $healMissing += 'service.sh 装配后未调 ca_heal_ns' }
+$seX = [IO.File]::ReadAllText((Join-Path $Root 'sentinel.sh'), [Text.Encoding]::UTF8)
+if ($seX -notmatch 'ca_heal_ns') { $healMissing += 'sentinel.sh 周期巡检未调 ca_heal_ns' }
+$envX = [IO.File]::ReadAllText((Join-Path $Root 'lib\env.sh'), [Text.Encoding]::UTF8)
+if ($envX -notmatch 'lib/cacert\.sh') { $healMissing += 'lib/env.sh 未载入 cacert.sh（哨兵取不到 ca_heal_ns）' }
+$vfX = [IO.File]::ReadAllText((Join-Path $Root 'verify.sh'), [Text.Encoding]::UTF8)
+if ($vfX -notmatch '进程命名空间') { $healMissing += 'verify.sh 未核跨命名空间（只看自己这层会假绿）' }
+if ($healMissing.Count -eq 0) {
+    Add-Result 'OK' '跨命名空间修复在役（nsenter 按命名空间补挂 + 开机/周期双入口 + 验收可判）'
+} else {
+    Add-Result 'FAIL' ('跨命名空间修复缺件：' + ($healMissing -join '；'))
+}
 # 13) 证书挂载判据必须与火狐官方同一套，且 dex 可重建。
 # 火狐 EnterpriseRoots 只收 alias.startsWith("user:") 的条目（见
 # src\helper\reference\EnterpriseRoots.java）。模块侧若自写第二套过滤（曾经用
@@ -510,6 +534,210 @@ if (Test-Path -LiteralPath $dexBuild) {
     Add-Result 'OK' 'src\helper\build-dex.ps1 存在（dex 可复现重建）'
 } else {
     Add-Result 'FAIL' '缺少 src\helper\build-dex.ps1：改了 Java 也无从重建 bin\cert-helper.dex'
+}
+$dexBin = Join-Path $Root 'bin\cert-helper.dex'
+if (-not (Test-Path -LiteralPath $dexBin)) {
+    Add-Result 'FAIL' '缺少 bin\cert-helper.dex：装机后无登记入口'
+} elseif ((Get-Item -LiteralPath $dexBin).Length -lt 4096) {
+    Add-Result 'FAIL' 'bin\cert-helper.dex 体积异常（<4KB，疑似空壳/截断）'
+} else {
+    Add-Result 'OK' 'bin\cert-helper.dex 存在且体积合理'
+}
+
+foreach ($ref in @('EnterpriseRoots.java', 'EnterpriseRoots.cpp')) {
+    $p = Join-Path $Root ("src\helper\reference\$ref")
+    if (Test-Path -LiteralPath $p) {
+        Add-Result 'OK' ("官方源码参考在册: src\helper\reference\{0}" -f $ref)
+    } else {
+        Add-Result 'FAIL' ("缺少官方源码参考 src\helper\reference\{0}：口径失去可核对来源" -f $ref)
+    }
+}
+
+# 13b) 系统库文件名契约（本版根因）：post-fs-data.sh 从 `ghrp -init` 的
+#      CA_HASH_NAME= 行取系统库文件名。这一行此前从未被 main.go 打印过，脚本在
+#      解析处直接 abort，整条系统库 bind 一次都没执行——日志只有一行 ERROR，
+#      两个系统库目录空空如也，带校验的 curl 全是 000。三处必须同时成立：
+#      源码打印、脚本解析、二进制产物里真有这个键（改了源码没重编会在这红）。
+$mainGoPath = Join-Path $Root 'src\ghrp\main.go'
+# 消费侧在 lib\cacert.sh（装配唯一实现），不在 post-fs-data.sh 的薄壳里
+$pfdPath = Join-Path $Root 'lib\cacert.sh'
+$ghrpBin = Join-Path $Root 'bin\ghrp'
+$hashKey = 'CA_HASH_NAME'
+if (-not (Test-Path -LiteralPath $mainGoPath)) {
+    Add-Result 'FAIL' '缺少 src\ghrp\main.go：-init 契约无源可核'
+} elseif ([IO.File]::ReadAllText($mainGoPath, [Text.Encoding]::UTF8).Contains($hashKey + '=')) {
+    Add-Result 'OK' 'main.go 从 -init 打印 CA_HASH_NAME（生产侧在册）'
+} else {
+    Add-Result 'FAIL' 'main.go 未打印 CA_HASH_NAME：post-fs-data.sh 解析必然 abort，系统库不会挂'
+}
+if (-not (Test-Path -LiteralPath $pfdPath)) {
+    Add-Result 'FAIL' '缺少 lib\cacert.sh：系统库挂载入口不在'
+} elseif ([IO.File]::ReadAllText($pfdPath, [Text.Encoding]::UTF8).Contains('s/^' + $hashKey + '=//p')) {
+    Add-Result 'OK' 'lib\cacert.sh 按同一键名解析（消费侧在册）'
+} else {
+    Add-Result 'FAIL' 'lib\cacert.sh 解析的键名与 main.go 打印的不一致'
+}
+if (-not (Test-Path -LiteralPath $ghrpBin)) {
+    Add-Result 'FAIL' '缺少 bin\ghrp：无产物可核'
+} elseif (Select-String -LiteralPath $ghrpBin -Pattern $hashKey -SimpleMatch -Quiet -ErrorAction SilentlyContinue) {
+    Add-Result 'OK' 'bin\ghrp 产物内含 CA_HASH_NAME（源码已重编落盘）'
+} else {
+    Add-Result 'FAIL' 'bin\ghrp 产物里没有 CA_HASH_NAME：改了 main.go 却没重编，装上去照样 abort'
+}
+
+# 13c) 系统库装配必须两头可复用（本版根因）：装配实现只许在 lib\cacert.sh 一份，
+#      post-fs-data.sh（开机）与 service.sh（运行期/热重启）都调 ca_install_all。
+#      只在 post-fs-data 里跑的后果是「装机不重启设备就永远挂不上」，热检查必然 000；
+#     而两处各写一份，判据会立刻漂移（张数/PEM/md5/SELinux 四道校验都要跟着改两遍）。
+$cacertLib = Join-Path $Root 'lib\cacert.sh'
+if (Test-Path -LiteralPath $cacertLib) {
+    Add-Result 'OK' 'lib\cacert.sh 存在（系统库装配唯一实现）'
+} else {
+    Add-Result 'FAIL' '缺少 lib\cacert.sh：系统库装配没有唯一实现'
+}
+foreach ($ent in @('post-fs-data.sh', 'service.sh')) {
+    $p = Join-Path $Root $ent
+    if (-not (Test-Path -LiteralPath $p)) {
+        Add-Result 'FAIL' ("缺少 {0}" -f $ent)
+        continue
+    }
+    $txt = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8)
+    if ($txt.Contains('ca_install_all')) {
+        Add-Result 'OK' ("{0} 调用 ca_install_all（复用装配）" -f $ent)
+    } else {
+        Add-Result 'FAIL' ("{0} 未调用 ca_install_all：系统库在这个入口挂不上" -f $ent)
+    }
+}
+$pfdTxt2 = Join-Path $Root 'post-fs-data.sh'
+if ((Test-Path -LiteralPath $pfdTxt2) -and
+    ([IO.File]::ReadAllText($pfdTxt2, [Text.Encoding]::UTF8).Contains('mount --bind'))) {
+    Add-Result 'FAIL' 'post-fs-data.sh 仍自带 mount --bind：装配出现两份实现'
+} else {
+    Add-Result 'OK' 'post-fs-data.sh 只做打点与调用，装配无第二份'
+}
+
+# 13d) service.sh 里 ca_install_all 只许调一次，且必须在单实例选主门之前。
+#      放在选主门之后的后果实测过：deploy 热启动那次走「主进程在位且服务已就绪」分支直接
+#      exit 3，装配段一次没跑到，系统库继续空、带校验 curl 依旧 000。两处重复调用则必然
+#      一前一后漂移，故用「只出现一次 + 首次出现位置早于首个 exit 3」两条静态判据锁死。
+$svcPath = Join-Path $Root 'service.sh'
+if (Test-Path -LiteralPath $svcPath) {
+    $svcLines = [IO.File]::ReadAllLines($svcPath, [Text.Encoding]::UTF8)
+    $caCalls = @()
+    $firstExit3 = -1
+    for ($i = 0; $i -lt $svcLines.Count; $i++) {
+        if ($svcLines[$i].Contains('ca_install_all') -and -not $svcLines[$i].TrimStart().StartsWith('#')) { $caCalls += $i }
+        if ($firstExit3 -lt 0 -and $svcLines[$i] -match 'exit\s+3' -and -not $svcLines[$i].TrimStart().StartsWith('#')) { $firstExit3 = $i }
+    }
+    if ($caCalls.Count -eq 1) {
+        Add-Result 'OK' 'service.sh 只调一次 ca_install_all（无双份装配）'
+    } else {
+        Add-Result 'FAIL' ("service.sh 里 ca_install_all 出现 {0} 次（应恰好 1 次）" -f $caCalls.Count)
+    }
+    if ($caCalls.Count -ge 1 -and $firstExit3 -ge 0 -and $caCalls[0] -lt $firstExit3) {
+        Add-Result 'OK' ('ca_install_all 在首个 exit 3 之前（行 {0} < {1}），让位退出也会装配' -f ($caCalls[0] + 1), ($firstExit3 + 1))
+    } else {
+        Add-Result 'FAIL' 'ca_install_all 在选主门之后：让位退出那条路径永远装不上证书'
+    }
+}
+
+# 14) 候选池口径（v4.8.3 根因）：探活结论按「域 + IP」成立，池必须每域一行且带行尾换行。
+#     旧写法把 score 记成「IP 耗时」再按 IP join 回所有域，等于把 uploads 的通过广播给
+#     github/codeload/gist，前台全 400；池写成整池一行时 purity 的 while read 丢掉最后一行，
+#     会把池清成 0 字节。这两条都必须有机器判据，否则改回去没人发现。
+$hintShPath = Join-Path $Root 'lib\hint.sh'
+$purityPath = Join-Path $Root 'lib\purity.sh'
+if (-not (Test-Path -LiteralPath $hintShPath)) {
+    Add-Result 'FAIL' '缺少 lib\hint.sh'
+} else {
+    $hTxt = [IO.File]::ReadAllText($hintShPath, [Text.Encoding]::UTF8)
+    if ($hTxt.Contains('_hb_dir/ips')) {
+        Add-Result 'FAIL' 'hint.sh 仍按 IP 去重后跨域复用探活结论（_hb_dir/ips 残留）'
+    } else {
+        Add-Result 'OK' 'hint.sh 未按 IP 去重复用探活结论（逐域×IP 探活）'
+    }
+    $scoreRow = "'%s %s %s" + "\n'"
+    if ($hTxt.Contains($scoreRow) -and $hTxt.Contains('"$_hb_x" "$_hb_ip"')) {
+        Add-Result 'OK' 'hint.sh score 按「域 IP 耗时」三字段落盘'
+    } else {
+        Add-Result 'FAIL' 'hint.sh score 不是三字段（域+IP 键丢失，判定会跨域广播）'
+    }
+    if ($hTxt.Contains('t[$1 " " $2]')) {
+        Add-Result 'OK' 'hint.sh 候选与分数的 join 键是「域 IP」'
+    } else {
+        Add-Result 'FAIL' 'hint.sh join 未按「域 IP」，候选可能跨域串用'
+    }
+    if ($hTxt.Contains('printf ''%s' + "\n" + ''' "$_hb_out"')) {
+        Add-Result 'OK' 'hint.sh 池输出每域一行且带行尾换行'
+    } else {
+        Add-Result 'FAIL' 'hint.sh 池输出无行尾换行（while read 消费方会吞掉最后一行）'
+    }
+}
+if (-not (Test-Path -LiteralPath $purityPath)) {
+    Add-Result 'FAIL' '缺少 lib\purity.sh'
+} else {
+    $pTxt = [IO.File]::ReadAllText($purityPath, [Text.Encoding]::UTF8)
+    if ($pTxt -match '读到 0 行' -and $pTxt -match '_in=0') {
+        Add-Result 'OK' 'purity 清洗读到 0 行时保留原池（不覆盖成空文件）'
+    } else {
+        Add-Result 'FAIL' 'purity 清洗缺 0 行拦截：空读会 mv 覆盖，把上游池删空'
+    }
+}
+# 负缓存在役；好值档配置必须已退役（config.conf 不得再出现 GOOD_TTL / HINT_DEPTH_MIN）
+$negTtl = if ($cfgTxt -cmatch '(?m)^NEG_TTL\s*=\s*(\d+)') { [int]$Matches[1] } else { $null }
+$cfgRetired = @('GOOD_TTL', 'HINT_DEPTH_MIN') | Where-Object { $cfgTxt -cmatch "(?m)^$_`s*=" }
+if ($null -ne $negTtl -and $cfgRetired.Count -eq 0) {
+    Add-Result 'OK' '负缓存 NEG_TTL 在役，好值/spare 档配置已退役'
+} else {
+    Add-Result 'FAIL' ("负缓存缺失或退役配置未清：{0}" -f ($cfgRetired -join ', '))
+}
+foreach ($kv in @('SYSDNS_TTL', 'TTL_MIN', 'TTL_MAX', 'TCP_TO')) {
+    if ($cfgTxt -cmatch ("(?m)^" + $kv + "\s*=\s*\d+")) {
+        Add-Result 'OK' ("config.conf {0} 在役" -f $kv)
+    } else {
+        Add-Result 'FAIL' ("config.conf 缺 {0}" -f $kv)
+    }
+}
+# HINT_V6_MAX 已退役（族别不再分配名额）：config.conf 与 hint.sh 都不得再出现这个键
+$v6MaxLeft = @(@{n='config.conf'; t=$cfgTxt}, @{n='lib/hint.sh'; t=$hintTxt}) | Where-Object { $_.t -match 'HINT_V6_MAX' }
+if ($v6MaxLeft.Count -eq 0) {
+    Add-Result 'OK' 'HINT_V6_MAX 已彻底退役（配置与脚本均无残留）'
+} else {
+    Add-Result 'FAIL' ("HINT_V6_MAX 仍残留在：{0}" -f (($v6MaxLeft | ForEach-Object { $_.n }) -join ', '))
+}
+# 缓存周期跟随记录 TTL：必须落 hint.ttl 且 hint_get/seed_get 经 cache_ttl 读它
+if ($hintTxt -match 'hint\.ttl' -and $hintTxt -match 'cache_ttl') {
+    Add-Result 'OK' '缓存周期跟随解析记录 TTL（hint.ttl + cache_ttl）'
+} else {
+    Add-Result 'FAIL' '缓存周期仍写死 HINT_CACHE_TTL，未跟随记录 TTL'
+}
+# 核心域补救轮：解析值全探死时仍要拿公告 /32 再探一次（原逻辑只在列表为空时补位）
+if ($hintTxt -match '补救轮') {
+    Add-Result 'OK' '核心域解析值全探死时触发 /32 补救轮'
+} else {
+    Add-Result 'FAIL' '补位只在解析为空时触发，核心域全探死仍会整行缺失'
+}
+
+# 12) shell 算术禁止指数 **：mksh/dash 不支持 $(( 2 ** n ))，整段 CIDR/数值匹配会
+#     报 "unexpected '*'" 返回失败（实测归属门把全部 v4 误判不纯剔出候选）。awk 的 ^ 幂
+#     不在此列，只扫 shell 算术展开 $(( ... ** ... ))。
+$arithExp = @()
+foreach ($f in $shScan) {
+    foreach ($line in (Get-Content -LiteralPath $f.FullName -Encoding UTF8)) {
+        $code = $line -replace '^\s*#.*$', '' -replace '\s+#.*$', ''
+        if ($code -match '\$\(\([^)]*\*\*') { $arithExp += ("{0}: {1}" -f $f.Name, $line.Trim()) }
+    }
+}
+if ($arithExp.Count -eq 0) {
+    Add-Result 'OK' 'shell 算术无 ** 指数（mksh/dash 兼容）'
+} else {
+    Add-Result 'FAIL' ('shell 算术使用不支持的 ** 指数: ' + ($arithExp -join '；'))
+}
+# 归属门 v4 匹配用循环累乘求掩码，不走指数
+if ($puTxt -match 'while' -and $puTxt -notmatch '\$\(\(\s*2\s*\*\*') {
+    Add-Result 'OK' '归属门 v4 掩码以循环累乘计算（无指数）'
+} else {
+    Add-Result 'FAIL' '归属门 v4 掩码仍用指数计算，低版本 shell 下误杀 v4'
 }
 $dexBin = Join-Path $Root 'bin\cert-helper.dex'
 if (-not (Test-Path -LiteralPath $dexBin)) {
@@ -1247,4 +1475,29 @@ if ($distClean.Count -eq 0) {
     Add-Result 'OK' '没有任何脚本枚举 dist 旧包后删除（历史版本全保留，回退锚点不被抹掉）'
 } else {
     Add-Result 'FAIL' ('发现自动清理 dist 旧包的代码：' + ($distClean -join '、') + '（§18/R31 禁止自动清理，旧包是回退锚点）')
+}
+# 37) 透传层已退役（v5.9.1）：火狐改走证书（用户库登记 + 企业根开关），
+#     "只按 SNI 选路、不终止 TLS" 的第二条路整条拆掉；任何一处残留都是两套并存。
+#     反向断言：main.go 不得再出现透传实现，脚本/配置不得再有透传口与分流规则。
+$retireHit = @()
+$mTxt = [IO.File]::ReadAllText((Join-Path $Root 'src/ghrp/main.go'), [Text.Encoding]::UTF8)
+foreach ($pat in @('passaddr', 'passConn', 'passLoop', 'dialTCP', 'raceTCP')) {
+    if ($mTxt -match [regex]::Escape($pat)) { $retireHit += "main.go 仍有 $pat" }
+}
+$shFiles = @(Get-ChildItem -LiteralPath $Root -Filter *.sh -File -Recurse -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -notmatch '\\dist\\|\\build\\' })
+foreach ($f in $shFiles) {
+    $lines = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8) -split "`n"
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $ln = $lines[$i].Trim()
+        if ($ln.StartsWith('#')) { continue }
+        if ($ln -match '(GHRP_PASS_PORT|GHRP_PASS_ENABLE|ff_pass_sync|ff_pass_purge|ghsni-ffpass|passaddr)') {
+            $retireHit += ("{0}:L{1}" -f $f.Name, ($i + 1))
+        }
+    }
+}
+if ($retireHit.Count -eq 0) {
+    Add-Result 'OK' '透传层已彻底退役（无 -passaddr/passConn、无透传口与分流规则），火狐与 Chrome 同走 443 证书 MITM'
+} else {
+    Add-Result 'FAIL' ('透传层回潮：' + ($retireHit -join ' | '))
 }

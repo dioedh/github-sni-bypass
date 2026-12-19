@@ -179,6 +179,11 @@ var (
 	caFile   string
 	keyFile  string
 	frontMap = map[string]string{}
+	// mirrorMap 是下载域 → 镜像站（如 objects.githubusercontent.com=gh-proxy.com）：
+	// 命中域的请求由本进程代取：向「https://镜像站/https://域/path」取字节并原样回传，
+	// 客户端全程只面对 GitHub 原域（实现在 mirror.go 的 serveMirror）。
+	// 这两个下载域在本网络直连边缘不可用（Fastly 家族），镜像站是唯一可用上游。
+	mirrorMap = map[string]string{}
 	socksAdr string
 	upALPN   = []string{"h2", "http/1.1"}
 	leafKey  *ecdsa.PrivateKey
@@ -272,6 +277,7 @@ func main() {
 	uidFlag := flag.Int("uid", 0, "降权到该 uid（root 拉起时生效；0 表示不降权，Windows 版语义保留）")
 	pass := flag.Bool("pass", true, "未知 SNI 直通：不在许可后缀的域名原样转发")
 	ffront := flag.String("front", "", "SNI 前置：域名=替身SNI，逗号分隔")
+	fmirror := flag.String("mirror", "", "下载域镜像：域=镜像站，逗号分隔（该域请求改写为 镜像站/https://域/path，由镜像站代取）")
 	fsocks := flag.String("socks", "", "出站走本地 SOCKS5（如 ciadpi 127.0.0.1:1081）")
 	fdirect := flag.String("direct", "", "直连域名（后缀匹配）：这些域先直连，失败再走 SOCKS")
 	edgeFail := flag.String("edgefail", "", "坏边缘表的落盘文件（留空则只在内存；降权进程写不进 /data/adb，故落在 /data/local/tmp）")
@@ -301,6 +307,7 @@ func main() {
 	keyFile = filepath.Join(certDir, "ca.key")
 	upALPN = splitList(*alpn)
 	frontMap = parseFront(*ffront)
+	mirrorMap = parseMirror(*fmirror)
 	socksAdr = strings.TrimSpace(*fsocks)
 
 	// 自检口：把受管域的权威候选表打印出来，用于核对「族 × 段」有没有落进二进制。
@@ -426,7 +433,16 @@ func main() {
 	// 全量扫描先跑一轮再按 2h 间隔；结果复扫每 1min 只复扫已可用集合。
 	sctx, scancel := context.WithCancel(context.Background())
 	defer scancel()
-	go p.scanAllLoop(sctx, managedDomains)
+	// 扫描面只含「走真实 GitHub 边缘」的域。镜像映射的下载域不碰 GitHub 边缘，
+	// 照扫只会每次握手失败被判死、刷「全部候选失败」，扫描线白跑、日志全是噪声。
+	scanDoms := make([]string, 0, len(managedDomains))
+	for _, h := range managedDomains {
+		if mirrorFor(h) != "" {
+			continue
+		}
+		scanDoms = append(scanDoms, h)
+	}
+	go p.scanAllLoop(sctx, scanDoms)
 	go p.scanResultLoop(sctx)
 	// 快照热重载：哨兵重写 -hintfile 后这里 20s 内原地换池，不 kill 进程、不断在途连接。
 	if p.hintPath != "" {
@@ -498,6 +514,11 @@ func (p *proxy) handleConn(raw net.Conn, ch chan net.Conn, passthru bool) {
 	pc := &prefixConn{Conn: raw, r: io.MultiReader(bytes.NewReader(hello), raw)}
 	tc := tls.Server(pc, cfg)
 	if err := tc.Handshake(); err != nil {
+		// 浏览器拒证时会在 TLS 层回 alert（unknown_ca / bad_certificate / certificate_expired
+		// / access_denied ...），Go 会把它渲染成 "remote error: tls: ..."。
+		// 这一行曾静默 return，导致「浏览器为什么拒我们的证书」长期没有任何现场证据，
+		// 只能靠反推系统库/扩展去猜。任何握手失败都必须留痕，否则等于把唯一的判据扔掉。
+		log.Printf("客户端握手失败 %s: %v", sni, err)
 		raw.Close()
 		return
 	}
@@ -1100,12 +1121,17 @@ func (p *proxy) watchHint(path string, every time.Duration) {
 func isFastlyFamily(host string) bool {
 	switch host {
 	case "raw.githubusercontent.com",
-		"objects.githubusercontent.com",
-		"release-assets.githubusercontent.com",
 		"avatars.githubusercontent.com",
 		"gist.githubusercontent.com",
 		"github.githubassets.com":
 		return true
+	}
+	// 下载域（objects / release-assets）刻意不走这一族：现场 `全部候选失败（24 个）`
+	// 的成因就是内置段族占了首波，把这轮实测可用的 hint 候选（如 20.207.73.89）
+	// 推到 15s 预算之外，好 IP 一次都没被试到。它们改走 hint 前置，
+	// 竞速/首响应校验/判死淘汰/成功记忆全部不变，地址仍由实测与 meta 驱动，不写死。
+	if host == "objects.githubusercontent.com" || host == "release-assets.githubusercontent.com" {
+		return false
 	}
 	return false
 }
@@ -1816,6 +1842,13 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 有体请求（POST 等）无法安全重放，原样返回首跳结果，不能重复提交。
 	replayable := r.Body == nil || r.ContentLength == 0
 	host := hostOnly(r.Host)
+	if m := mirrorFor(host); m != "" {
+		// 下载域经镜像代取（实现在 mirror.go）：客户端只面对原域，字节由本进程从镜像站取回后
+		// 原样回传。不做 302，是因为跳转把结果押在「客户端跟随跨域跳转 + 客户端自己能解析镜像
+		// 域名」两件事上，任何一环不成立，用户看到的就是「点了没反应、也没加速」。
+		serveMirror(w, r, host, m)
+		return
+	}
 	tr := p.transportFor(host)
 
 	resp, err := tr.RoundTrip(out)
@@ -1930,6 +1963,32 @@ func frontFor(host string) string {
 		return f
 	}
 	return host
+}
+
+// parseMirror 解析 -mirror（域=镜像站，逗号分隔）成「下载域 → 镜像站」映射。
+// 命中的域由 serveMirror 代取，本进程要主动连镜像站：
+// 镜像侧只做前缀拼装，本进程不连镜像站，因此这里不需要镜像站地址解析。
+func parseMirror(s string) map[string]string {
+	m := map[string]string{}
+	for _, pair := range strings.Split(s, ",") {
+		kv := strings.SplitN(pair, "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(kv[0]))
+		v := strings.ToLower(strings.TrimSpace(kv[1]))
+		if k != "" && v != "" {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+func mirrorFor(host string) string {
+	if m, ok := mirrorMap[host]; ok && m != "" {
+		return m
+	}
+	return ""
 }
 
 // fatal 打一条必留痕的致命错误再退出。

@@ -1,5 +1,5 @@
 ﻿# 模块基线 · 打包前静态检查
-# suite: 42
+# suite: 43
 # 用法: .\tools\check.ps1 [-Root <模块目录>]
 param([string]$Root = '')
 
@@ -673,10 +673,21 @@ if ($tmpFiles.Count -gt 0) {
 # 被 FAIL 闸门压掉，文案不含「未上传仓库」，探针判成漏检。判据范围跟 $Root 才一致。
 $localCheck = Join-Path (Join-Path $Root 'tools') 'check.local.ps1'
 if (Test-Path -LiteralPath $localCheck) {
-    $localFail0 = $script:fail
-    . $localCheck
-    if ($script:fail -eq $localFail0) {
-        Add-Result 'OK' '模块私有判据（tools\check.local.ps1）全部通过'
+    # 先解析、再执行：私有判据脚本一旦语法崩（写成无 BOM 的 UTF-8、引号/括号写坏），
+    # dot-source 只会抛一条解析错误，而 $script:fail 不增加——于是这里照旧打「全部通过」，
+    # 整份私有判据静默失效，几十条判据等于没跑。历史真事：v5.9.1 把 check.local.ps1
+    # 覆写成无 BOM UTF-8，中文全崩成乱码，检查仍报 0 项失败 0 项警告。
+    # 所以先过 Parser：语法不通过就 FAIL 并说明「未执行」，绝不静默放行。
+    $parseErrs = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($localCheck, [ref]$null, [ref]$parseErrs)
+    if ($parseErrs -and $parseErrs.Count -gt 0) {
+        Add-Result 'FAIL' ("私有判据脚本语法不通过（{0} 处，首处第 {1} 行：{2}）——整份私有判据未执行，结论不可信" -f $parseErrs.Count, $parseErrs[0].Extent.StartLineNumber, $parseErrs[0].Message)
+    } else {
+        $localFail0 = $script:fail
+        . $localCheck
+        if ($script:fail -eq $localFail0) {
+            Add-Result 'OK' '模块私有判据（tools\check.local.ps1）全部通过'
+        }
     }
 }
 

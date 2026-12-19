@@ -26,12 +26,6 @@
 | 用户库信任 | verify | 本地 CA 经 helper 登记进 Conscrypt 用户库（`user:` alias），writer 与 reader 同目录——本机 SDK35 实测 AndroidCAStore 只枚举 `/data/misc/keychain/cacerts-added`（Conscrypt 默认用户库根）；per-user 镜像目录只作上一版游离残留的清理轨，不作写入目标；权限走 `chown` 跟随目录 + `chmod 644` + `restorecon`/`chcon` 沿用目录标签，不硬编码 SELinux 标签 |
 | 证书巡检 | lifecycle | `lib/fftrust.sh` 的 `ff_ca_audit` 查三处：`user:` alias 可枚举、legacy 用户库目录有与 `ca.der` 一致的证书、火狐两处开关为 true；`service.sh` 开机跑一次、哨兵按 `ST_CERT_EVERY`（默认 900s）周期复用同一入口 `ff_trust`，缺一处即补装并回读如实记结果——用户库被系统在重启/切用户/清凭据时重建后能自愈，不再长时间假绿 |
 | 火狐第三方根 | verify | 火狐未运行时把 SharedPreferences 开关 `pref_key_allow_third_party_cert_roots` 置 true，引擎才会导入 Android 用户库根；卸载回退该键 |
-| 反代监听 | verify | `127.0.0.1:443` 与 `[::1]:443` 双栈都在听，且只绑回环 |
-| 反代直取 | verify | 带 CA 校验经反代实测取到主页 |
-| hosts接管 | verify | 反代在线时受管域在 `hosts` 里指向本机 |
-| 连接复用 | manual | 浏览器页面的几十个子请求收敛到少量长连接，握手次数决定首屏快慢 |
-| 证书免维护 | manual | 根与叶子均按 100 年签发，不需要续签 |
-| 分层观测 | manual | 启动各阶段（ciadpi / 反代 / 规则对账 / 全程）耗时写进 `/data/adb/ghsni/log/stage.log`；只记不改，`STAGE_LOG=0` 可关 |
 | 纯反代落地 | manual | 受管域流量强制经过模块本机回环反代：hosts 同时指 `127.0.0.1` 与 `::1`（v4 与 v6 都接住，火狐的 AAAA 不会裸连 Fastly），本地 CA 终结 TLS；不做「直连优先 / 反代兜底」回退，也不把真实 v4/v6 地址写进 hosts。**例外（`RS_HOSTS_SKIP`）**：`release-assets.githubusercontent.com` 与 `objects.githubusercontent.com` 仍受管、仍由 nat 按 IP 段重定向进 ghrp，但**不写 hosts**——保留火狐解析到的真实边缘地址作原始目的（`SO_ORIGINAL_DST`），ghrp 直连该边缘，不走自选边；写 hosts 会把目的地址抹成 `127.0.0.1`，逼 ghrp 自解析成 Azure 段，实测 302→301→404 |
 | 日志上限 | manual | 主日志 200KB、`ghrp.log` 8MB（`GHLOG_MAX`），统一由容量守卫处理：主日志 mv 轮转留 `.1`，`ghrp.log` 原地截断（进程长期持有 fd，mv 会让写入落到旧 inode） |
 | 动态化边界 | manual | 网段、边缘邻居、反代 seed、allow 后缀、可信前缀均运行时派生（meta 权威段 + 系统 DNS 实测记录优先，内置基线/末位表仅补位）：allow 后缀从受管域清单末两段派生，可信前缀在固定基线之上再并 meta 段前缀；但受管域名清单无官方端点可拉、ghrp 二进制内部自解析出的污染 IP 模块侧没有钩子可过滤、上游 SNI 阻断策略变化不在脚本自循环范围内 |

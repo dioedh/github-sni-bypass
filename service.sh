@@ -24,21 +24,6 @@ log() { type pb_log_cap >/dev/null 2>&1 && pb_log_cap; echo "$(date '+%F %T') $*
 # ghrp 启停唯一实现在 lib/ghrp.sh（开机拉起与哨兵热重启共用同一份参数拼法），
 # 由 lib/env.sh 载入段 source；这里不再本地定义。
 
-# ---- 火狐用户库信任 ----
-# 证书层（装配 + 巡检 + 进程快照对账）唯一实现在 lib/fftrust.sh：ff_ca_audit / ff_ca_install / ff_trust。
-# 搬走的理由：用户库只写 per-user 目录（与手动安装同口径，不写 legacy keychain 全局库），
-# 且用户库会被系统在重启/切换用户/清凭据时重建，只靠开机装一次会长时间假绿；
-# 巡检入口要同时给 service.sh（开机）和 sentinel.sh（周期）用，留在 service.sh 里哨兵调不到。
-
-
-# 火狐第三方根开关：把 FF_PREFS_DIR 下凡含 FF_PREF_KEY 的库全部幂等置 true。
-# 火狐运行中不写：SharedPreferences 走内存缓存，退出时回写磁盘，运行中改会被覆盖甚至损坏文件。
-# 写入前后保留原属主/权限/SELinux 隔离 category，否则火狐读不到（丢了 app_data_file 的 c 标签等于目录隔离失效）。
-# 火狐退出后补写：服务启动时火狐正在跑的话，上面只能跳过。
-# ff_pref / ff_pref_js / ff_pref_watch / ff_pref_tick 的实现全部在 lib/fftrust.sh（唯一真源）。
-# v5.7.2 返工：独立看护 lib/ffwatch.sh 已删除，改由哨兵 tick 每轮调用 ff_pref_tick 补写，
-# 常驻 sh 由 2 个收敛为 1 个（只有哨兵）。
-
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 [ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 CIPORT=${CIPORT:-1081}
@@ -72,7 +57,24 @@ chmod 755 "$MODDIR/bin/ghrp" 2>/dev/null
 if [ -f "$MODDIR/lib/cacert.sh" ]; then
   . "$MODDIR/lib/cacert.sh"
   ca_install_all || log "WARN 系统证书库装配未完成，详见 /data/adb/github-sni-bypass/ghrp-ca.log"
+  # 已经在跑的进程（Chrome、火狐、system_server）各自的挂载命名空间里可能是空壳或缺库，
+  # 这一步按命名空间逐个补挂，装完包不重启也能让它们立刻拿到证书。
+  ca_heal_ns || log "WARN 有进程命名空间的证书库补挂失败，详见 ghrp-ca.log"
 fi
+
+# ---- 火狐用户库信任 ----
+# 系统库那份认的是 APEX 路径，火狐按设计只收 AndroidCAStore 里 user: 前缀的条目
+# （geckoview EnterpriseRoots.java），所以它要单独登记一份到 Conscrypt 用户库，
+# 再把企业根开关置 true。实现唯一在 lib/fftrust.sh。
+if type ff_trust >/dev/null 2>&1; then
+  ff_trust
+else
+  log "ERROR lib/fftrust.sh 未载入，火狐信任层无法登记"
+fi
+
+# 系统那條「已安装证书授权服务 / 受到不明第三方的监控」通知：模块不能阻止它被 post，
+# 但可以等价于手动划掉把它收进 snooze。开机收一次，之后由 sentinel 按周期再收。
+type sys_notify_hide >/dev/null 2>&1 && sys_notify_hide
 
 # 单实例：按 PID 选主，与 sentinel.sh（v3.9.1）同一套判据。
 # v4.8.6 退役 mkdir 锁：它有两个真漏洞，2026-12-16 实测三个 service.sh 并存
@@ -132,7 +134,7 @@ _svc_ready() {
   [ -n "$(pidof ciadpi 2>/dev/null)" ] || return 1
   [ "${GHRP_ENABLE:-1}" = "0" ] && return 0
   [ -n "$(pidof ghrp 2>/dev/null)" ] || return 1
-  [ "$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "--to-ports $CIPORT")" -gt 0 ]
+  [ "$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "--to-ports $COVERPORT")" -gt 0 ]
 }
 _busy=0
 for _p in $_pids; do
@@ -232,9 +234,10 @@ ghrp_start
 [ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _t_gh )) "反代启动"
 
 # 系统证书库已在选主门之前装配（见文件上部「选主之前先装配」），此处不再重复调用。
-
-# 把本地 CA 登记进 Conscrypt 用户库，供火狐企业根读取（系统库那条轨另由 lib/cacert.sh 装）
-ff_trust
+# 火狐同样走证书这条路（不是 v5.9.x 那个 1082 透传口方案，那套已废弃）：
+# Gecko 读系统/用户库里的第三方根，由 lib/fftrust.sh 的 ff_trust 落地——
+# 用户库双份 + Fenix 开关 + user.js 强制层，并把 user.js 打上不可变位锁死。
+# 开关一旦写入就关不掉：UI 点成关、退出回写、rm 都被内核拒写。
 
 # 重建 iptables 规则（幂等）
 # v3.6.7：三族规则（nat 443 / QUIC / MSS）整体搬进 lib/cover.sh 的唯一实现对账，

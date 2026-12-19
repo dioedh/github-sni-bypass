@@ -1,6 +1,6 @@
 id=github-sni-bypass
 name=GitHub SNI Bypass (ciadpi)
-version=v5.8.2
-versionCode=343
+version=v5.8.4
+versionCode=345
 author=Delete&
-description=本机回环反代接管 config.conf 声明的全部 GitHub 受管域（资源域回源直连），ciadpi 分片绕开 SNI 阻断；自签 CA 挂系统库供 Chrome/系统浏览器信任，另登记用户库供火狐导入；不占 VPN、不经第三方。
+description=回环反代接管受管 GitHub 域，ciadpi 分片绕 SNI 阻断；自签 CA 就地同步进系统库（不换 inode），Chrome 与火狐（用户库+企业根开关）同走 443 TLS 终止式反代。

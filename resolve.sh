@@ -28,12 +28,12 @@ RS_MARK_E="# <<< ghsni resolve <<<"
 RS_OLD_B="# >>> ghsni acc >>>"
 RS_OLD_E="# <<< ghsni acc <<<"
 
-# 资产回源域（release-assets / objects）：仍留在 GHRP_DOMAINS 反代名单内，nat 段规则
-# 照常覆盖这两个 host，流量照样进模块、过 ghrp；只是渲染 hosts 时跳过——不再硬指
-# 127.0.0.1/::1。写入 hosts 会把目的地址抹成回环，逼 ghrp 在自己的候选池里自己选边，
-# 而这正是它唯一选错的环节；不写 hosts 时系统 DNS 取真实边缘，连接带原始目的地址进反代。
-# 清单与 lib/hint.sh 的 HINT_ASSET_EDGE_DOMAINS 保持同一份。
-RS_HOSTS_SKIP=${RS_HOSTS_SKIP:-release-assets.githubusercontent.com objects.githubusercontent.com}
+# 资产回源域（release-assets / objects）：真实边缘（Fastly 家族）在本网络不可用，
+# 唯一可用上游是镜像站（config 的 RS_MIRROR）。两域与其余受管域同口径：照常写 hosts
+# 指回环，流量进 ghrp，由 ghrp 回 302 把客户端跳到镜像站下载链接。
+# 跳过清单保留机制（个别域确需直连时填进去），当前为空；用 ${VAR-default} 而不是
+# ${VAR:-default}：显式置空必须等于「不跳过」，冒号写法会把空串当未设、回落旧清单。
+RS_HOSTS_SKIP=${RS_HOSTS_SKIP-release-assets.githubusercontent.com objects.githubusercontent.com}
 
 # rs_skip_host：$1 命中跳过清单返回 0。
 rs_skip_host() {
