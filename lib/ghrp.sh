@@ -65,7 +65,19 @@ ghrp_start() {
   rm -f "$_gp_live" 2>/dev/null
   cp -f /data/adb/github-sni-bypass/hint-all "$_gp_live" 2>/dev/null
   chmod 0644 "$_gp_live" 2>/dev/null
+  # 日志时间：Android 没有 /etc/localtime，/system/usr/share/zoneinfo 只有打包的 tzdata 单文件，
+  # GOOS=linux 交叉编译的 Go 读不到 IANA 条目，time.Local 一律回落 UTC，日志比 busybox date
+  # 早 8 小时。实测 2026-12-19：TZ=Asia/Shanghai、TZ=UTC-8、ZONEINFO=zoneinfo.zip、TZ 指 tzdata
+  # 文件四种写法在设备上全部仍然 UTC，只有给进程一个显式偏移有效。这里用 date +%z 取系统当前
+  # 偏移（+0800）算成秒传给 -utcoffset，由进程自己换成 time.Local。取的是启动那一刻的偏移，
+  # 用夏令时的地区换季后要重启模块才会跟上。
+  _gp_z=$(date +%z)
+  _gp_hh=$(printf '%s' "$_gp_z" | cut -c2-3)
+  _gp_mm=$(printf '%s' "$_gp_z" | cut -c4-5)
+  _gp_off=$(( 10#$_gp_hh * 3600 + 10#$_gp_mm * 60 ))
+  [ "$(printf '%s' "$_gp_z" | cut -c1)" = '-' ] && _gp_off=$(( 0 - _gp_off ))
   nohup "$MODDIR/bin/ghrp" -addr "127.0.0.1:$_gp" -ca /data/adb/github-sni-bypass/ca \
+    -utcoffset "$_gp_off" \
     -log /data/adb/github-sni-bypass/ghrp.log -uid 2000 \
     -allow "$(ghrp_allow_suffix)" \
     -domains "${GHRP_DOMAINS}" \

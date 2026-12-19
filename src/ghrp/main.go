@@ -276,7 +276,16 @@ func main() {
 	fdirect := flag.String("direct", "", "直连域名（后缀匹配）：这些域先直连，失败再走 SOCKS")
 	edgeFail := flag.String("edgefail", "", "坏边缘表的落盘文件（留空则只在内存；降权进程写不进 /data/adb，故落在 /data/local/tmp）")
 	domains := flag.String("domains", "", "受管域名清单（逗号分隔），真源是 config.conf 的 GHRP_DOMAINS")
+	utcOffset := flag.Int("utcoffset", -1, "日志时间的本地时区偏移（秒，东八区=28800）；-1 表示沿用 time.Local")
 	flag.Parse()
+
+	// Android 没有 /etc/localtime，/system/usr/share/zoneinfo 下只有打包的 tzdata 单文件，
+	// 没有 Asia/Shanghai 这类 IANA 条目；本二进制是 GOOS=linux 交叉编译，Go 的 time.Local
+	// 初始化两条来源都走不通，一律回落 UTC，日志比 busybox date 早 8 小时，排错时会把刚写的
+	// 日志读成没写。启动脚本用 date +%z 把系统当前偏移算成秒传进来，直接换掉 Local。
+	if *utcOffset != -1 {
+		time.Local = time.FixedZone("LOCAL", *utcOffset)
+	}
 
 	// 受管域清单只认 -domains：config.conf 的 GHRP_DOMAINS 是唯一真源，启动脚本原样传进来。
 	// 二进制里不再抄一份，所以这里为空就是调用方漏传，直接拒绝启动而不是悄悄用默认表。

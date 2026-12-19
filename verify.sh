@@ -145,8 +145,20 @@ fi
 #    「落地 + 分片 + 反代回源」整条真实链路。
 #    旧写法只手抄 github.com / raw / gist.github.com 三个代表域，其余 8 域不探，资源域
 #    502 时验收照样假绿。清单真源是 config 的 GHRP_DOMAINS，这里逐条派生，不再另抄一份。
-#    口径：2xx/3xx 通；4xx 只在资源域（usercontent/githubassets）算正常（根路径本就 404）；
-#    主域回 4xx 或 5xx/000 判 FAIL。
+#    口径：有公开探针路径的资源域按 2xx/3xx 判；没有公开路径的（签名 URL 型）按
+#    「证书与主机名校验通过（curl rc=0）+ 404」判。根路径对这些域本来就是 404，只拿 404
+#    当活证据等于只看「边缘能握手」——业务路径坏了、证书错配了，验收照样绿，这是旧口径
+#    测不出故障的根因。5xx/000/证书校验失败一律 FAIL；主域回 4xx 一律 FAIL。
+# 资源域探针路径：路径必须真实存在且回 2xx，否则"资源域正常"永远无法被证伪。
+# 无公开路径的域返回 /，由上面的"rc=0 + 404"分支判。
+_res_path() {
+  case "$1" in
+    raw.githubusercontent.com) echo "/github/gitignore/main/README.md" ;;
+    avatars.githubusercontent.com) echo "/u/1?s=64" ;;
+    github.githubassets.com) echo "/favicons/favicon.svg" ;;
+    *) echo "/" ;;
+  esac
+}
 _dom=$(sed -n 's/^GHRP_DOMAINS=//p' "$MOD/config.conf" 2>/dev/null | tr -d '"')
 _alive=0; _dead=0; _deadlist=""
 for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
@@ -158,7 +170,11 @@ for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
     continue
   fi
   _body=/data/local/tmp/_vbody_$$
-  _r=$(su 2000 -c "curl -s -o $_body -w '%{http_code} %{time_total}' -m 12 https://$_d/" 2>/dev/null)
+  _p=$(_res_path "$_d")
+  _out=$(su 2000 -c "curl -s -o $_body -w '%{http_code} %{time_total}' -m 12 'https://$_d$_p'; echo rc=\$?" 2>/dev/null)
+  # curl -w 不换行，rc 紧贴在 time_total 后面（形如 "200 0.75rc=0"），按这个形态剥。
+  _r=$(printf '%s' "$_out" | sed 's/rc=[0-9]*$//; s/ *$//')
+  _rc=$(printf '%s' "$_out" | sed -n 's/.*rc=\([0-9]*\)$/\1/p')
   _code=$(printf '%s' "$_r" | awk '{print $1}')
   case "$_code" in
     2*|3*) _ok=0 ;;
@@ -167,18 +183,22 @@ for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
           # 能拿到 GitHub 自己的 401 说明边缘在服务该前端，判通。
           central.github.com) if [ "$_code" = "401" ]; then _ok=0; else _ok=1; fi ;;
           *usercontent.com|*githubassets.com)
-          # 坏边缘握得上却回 GitHub Pages「Site not found」错误页；命中属边缘错配，不能当正常 404 放行。
-          if grep -q "Site not found" "$_body" 2>/dev/null; then _ok=1; else _ok=0; fi
+          # 资源域：有公开探针路径的，4xx 就是路径坏了，判 FAIL；
+          # 没有公开路径的（签名 URL 型），404 是业务答案，但证书必须校验通过（rc=0）——
+          # 错配或不受信任会以 rc=60/51 出现，旧口径的 curl -s 把它和 404 一起吞成了绿。
+          if [ "$_p" != "/" ]; then _ok=1
+          elif [ "${_rc:-1}" = "0" ] && [ "$_code" = "404" ] && ! grep -q "Site not found" "$_body" 2>/dev/null; then _ok=0
+          else _ok=1; fi
         ;; *) _ok=1 ;; esac ;;
     *) _ok=1 ;;
   esac
   rm -f "$_body" 2>/dev/null
   if [ "$_ok" = "0" ]; then
     _alive=$((_alive + 1))
-    p "连通 $_d|OK|http=$_r（hosts 反代路径）"
+    p "连通 $_d|OK|http=$_r rc=$_rc path=$_p（hosts 反代路径）"
   else
     _dead=$((_dead + 1)); _deadlist="$_deadlist $_d"
-    p "连通 $_d|FAIL|http=$_r（hosts 反代路径）"
+    p "连通 $_d|FAIL|http=$_r rc=$_rc path=$_p（hosts 反代路径）"
   fi
 done
 if [ "$_dead" -gt 0 ]; then

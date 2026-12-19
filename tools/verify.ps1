@@ -362,11 +362,23 @@ if (-not $hasMain) {
   foreach ($f in @(Get-ChildItem -LiteralPath $Root -Recurse -Filter *.sh -File -ErrorAction SilentlyContinue)) {
       $dsSh += [IO.File]::ReadAllText($f.FullName) + "`n"
   }
-  $dsCarries = [bool]($dsSh -match '(?i)iptables|ip6tables|ip\s+rule|ip\s+route|dnsmasq|mosdns|resolv\.conf|sing-box|mihomo|clash')
-  $dsV4 = [bool]($dsSh -match '(?i)(?<![0-9a-z])iptables|inet4|\bip\s+-4\s')
-  $dsV6 = [bool]($dsSh -match '(?i)ip6tables|ipv6|inet6|disable_ipv6|ENABLE_V6|\bip\s+-6\s')
-  $dsAgn = [bool]($dsSh -match '(?i)\bip\s+(rule|route)\b')
-  $dsTun = [bool]($dsSh -match '(?is)(sing-box|mihomo|clash).{0,400}?tun')
+  # 族别证据只在代码里找，注释不算（与 check.ps1 第 25 段同一口径）：整行 # 注释、
+  # 行内空白后的 # 都先剥掉。出过：一句「不再按 ip6tables nat 表排除 v6」的说明就把
+  # 实际靠 hosts ::1 接管的模块判成两栈成对。
+  $dsCode = (($dsSh -split "`r?`n") | ForEach-Object {
+      $t = $_ -replace '^\s*#.*$', ''
+      $k = $t.IndexOf(' #')
+      if ($k -ge 0) { $t = $t.Substring(0, $k) }
+      $t
+  }) -join "`n"
+  $dsCarries = [bool]($dsCode -match '(?i)iptables|ip6tables|ip\s+rule|ip\s+route|dnsmasq|mosdns|resolv\.conf|sing-box|mihomo|clash')
+  $dsV4 = [bool]($dsCode -match '(?i)(?<![0-9a-z])iptables|inet4|\bip\s+-4\s')
+  # v6 证据只认真实接管形态；hosts/反代监听 ::1 属于反射代模块的正规 v6 接管，必须认。
+  $dsV6 = [bool]($dsCode -match '(?i)ip6tables|inet6|disable_ipv6|ENABLE_V6|\bip\s+-6\s|(?<![0-9a-fA-F:])::1(?![0-9a-fA-F:])')
+  $dsAgn = [bool]($dsCode -match '(?i)\bip\s+(rule|route)\b')
+  $dsTun = [bool]($dsCode -match '(?is)(sing-box|mihomo|clash).{0,400}?tun')
+  # 豁免是范围声明、不是接管证据，允许写在注释里，匹配原始文本 $dsSh；
+  # 族别证据仍只认剥离注释后的 $dsCode（与 check.ps1 第 25 段同口径）。
   $dsEx = [bool]($dsSh -match '(?i)仅\s*ipv4|只(?:支持|处理)\s*ipv4|ipv4[\s-]*only|不支持\s*ipv6|无\s*ipv6|v6[_\s-]?unsupported')
   if (-not $dsCarries) {
       Add-Row 'SKIP' '双栈' '模块不改防火墙/路由/DNS，不承载流量，IPv4/IPv6 双栈不适用'

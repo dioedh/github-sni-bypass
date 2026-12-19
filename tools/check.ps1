@@ -667,7 +667,11 @@ if ($tmpFiles.Count -gt 0) {
 #     dot-source 在同一作用域执行，里面可以直接用 $Root、$out、Add-Result。
 #     约定：骨架升级只覆盖 check.ps1，check.local.ps1 永不覆盖——
 #     公共判据归骨架、私有判据归模块，两边分开放，升级与私有互不影响。
-$localCheck = Join-Path $PSScriptRoot 'check.local.ps1'
+# 找的是被检查目录的 tools\check.local.ps1，不是脚本自己所在目录。selftest 会把
+# -Root 指向一份夹具，此时脚本仍在模块 tools 下：跟着 $PSScriptRoot 找，就把本模块
+# 私有判据加载进了夹具——夹具没有 lib/*.sh，判据全红，于是「满 5 版本未上传」提醒
+# 被 FAIL 闸门压掉，文案不含「未上传仓库」，探针判成漏检。判据范围跟 $Root 才一致。
+$localCheck = Join-Path (Join-Path $Root 'tools') 'check.local.ps1'
 if (Test-Path -LiteralPath $localCheck) {
     $localFail0 = $script:fail
     . $localCheck
@@ -1197,18 +1201,32 @@ if (Test-Path -LiteralPath $propPath) {
     foreach ($ln in Get-Content -LiteralPath $propPath) { if ($ln -match '^id=(.+)$') { $mid = $Matches[1].Trim() } }
 }
 $netPat = '(?i)iptables|ip6tables|ip\s+rule|ip\s+route|dnsmasq|mosdns|resolv\.conf|/proc/sys/net|sing-box|mihomo|clash'
-$carriesNet = [bool]($shAll -match $netPat)
+# 族别证据只在代码里找，注释不算：整行 # 注释、行内空白后的 # 都先剥掉。
+# 出过：脚本里留一句「不再按内核有无 ip6tables nat 表排除 v6」的说明，就让实际靠 hosts 写 ::1
+# 接管的模块被判成「两栈成对」——判据读的是文字，不是接管动作。
+$shCode = (($shAll -split "`r?`n") | ForEach-Object {
+    $t = $_ -replace '^\s*#.*$', ''
+    $k = $t.IndexOf(' #')
+    if ($k -ge 0) { $t = $t.Substring(0, $k) }
+    $t
+}) -join "`n"
+$carriesNet = [bool]($shCode -match $netPat)
 # 双栈对账：不认"提过 v6 就算"，认两栈是否成对。
 # (?<![0-9a-z])iptables 是为了把 ip6tables 排除出 v4 证据——ip6tables 里含 "iptables" 子串，
 # 不排除的话一条 v6 规则就能同时冒充 v4 已处理。
-$v4Fw = [bool]($shAll -match '(?i)(?<![0-9a-z])iptables|inet4|\bip\s+-4\s')
-$v6Fw = [bool]($shAll -match '(?i)ip6tables|ipv6|inet6|disable_ipv6|ENABLE_V6|\bip\s+-6\s')
+$v4Fw = [bool]($shCode -match '(?i)(?<![0-9a-z])iptables|inet4|\bip\s+-4\s')
+# v6 证据只认真实接管形态：ip6tables / inet6 / 关 v6 / ip -6 / 把流量导到 ::1 回环。
+# hosts 写 ::1 + 反代监听 ::1 是反射代模块的 v6 接管方式，必须认；宽泛的 "ipv6" 不能认——
+# 注释、变量名、文档里到处都有，认它等于没判。
+$v6Fw = [bool]($shCode -match '(?i)ip6tables|inet6|disable_ipv6|ENABLE_V6|\bip\s+-6\s|(?<![0-9a-fA-F:])::1(?![0-9a-fA-F:])')
 # 不带族参数的 `ip rule` / `ip route` 本身就同时作用于两栈，算两栈都覆盖，不判缺口。
-$agnostic = [bool]($shAll -match '(?i)\bip\s+(rule|route)\b')
+$agnostic = [bool]($shCode -match '(?i)\bip\s+(rule|route)\b')
 # sing-box / mihomo / clash 走 TUN 接管时默认吃两栈；只在同时出现 tun 时才认，避免空口放行。
-$tunAll = [bool]($shAll -match '(?is)(sing-box|mihomo|clash).{0,400}?tun')
+$tunAll = [bool]($shCode -match '(?is)(sing-box|mihomo|clash).{0,400}?tun')
 # "如果可以"的出口：上游工具或设备确实不支持 v6 时，显式声明即可，不当缺陷。
 # 沉默不处理才算缺陷——沉默的后果是 v6 流量悄悄绕过去，谁也不知道。
+# 豁免是范围声明、不是接管证据，允许写在注释里，所以匹配原始文本 $shAll；
+# 族别证据（$v4Fw / $v6Fw / $agnostic / $tunAll）仍只认剥离注释后的代码。
 $exemptV6 = [bool]($shAll -match '(?i)仅\s*ipv4|只(?:支持|处理)\s*ipv4|ipv4[\s-]*only|不支持\s*ipv6|无\s*ipv6|v6[_\s-]?unsupported')
 if (-not $carriesNet) {
     if ($spawns) {
