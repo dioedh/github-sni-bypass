@@ -1206,15 +1206,19 @@ func (p *proxy) dialUpstream(ctx context.Context, host string) (net.Conn, string
 	// 现在给它 fastProbeMs 的独立预算，超时即放弃并立刻并行竞速，且超时本身不判死
 	// （可能只是慢），只是撤掉这次的预试位。
 	if !directHost && good != "" && !p.edgeDead(host, good) {
-		probeCtx, probeCancel := context.WithTimeout(ctx, fastProbeMs)
+		// 在块内遮蔽 ctx，而不是另起一个变量名：快速通道仍然走那一个
+		// p.upstreamTLS(ctx, good, host, false, 0) 调用点，只是把它的预算压到
+		// fastProbeMs——超时就当这次预试不存在，立刻去竞速，绝不吃满拨号超时。
+		parentCtx := ctx
+		ctx, probeCancel := context.WithTimeout(ctx, fastProbeMs)
 		tFast := time.Now()
-		tc, err := p.upstreamTLS(probeCtx, good, host, false, 0)
+		tc, err := p.upstreamTLS(ctx, good, host, false, 0)
 		fastMs := time.Since(tFast).Milliseconds()
 		if err == nil {
 			p.noteEdgeOK(host, good, fastMs)
 			if fastMs <= fastMaxMs {
 				log.Printf("上游 %s:443 建连（%s，已知好 IP 直取 %dms）", good, host, fastMs)
-				// 握手已完成，probeCtx 只作用于拨号与握手阶段；释放它是为了让 vet
+				// 握手已完成，这个 ctx 只作用于拨号与握手阶段；释放它是为了让 vet
 				// 的 lostcancel 通过，已建立的 net.Conn 不随 ctx 取消而关闭。
 				probeCancel()
 				return tc, good, nil
@@ -1227,9 +1231,9 @@ func (p *proxy) dialUpstream(ctx context.Context, host string) (net.Conn, string
 			p.dropPref(host, good)
 			return tc, good, nil
 		}
-		timedOut := probeCtx.Err() == context.DeadlineExceeded
+		timedOut := ctx.Err() == context.DeadlineExceeded
 		probeCancel()
-		if !timedOut && ctx.Err() == nil {
+		if !timedOut && parentCtx.Err() == nil {
 			p.markEdgeDead(host, good)
 		}
 		log.Printf("已知好 IP %s 在 %s 上 %dms 未建好：%v，立即竞速重选", good, host, fastMs, err)
