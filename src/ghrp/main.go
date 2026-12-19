@@ -1121,12 +1121,17 @@ func (p *proxy) watchHint(path string, every time.Duration) {
 func isFastlyFamily(host string) bool {
 	switch host {
 	case "raw.githubusercontent.com",
-		"objects.githubusercontent.com",
-		"release-assets.githubusercontent.com",
 		"avatars.githubusercontent.com",
 		"gist.githubusercontent.com",
 		"github.githubassets.com":
 		return true
+	}
+	// 下载域（objects / release-assets）刻意不走这一族：现场 `全部候选失败（24 个）`
+	// 的成因就是内置段族占了首波，把这轮实测可用的 hint 候选（如 20.207.73.89）
+	// 推到 15s 预算之外，好 IP 一次都没被试到。它们改走 hint 前置，
+	// 竞速/首响应校验/判死淘汰/成功记忆全部不变，地址仍由实测与 meta 驱动，不写死。
+	if host == "objects.githubusercontent.com" || host == "release-assets.githubusercontent.com" {
+		return false
 	}
 	return false
 }
@@ -1333,26 +1338,16 @@ func (p *proxy) rankEdges(host string, ips []string) []string {
 	}
 	p.edgeMu.Unlock()
 
-	// hint 层按「本轮实测成员」界定，不看位置。
-	//
-	// 旧判据是「候选表开头那段连续属于 hint 的」：Fastly 族把内置段族排在前面时，
-	// 开头第一条就不是 hint，n=0 直接整表回落成纯毫秒排序，hint 身份整段失效，
-	// 本轮实测能用的边缘被埋到队尾、在 15s 预算内一次都没被试到——现场
-	// `上游 release-assets.githubusercontent.com 全部候选失败（24 个）` 即此因。
-	// 分层只认身份：成员进 hint 层（层内仍按 (域,IP) 实测毫秒排序），其余进第二层，
-	// 与上游给的先后顺序无关，也不落任何跨轮持久表。
-	var head, tail []string
-	for _, ip := range ips {
-		if in[ip] {
-			head = append(head, ip)
-			continue
-		}
-		tail = append(tail, ip)
+	// hint 层按「候选表开头那段连续属于 hint 的」界定，与原口径一致。
+	n := 0
+	for n < len(ips) && in[ips[n]] {
+		n++
 	}
-	if len(head) < 2 {
+	if n < 2 {
 		return sortByMs(append([]string{}, ips...), ms, dead, deadAt)
 	}
-	return append(sortByMs(head, ms, dead, deadAt), sortByMs(tail, ms, dead, deadAt)...)
+	head := sortByMs(append([]string{}, ips[:n]...), ms, dead, deadAt)
+	return append(head, sortByMs(append([]string{}, ips[n:]...), ms, dead, deadAt)...)
 }
 
 // sortByMs 层内排序：**降级不剔除**。
