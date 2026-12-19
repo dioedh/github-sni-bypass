@@ -1,5 +1,5 @@
 ﻿# 模块基线 · 打包前静态检查
-# suite: 40
+# suite: 42
 # 用法: .\tools\check.ps1 [-Root <模块目录>]
 param([string]$Root = '')
 
@@ -275,8 +275,10 @@ foreach ($f in $shellFiles) {
 }
 
 # 7) 换行符 / BOM（Windows 上最容易踩的坑）
+# .conf 必须一起扫：config.conf 由 sh source 执行，行尾多一个 \r 会让每个空行
+# 变成执行 "\r"、参数整体错位，服务直接起不来（2026-12-18 现场：ciadpi 报 invalid value）。
 $scan = Get-ChildItem -LiteralPath $Root -Recurse -File |
-    Where-Object { $_.Extension -in @('.sh', '.prop') -or $_.Name -in @('update-binary','updater-script') } |
+    Where-Object { $_.Extension -in @('.sh', '.prop', '.conf') -or $_.Name -in @('update-binary','updater-script') } |
     Where-Object { $_.FullName -notlike '*\dist\*' -and $_.FullName -notlike '*\tools\*' }
 
 $encIssues = 0
@@ -1273,7 +1275,7 @@ if ($null -eq $selfTest) {
     }
     if ($null -ne $probeTxt) {
         $miss = @()
-        foreach ($k in @('零引用', 'shell 语法', '单实例', 'IPv6', '卸载', '套层', '逆序', '.tmp_', 'Start-Sleep', '学习表', '两套并存', '编译入口', '方言', '世界可写', 'SELinux 上下文', '工具清单', '缺工具补齐能力', '仓库里躺着工具本体')) {
+        foreach ($k in @('零引用', 'shell 语法', '单实例', 'IPv6', '卸载', '套层', '逆序', '.tmp_', 'Start-Sleep', '学习表', '两套并存', '跨模块', '编译入口', '方言', '世界可写', 'SELinux 上下文', '工具清单', '缺工具补齐能力', '仓库里躺着工具本体')) {
             if ($probeTxt -notmatch [regex]::Escape($k)) { $miss += $k }
         }
         if ($miss.Count -gt 0) {
@@ -1597,7 +1599,37 @@ if ($dupImpl.Count -gt 0) {
 } else {
     Add-Result 'OK' '没有并存两套实现：包内看不到 _old / _bak / _backup / _legacy 命名的旧实现'
 }
-# 28) 输出
+# 37) 一个模块只做自己那一个域（§31）：跨模块写别人数据目录＝多余的负面操作
+#     模块该碰的只有两处：自己的模块目录 /data/adb/modules/<id>、自己的数据目录 /data/adb/<id>。
+#     脚本里写死别人的 id（/data/adb/<别人>、/data/adb/modules/<别人>），就是替别人动它的数据：
+#     对方升级、卸载、改结构都不会通知这段代码，出事也查不到这里。
+#     只查硬编码字面量：走变量（$_ID、$MODDIR）的一律放过，静态判不出它指向谁。
+#     注释行不查——写着"不许碰别人目录"的注释不该被当成违规。
+$selfId = ''
+if ($prop.ContainsKey('id')) { $selfId = $prop['id'] }
+$crossHits = @()
+if ($selfId) {
+    $sysDirRe = '^(magisk|modules|modules_update|service\.d|post-fs-data\.d|module)$'
+    foreach ($sf5 in $shAll) {
+        $ln5 = 0
+        foreach ($l5 in [IO.File]::ReadAllLines($sf5.FullName, [Text.Encoding]::UTF8)) {
+            $ln5++
+            if ($l5.TrimStart().StartsWith('#')) { continue }
+            foreach ($m5 in [regex]::Matches($l5, '/data/adb/(?:modules(?:_update)?/)?([A-Za-z][A-Za-z0-9._-]*)')) {
+                $id5 = $m5.Groups[1].Value
+                if ($id5 -eq $selfId) { continue }
+                if ($id5 -match $sysDirRe) { continue }
+                $crossHits += ("{0}:{1} /data/adb/{2}" -f $sf5.Name, $ln5, $id5)
+                break
+            }
+        }
+    }
+}
+if ($crossHits.Count -gt 0) {
+    Add-Result 'FAIL' ("碰到别的模块的数据目录（§31）：" + (($crossHits | Select-Object -First 6) -join '、') + "；一个模块只处理自己那一个域，别人的目录不读不写")
+} else {
+    Add-Result 'OK' '没有跨模块写别人的数据目录：只碰自己的 /data/adb/<id>'
+}# 28) 输出
 $out | ForEach-Object { Write-Output $_ }
 Write-Output ("--- 检查结束: {0} 项失败, {1} 项警告 ---" -f $script:fail, $script:warn)
 if ($script:fail -gt 0) { exit 1 } else { exit 0 }
