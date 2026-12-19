@@ -120,7 +120,7 @@ install_ca() {
     return 0
   fi
   case "$(mount_root "$_tgt")" in
-    *ghsni/ca/store*|*tmpfs*) umount "$_tgt" 2>/dev/null ;;
+    */ca/store*|*tmpfs*) umount "$_tgt" 2>/dev/null ;;
   esac
   if ! mount --bind "$STORE" "$_tgt" 2>/dev/null; then
     ca_log "ERROR $_tgt bind 失败，该系统库保持原样"
@@ -188,7 +188,7 @@ ca_install_all() {
     clear_removed
     for _t in /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts; do
       case "$(mount_root "$_t")" in
-        *ghsni/ca/store*|*tmpfs*) umount "$_t" 2>/dev/null && ca_log "已卸下旧挂载 $_t" ;;
+        */ca/store*|*tmpfs*) umount "$_t" 2>/dev/null && ca_log "已卸下旧挂载 $_t" ;;
       esac
     done
     rm -rf "$STORE" 2>/dev/null
