@@ -1549,6 +1549,13 @@ func (p *proxy) upstreamTLS(ctx context.Context, ip, host string, direct bool, b
 // 判据与请求期的 isBadEdge 对齐：协议级错误码 400/405/501 判坏；严格主域根路径 4xx 判坏；
 // 其余（2xx/3xx、资源域 404、Fastly 的 403/404 业务答案）都算「这条边缘在服务这个前端」。
 func (p *proxy) verifyEdgeFirstResponse(ctx context.Context, host, ip string, directHost bool) bool {
+	// 资产域（objects / release-assets）跳过根路径探测：探测是另开一条连接，与被选中的
+	// 竞速连接不是同一条链路，实测会大量误杀（对象域因此整域 502、24 个候选全灭）。
+	// 这两域的纯净度交给主链路 isBadEdge 判——用真实请求拿到的响应判，才是用户实际
+	// 拿到的东西。前置层那种 200 + text/plain 的 `OK` 空壳在那里被识别并换边缘重放。
+	if isAssetHost(host) {
+		return true
+	}
 	dctx, cancel := context.WithTimeout(ctx, edgeVerifyTo)
 	defer cancel()
 	var raw net.Conn
@@ -1586,38 +1593,9 @@ func (p *proxy) verifyEdgeFirstResponse(ctx context.Context, host, ip string, di
 	if _, isCore := coreHost(host); isCore && code >= 400 && code < 500 {
 		return false
 	}
-	// 资产域（objects / release-assets）的 200 必须是真资产：实测 koreacentral 一类
-	// 前置层会对任意路径回 `200` + `Content-Type: text/plain` + `Content-Length: 4`，
-	// 正文就是两个字 `OK`。只看状态码会把它当好边缘选中，用户点下载就跳到一个
-	// 写着 OK 的空白页（现场即此）。资产的正常响应是 octet-stream 或 302，绝不会
-	// 是 text/plain，故见到 text/plain 直接判不合格，让它退出候选。
-	if isAssetHost(host) && code == 200 {
-		h := strings.ToLower(readHeaderBlock(tc, 4096))
-		if strings.Contains(h, "content-type: text/plain") || strings.Contains(h, "content-type: text/html") {
-			log.Printf("边缘 %s 对 %s 回 200 空壳（text/plain 或 text/html），判不合格", ip, host)
-			return false
-		}
-	}
 	return true
 }
 
-// readHeaderBlock 把响应头剩余部分读到空行为止，最多 limit 字节。
-// 只用于辨认「200 空壳边缘」，不参与正文传输。
-func readHeaderBlock(r io.Reader, limit int) string {
-	buf := make([]byte, 0, 256)
-	b := make([]byte, 1)
-	for len(buf) < limit {
-		n, rerr := r.Read(b)
-		if n == 0 || rerr != nil {
-			break
-		}
-		buf = append(buf, b[0])
-		if len(buf) >= 4 && string(buf[len(buf)-4:]) == "\r\n\r\n" {
-			break
-		}
-	}
-	return string(buf)
-}
 
 // readStatusCode 只读响应首行里的三位状态码，不读正文——正文会拖慢校验且没有判据价值。
 func readStatusCode(r io.Reader) int {
@@ -1783,6 +1761,17 @@ func isBadEdge(resp *http.Response, r *http.Request) bool {
 	}
 	if resp.StatusCode == http.StatusNotFound && isFastlyFamily(hostOnly(r.Host)) {
 		return isNotFoundEdgePage(resp)
+	}
+	// 资产域的空壳边缘：前置层（实测 koreacentral 一类）会对任意路径回
+	// `200` + `Content-Type: text/plain` + `Content-Length: 4`，正文就是两个字 `OK`。
+	// 真资产的 200 是 application/octet-stream，302 重定向不进这段。命中即判坏、
+	// 换边缘重放，否则前台点下载就跳到一个只有 OK 的空白页。
+	if resp.StatusCode == http.StatusOK && isAssetHost(hostOnly(r.Host)) {
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if strings.Contains(ct, "text/plain") && resp.ContentLength >= 0 && resp.ContentLength <= 16 {
+			log.Printf("资产域空壳应答：%s 回 200 text/plain %dB，判坏边缘换源", hostOnly(r.Host), resp.ContentLength)
+			return true
+		}
 	}
 	return false
 }
