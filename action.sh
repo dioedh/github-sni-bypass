@@ -34,7 +34,7 @@ page_open() {
   pkill -f "httpd -p 127.0.0.1:$PORT" 2>/dev/null
   pkill -f ghsni-page-ttl 2>/dev/null
   page_detach "$BB" httpd -p "127.0.0.1:$PORT" -h "$P"
-  date +%s > /data/adb/ghsni/page-hb 2>/dev/null
+  date +%s > /data/adb/github-sni-bypass/page-hb 2>/dev/null
   # 端口就绪直接探，最多 1.2 秒；旧版解析 ps -A 找 PPID 再循环 20 轮，点一下能等好几秒。
   _i=0
   while [ "$_i" -lt 12 ]; do
@@ -46,7 +46,7 @@ page_open() {
     return 1
   fi
   # 心跳看门狗：页面关掉后 10 分钟自毁，不留常驻进程
-  page_detach "$BB" sh -c 'HB=/data/adb/ghsni/page-hb
+  page_detach "$BB" sh -c 'HB=/data/adb/github-sni-bypass/page-hb
 n=0
 while [ "$n" -lt 5400 ]; do
   sleep 60
@@ -85,7 +85,7 @@ case "$1" in
     echo "  $REPO_URL/releases"
     exit 0 ;;
   clean|cache)
-    rm -f /data/adb/ghsni/probe
+    rm -f /data/adb/github-sni-bypass/probe
     echo "已清空：探测缓存（代理与 iptables 规则不受影响）"
     exit 0 ;;
 esac
@@ -120,7 +120,7 @@ echo "=== MSS clamp（v1.6.5） ==="
 if [ "${ST_MSS:-1}" = "1" ]; then
   mc=$(iptables -t mangle -S OUTPUT 2>/dev/null | grep -c -- 'ghsni-mss')
   if [ "${mc:-0}" -gt 0 ]; then
-    echo "  已挂 $mc 个网段，mss=$(cat /data/adb/ghsni/mss-val 2>/dev/null || echo "${ST_MSS_VAL:-1024}")"
+    echo "  已挂 $mc 个网段，mss=$(cat /data/adb/github-sni-bypass/mss-val 2>/dev/null || echo "${ST_MSS_VAL:-1024}")"
   else
     echo "  开关开但一条都没挂上（内核/iptables 不支持 TCPMSS，或还没跑过 service.sh）"
   fi
@@ -130,7 +130,7 @@ fi
 
 echo "=== 重定向规则（GitHub 网段 + 动态 /32） ==="
 cnt=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- "--dport 443")
-dyn=$(cat /data/adb/ghsni/dyn 2>/dev/null | grep -c '[0-9]')
+dyn=$(cat /data/adb/github-sni-bypass/dyn 2>/dev/null | grep -c '[0-9]')
 if [ "$cnt" -gt 0 ] 2>/dev/null; then
   echo "共 $cnt 条（云端网段 $(echo "$GH_COVER" | grep -c .) 个，动态 /32 ${dyn:-0} 个，DYN_RULES=${DYN_RULES:-1}）"
 echo "网段来源：$(meta_status)"
@@ -141,8 +141,8 @@ else
 fi
 
 echo "=== 哨兵 ==="
-if [ -f /data/adb/ghsni/st.pid ]; then
-  p=$(cat /data/adb/ghsni/st.pid 2>/dev/null)
+if [ -f /data/adb/github-sni-bypass/st.pid ]; then
+  p=$(cat /data/adb/github-sni-bypass/st.pid 2>/dev/null)
   # 判活走 proc_alive（stat 短读），取命令行走 proc_args（有界读）——都不再把
   # /proc/<pid>/cmdline 直接喂给 tr：进程中途退出时 tr 会无限重试 read()（v5.5.8 修）。
   if [ -n "$p" ] && proc_alive "$p" \
@@ -157,8 +157,8 @@ fi
 
 echo "=== 落地反代 ==="
 if grep -q '>>> ghsni resolve >>>' /system/etc/hosts 2>/dev/null; then
-  echo "hosts：受管域指向本机回环 127.0.0.1 与 ::1（v4 $(grep -c '^127\.0\.0\.1 ' /data/adb/ghsni/rs-hosts 2>/dev/null) 条 / v6 $(grep -c '^::1 ' /data/adb/ghsni/rs-hosts 2>/dev/null) 条）"
-  sed 's/^/  /' /data/adb/ghsni/rs-hosts 2>/dev/null | head -n 8
+  echo "hosts：受管域指向本机回环 127.0.0.1 与 ::1（v4 $(grep -c '^127\.0\.0\.1 ' /data/adb/github-sni-bypass/rs-hosts 2>/dev/null) 条 / v6 $(grep -c '^::1 ' /data/adb/github-sni-bypass/rs-hosts 2>/dev/null) 条）"
+  sed 's/^/  /' /data/adb/github-sni-bypass/rs-hosts 2>/dev/null | head -n 8
 else
   echo "hosts：未接管（保持系统基线，本轮不回写真实 IP 直连）"
 fi
@@ -171,16 +171,16 @@ show_tbl() {
     echo "  $1：无"
   fi
 }
-show_tbl "落地hosts"  /data/adb/ghsni/rs-hosts
-show_tbl "动态规则"    /data/adb/ghsni/dyn
-show_tbl "探测缓存"    /data/adb/ghsni/probe
-show_tbl "MSS值"       /data/adb/ghsni/mss-val
-show_tbl "hint候选"    /data/adb/ghsni/hint-all
-show_tbl "v4网段"      /data/adb/ghsni/meta.cidrs
-show_tbl "v6网段"      /data/adb/ghsni/meta6.cidrs
+show_tbl "落地hosts"  /data/adb/github-sni-bypass/rs-hosts
+show_tbl "动态规则"    /data/adb/github-sni-bypass/dyn
+show_tbl "探测缓存"    /data/adb/github-sni-bypass/probe
+show_tbl "MSS值"       /data/adb/github-sni-bypass/mss-val
+show_tbl "hint候选"    /data/adb/github-sni-bypass/hint-all
+show_tbl "v4网段"      /data/adb/github-sni-bypass/meta.cidrs
+show_tbl "v6网段"      /data/adb/github-sni-bypass/meta6.cidrs
 
 echo "=== CA 信任 ==="
-_ch=$(cat /data/adb/ghsni/ca/hash 2>/dev/null)
+_ch=$(cat /data/adb/github-sni-bypass/ca/hash 2>/dev/null)
 _ca=0
 if [ -n "$_ch" ]; then
   for _cx in /apex/com.android.conscrypt/cacerts /system/etc/security/cacerts; do
@@ -191,7 +191,7 @@ if [ -n "$_ch" ]; then
   done
 fi
 [ "$_ca" = "1" ] && echo "  系统库：已入库 $_ch" || echo "  系统库：缺失或格式不符"
-_cu=$(/system/bin/app_process64 -Djava.class.path="$MODDIR/bin/cert-helper.dex" / CertHelper status /data/adb/ghsni/ca/ca.crt 2>/dev/null | sed -n 's/^alias=//p' | head -n1)
+_cu=$(/system/bin/app_process64 -Djava.class.path="$MODDIR/bin/cert-helper.dex" / CertHelper status /data/adb/github-sni-bypass/ca/ca.crt 2>/dev/null | sed -n 's/^alias=//p' | head -n1)
 [ -n "$_cu" ] && echo "  用户库：已登记 $_cu" || echo "  用户库：未登记"
 _ffd=$(sed -n 's/^FF_PREFS_DIR=//p' "$MODDIR/config.conf" 2>/dev/null | head -n1 | tr -d '"')
 _ffk=$(sed -n 's/^FF_PREF_KEY=//p' "$MODDIR/config.conf" 2>/dev/null | head -n1 | tr -d '"')
@@ -208,10 +208,10 @@ elif [ -z "$_ffoff" ]; then echo "  火狐第三方根：已开启（$_ffn 个�
 else echo "  火狐第三方根：未开启（$_ffoff）"; fi
 
 echo "=== 最近日志 ==="
-tail -8 /data/adb/ghsni/log 2>/dev/null
+tail -8 /data/adb/github-sni-bypass/log 2>/dev/null
 
 echo "=== 哨兵记录 ==="
-grep '\[st\]' /data/adb/ghsni/log 2>/dev/null | tail -4
+grep '\[st\]' /data/adb/github-sni-bypass/log 2>/dev/null | tail -4
 
 echo
 echo "=== 项目主页 ==="

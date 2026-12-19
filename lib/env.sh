@@ -18,10 +18,9 @@ fi
 
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 
-# 状态层（最底层）：运行期状态唯一目录 + 旧布局迁移 + 死垃圾回收。
-# 也会顺带把 /data/local/tmp 与 /data/adb 根下旧布局的残留搬进来，所以这一步必须
-# 在任何脚本读状态之前跑。
-[ -f "$MODDIR/lib/state.sh" ] && . "$MODDIR/lib/state.sh" && state_migrate
+# 状态层（最底层）：运行期状态唯一目录 + 死垃圾回收。
+# 状态目录的建目录与 0711 权限只在这里做一次，后面任何脚本读状态之前它一定已就位。
+[ -f "$MODDIR/lib/state.sh" ] && . "$MODDIR/lib/state.sh" && state_init
 
 # 探测层与规则层都只定义函数、不执行动作，先载入不会产生副作用
 [ -f "$MODDIR/lib/ratelimit.sh" ] && . "$MODDIR/lib/ratelimit.sh"

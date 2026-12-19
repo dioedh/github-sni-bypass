@@ -4,7 +4,7 @@
 # 只看「装上去到底在不在干活」，不复述静态检查，也不做带宽/速度判定。
 
 MOD=${MODDIR:-/data/adb/modules/github-sni-bypass}
-S=/data/adb/ghsni
+S=/data/adb/github-sni-bypass
 fail=0
 
 # 载入落地层：取 rs_skip_host 等跳过清单判据（清单真源在 resolve.sh，不另抄一份）。

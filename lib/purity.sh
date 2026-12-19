@@ -12,7 +12,7 @@
 #
 # 本文件只被 env.sh 作为库 source，不作为独立入口。
 
-GHSD=${GHSD:-${STATE_DIR:-/data/adb/ghsni}}
+GHSD=${GHSD:-${STATE_DIR:-/data/adb/github-sni-bypass}}
 PU_HINT_ALL=${HINT_ALL:-$GHSD/hint-all}
 PU_SEED=${SEED_FILE:-$GHSD/seed}
 PU_META=${META_CIDRS:-$GHSD/meta.cidrs}

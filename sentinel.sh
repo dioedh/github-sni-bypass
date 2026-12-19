@@ -20,7 +20,7 @@ MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/resolve.sh" ] && . "$MODDIR/resolve.sh"
 
 # LOG 由 hosts-conf.sh 定义（v2.1.7 路径集中）
-STPID=/data/adb/ghsni/st.pid
+STPID=/data/adb/github-sni-bypass/st.pid
 INTERVAL=${ST_INTERVAL:-3600}
 THRESHOLD=${ST_FAILS:-3}
 TEST_URL=${ST_URL:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE}
@@ -36,7 +36,7 @@ log() { pb_logf st "$*"; }
 #      于是别的实例又能进来（实测同刻 3 个哨兵：7792 / 30645 / 17112）；
 #   2) pidfile 只有一份，谁后写谁赢，停服务和卸载只杀得到最后一个。
 # flock 由内核保证：进程一死锁立刻释放，不依赖任何清理动作。
-STPID=/data/adb/ghsni/st.pid
+STPID=/data/adb/github-sni-bypass/st.pid
 # 单实例：按 PID 顺序选主，不依赖任何外部锁工具。
 # v3.9.1 重构：旧版用 mkdir 锁 + pidfile 双判，有两个真漏洞——
 #   1) mkdir 锁的 EXIT trap 被子 shell 继承，任一子进程退出就把锁目录删掉，
@@ -297,7 +297,7 @@ ghrp_health_guard() {
       (
         hint_refresh $hg_badlist $hg_asset_list
         # 热快照必须落在 /data/local/tmp：/data/adb 下 adb_data_file 标签，uid2000 的 ghrp 读不到
-        cp -f /data/adb/ghsni/hint-all /data/local/tmp/ghsni-hint 2>/dev/null
+        cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni-hint 2>/dev/null
         chmod 0644 /data/local/tmp/ghsni-hint 2>/dev/null
       ) >/dev/null 2>&1 &
     fi
@@ -320,9 +320,9 @@ ghrp_health_guard() {
   log "上游连续 $hg_streak 轮陈旧：重建快照并原地热重载（不重启 ghrp）"
   hint_refresh
   # 快照热文件放 /data/local/tmp：/data/adb 下是 adb_data_file 标签，降权到 uid2000 的 ghrp 读不到（实测 EACCES）。
-  cp -f /data/adb/ghsni/hint-all /data/local/tmp/ghsni-hint 2>/dev/null
+  cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni-hint 2>/dev/null
   chmod 0644 /data/local/tmp/ghsni-hint 2>/dev/null
-  _hg_carry=$(cat /data/adb/ghsni/hint.carry 2>/dev/null)
+  _hg_carry=$(cat /data/adb/github-sni-bypass/hint.carry 2>/dev/null)
   [ -n "$_hg_carry" ] && log "本轮 $_hg_carry 个域本轮候选全灭，按域覆盖保持沿用上轮已验活条目"
   if [ -z "$(pidof ghrp)" ]; then
     log "ghrp 进程已不在，改走拉起路径"
@@ -356,9 +356,9 @@ hint_periodic_guard() {
   (
     hint_refresh
     # 热快照必须落在 /data/local/tmp：/data/adb 下 adb_data_file 标签，uid2000 的 ghrp 读不到
-    cp -f /data/adb/ghsni/hint-all /data/local/tmp/ghsni-hint 2>/dev/null
+    cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni-hint 2>/dev/null
     chmod 0644 /data/local/tmp/ghsni-hint 2>/dev/null
-    _hpg_carry=$(cat /data/adb/ghsni/hint.carry 2>/dev/null)
+    _hpg_carry=$(cat /data/adb/github-sni-bypass/hint.carry 2>/dev/null)
     [ -n "$_hpg_carry" ] && log "周期刷新：$_hpg_carry 个域本轮候选全灭，按域覆盖沿用上轮已验活条目"
     log "候选池周期全量刷新完成"
     rmdir "$_hpg_lk" 2>/dev/null

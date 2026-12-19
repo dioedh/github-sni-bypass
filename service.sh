@@ -13,7 +13,7 @@ umask 022
 RUNDIR=/data/adb/$(basename "$MODDIR")/run
 mkdir -p "$RUNDIR" 2>/dev/null
 date +%s > "$RUNDIR/svc.start" 2>/dev/null
-LOG=/data/adb/ghsni/log
+LOG=/data/adb/github-sni-bypass/log
 PIDFILE=${GHSNI_TMP:-/data/local/tmp}/ciadpi.pid
 
 log() { type pb_log_cap >/dev/null 2>&1 && pb_log_cap; echo "$(date '+%F %T') $*" >> "$LOG"; }
@@ -71,7 +71,7 @@ chmod 755 "$MODDIR/bin/ciadpi" 2>/dev/null
 chmod 755 "$MODDIR/bin/ghrp" 2>/dev/null
 if [ -f "$MODDIR/lib/cacert.sh" ]; then
   . "$MODDIR/lib/cacert.sh"
-  ca_install_all || log "WARN 系统证书库装配未完成，详见 /data/adb/ghsni/ghrp-ca.log"
+  ca_install_all || log "WARN 系统证书库装配未完成，详见 /data/adb/github-sni-bypass/ghrp-ca.log"
 fi
 
 # 单实例：按 PID 选主，与 sentinel.sh（v3.9.1）同一套判据。
@@ -187,7 +187,7 @@ if [ -z "$GHSNI_FAST" ]; then
   # v1.4.7：清掉重启前的探测缓存/冷却。以前开机首轮 tick 会「复用 X 秒前的结论」，
   # 把最该验的那一次跳过（实测重启后 5 分钟还在用重启前的结论）
   if [ "$(cut -d. -f1 /proc/uptime 2>/dev/null)" -lt 300 ] 2>/dev/null; then
-    rm -f /data/adb/ghsni/probe
+    rm -f /data/adb/github-sni-bypass/probe
     log "已清掉重启前的探测缓存"
   fi
 fi
@@ -203,7 +203,7 @@ _i=0
 while [ $_i -lt 15 ] && [ -n "$(pidof ciadpi)" ]; do sleep 0.2; _i=$((_i+1)); done
 
 # 启动透明代理
-rm -f "${STATE_DIR:-/data/adb/ghsni}"/pb.* 2>/dev/null || true
+rm -f "${STATE_DIR:-/data/adb/github-sni-bypass}"/pb.* 2>/dev/null || true
 _t_ci=$(_svc_now)
 "$MODDIR/bin/ciadpi" $ARGS -D -w "$PIDFILE"
 # v3.0.6：等 pidfile 落地且进程活着再往下走，最多 3s（原来固定睡 2s）。
@@ -224,7 +224,7 @@ if [ -z "$(pidof ciadpi)" ]; then
 fi
 log "ciadpi started pid=$(cat "$PIDFILE" 2>/dev/null) args=$ARGS"
 [ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _t_ci )) "ciadpi 启动"
-echo proxy > /data/adb/ghsni/fb 2>/dev/null
+echo proxy > /data/adb/github-sni-bypass/fb 2>/dev/null
 
 # 反代要在 ciadpi 之后起：它自己的出站也走 ciadpi 的分片链路。
 _t_gh=$(_svc_now)
@@ -269,10 +269,10 @@ fi
 if [ -f "$MODDIR/hosts-conf.sh" ]; then
   . "$MODDIR/hosts-conf.sh"
   dyn_apply
-  log "iptables: 动态 /32 规则 $(cat /data/adb/ghsni/dyn 2>/dev/null | wc -l) 条"
+  log "iptables: 动态 /32 规则 $(cat /data/adb/github-sni-bypass/dyn 2>/dev/null | wc -l) 条"
   # v3.4.4：清孤儿——旧格式（无 comment）遗留、状态文件里又不认识的 /32 443 规则。
   # 重启/异常中断时 kernel 规则会跨进程存活，旧逻辑只按 DYNSTATE 删，孤儿会一直堆（实测 33 条 vs 应有 24 条）。
-  _keep=$(printf '%s\n' $GH_COVER; cat /data/adb/ghsni/dyn 2>/dev/null)
+  _keep=$(printf '%s\n' $GH_COVER; cat /data/adb/github-sni-bypass/dyn 2>/dev/null)
   # v3.5.1：GH_COVER 是多行字符串，必须单行化再给 awk（裸换行会让 awk 报 newline in string，
   # 归属判定恒假 → 落在云端网段里的动态 /32 被误当孤儿删掉）
   _cfl=$(cidr_flat 2>/dev/null || printf '%s\n' $GH_COVER | tr '\n' ' ')
@@ -300,7 +300,7 @@ if [ -f "$MODDIR/hosts-conf.sh" ]; then
   # v3.3.8：动态 /32（Fastly / S3 等不在 GH_COVER 的 GitHub IP）同样堵 UDP/443，
   # 否则 release-assets 这类走 Fastly 的域，浏览器仍会先打 QUIC 再回落。
   # v3.4.4：动态规则用 -dyn 标记，便于运行期 dyn_quic_sync 精确增删，不碰静态 /32
-  for _ip in $(cat /data/adb/ghsni/dyn 2>/dev/null); do
+  for _ip in $(cat /data/adb/github-sni-bypass/dyn 2>/dev/null); do
     iptables -C OUTPUT -p udp -d "$_ip/32" --dport 443 -m comment --comment ghsni-quic-dyn \
       -j REJECT --reject-with icmp-port-unreachable 2>/dev/null \
       || iptables -I OUTPUT 1 -p udp -d "$_ip/32" --dport 443 -m comment --comment ghsni-quic-dyn \

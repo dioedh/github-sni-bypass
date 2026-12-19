@@ -107,11 +107,11 @@ ff_pref() {
 
 # v5.7.2 返工：不再拉独立看护进程（原 lib/ffwatch.sh 的 5 秒轮询循环）。
 # 火狐在跑时只置一个待补标记，火狐退出后由哨兵 tick（每轮巡检）补写，常驻 sh 进程由 2 降到 1。
-FF_PREF_PEND=${FF_PREF_PEND:-/data/adb/ghsni/ffpref.pending}
+FF_PREF_PEND=${FF_PREF_PEND:-/data/adb/github-sni-bypass/ffpref.pending}
 
 ff_pref_watch() {
   type ff_pref >/dev/null 2>&1 || return 0
-  mkdir -p /data/adb/ghsni 2>/dev/null
+  mkdir -p /data/adb/github-sni-bypass 2>/dev/null
   if pidof "$FF_PKG" >/dev/null 2>&1; then
     : > "$FF_PREF_PEND" 2>/dev/null
     log "火狐在运行：只置待补标记，退出后由哨兵补写第三方根开关"
@@ -136,10 +136,10 @@ ff_pref_tick() {
 
 # ---- 证书层：用户库幂等装配 + 巡检（本文件是唯一实现，service.sh 不再本地定义）----
 HELPER=${HELPER:-$MODDIR/bin/cert-helper.dex}
-CA_PEM=${CA_PEM:-/data/adb/ghsni/ca/ca.crt}
-CA_DER=${CA_DER:-/data/adb/ghsni/ca/ca.der}
-CA_HASH=${CA_HASH:-/data/adb/ghsni/ca/hash}
-CA_STAMP=${CA_STAMP:-/data/adb/ghsni/ca/.installed}
+CA_PEM=${CA_PEM:-/data/adb/github-sni-bypass/ca/ca.crt}
+CA_DER=${CA_DER:-/data/adb/github-sni-bypass/ca/ca.der}
+CA_HASH=${CA_HASH:-/data/adb/github-sni-bypass/ca/hash}
+CA_STAMP=${CA_STAMP:-/data/adb/github-sni-bypass/ca/.installed}
 FF_PREFS_DIR=${FF_PREFS_DIR:-/data/data/${FF_PKG}/shared_prefs}
 
 # ff_ca_dirs → 逐个打印「用户库目录」：Conscrypt 默认用户库根。

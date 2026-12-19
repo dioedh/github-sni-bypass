@@ -10,11 +10,11 @@
 # 结果是「只改代码不重启设备就永远挂不上」，热检查必然 000——修复那天正是这么翻的车。
 #
 # 调用约定：调用方先 `[ -f "$MODDIR/lib/cacert.sh" ] && . "$MODDIR/lib/cacert.sh"`，
-# 设好 MODDIR / STATE（默认 /data/adb/ghsni），再调 ca_install_all。
+# 设好 MODDIR / STATE（默认 /data/adb/github-sni-bypass），再调 ca_install_all。
 # 时限：post-fs-data 阶段约 10 秒上限，这里不做任何网络探测。
 # 依赖：config.conf 的 GHRP_ENABLE；日志落 $STATE/ghrp-ca.log。
 
-: "${STATE:=/data/adb/ghsni}"
+: "${STATE:=/data/adb/github-sni-bypass}"
 CA_DIR="$STATE/ca"
 CA_PEM="$CA_DIR/ca.crt"
 STORE="$CA_DIR/store"

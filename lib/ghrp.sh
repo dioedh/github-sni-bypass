@@ -34,8 +34,7 @@ ghrp_start() {
   [ "${GHRP_ENABLE:-0}" = "1" ] || { pb_logf ghrp "反代未开启（GHRP_ENABLE=0）"; return 0; }
   [ -x "$MODDIR/bin/ghrp" ] || { pb_logf ghrp "ERROR 反代二进制缺失，跳过"; return 1; }
   _gp=${GHRP_PORT:-443}
-  chmod 711 /data/adb/ghsni 2>/dev/null
-  : >> /data/adb/ghsni/ghrp.log 2>/dev/null; chown 2000:2000 /data/adb/ghsni/ghrp.log 2>/dev/null; chmod 0600 /data/adb/ghsni/ghrp.log 2>/dev/null
+  : >> "$STATE_DIR/ghrp.log" 2>/dev/null; chown 2000:2000 "$STATE_DIR/ghrp.log" 2>/dev/null; chmod 0600 "$STATE_DIR/ghrp.log" 2>/dev/null
   for p in $(pidof ghrp); do kill -9 "$p" 2>/dev/null; done
   _i=0
   while [ $_i -lt 15 ] && [ -n "$(pidof ghrp)" ]; do sleep 0.2; _i=$((_i+1)); done
@@ -46,16 +45,16 @@ ghrp_start() {
   # 后果是 ghrp 还没监听、18 个受管域全部打不开，用户看到的就是"装个模块要等四五分钟"。
   # 改为：启动只读上一轮快照（纯文件读，毫秒级）立刻拉起 ghrp；重建丢后台，结果写回
   # hint-all 后 cp 到 -hintfile，由二进制 watchHint（20s 周期内容比对）原地换池。
-  _gp_hint=$(cat "${STATE_DIR:-/data/adb/ghsni}/hint-all" 2>/dev/null)
+  _gp_hint=$(cat "${STATE_DIR:-/data/adb/github-sni-bypass}/hint-all" 2>/dev/null)
   # 冷启无快照时用系统 DNS 直出表顶上（v5.7.1）：hint_fast 只发 DNS 查询、不做 TLS 实测，
   # 36 域约 10 秒出全表；否则这里读到空串，ghrp 以空池启动，受管域全部 502 秒拒。
   if [ -z "$_gp_hint" ]; then
     _gp_hint=$(hint_fast 2>/dev/null)
-    [ -n "$_gp_hint" ] && printf '%s\n' "$_gp_hint" > "${STATE_DIR:-/data/adb/ghsni}/hint-all" 2>/dev/null
+    [ -n "$_gp_hint" ] && printf '%s\n' "$_gp_hint" > "${STATE_DIR:-/data/adb/github-sni-bypass}/hint-all" 2>/dev/null
   fi
-  _gp_seed=$(cat "${STATE_DIR:-/data/adb/ghsni}/seed" 2>/dev/null)
+  _gp_seed=$(cat "${STATE_DIR:-/data/adb/github-sni-bypass}/seed" 2>/dev/null)
   # 热重载文件的落点必须在降权进程读得到的 SELinux 标签下：
-  # /data/adb/ghsni 下全是 u:object_r:adb_data_file:s0，uid2000 实测 open 直接 EACCES；
+  # /data/adb/github-sni-bypass 下全是 u:object_r:adb_data_file:s0，uid2000 实测 open 直接 EACCES；
   # /data/local/tmp 是 shell_data_file:s0，uid2000 可读。所以快照热文件放这里。
   _gp_live=/data/local/tmp/ghsni-hint
   # 坏边缘表的落盘位置。刻意不用 ghsni- 前缀：state.sh 的旧布局迁移会把
@@ -64,10 +63,10 @@ ghrp_start() {
   _gp_edge=/data/local/tmp/ghsni.edgefail
   # 先清旧副本再写：上一轮被杀时留下的快照不该继续被任何人读到（shell_data_file 对其他应用可读）。
   rm -f "$_gp_live" 2>/dev/null
-  cp -f /data/adb/ghsni/hint-all "$_gp_live" 2>/dev/null
+  cp -f /data/adb/github-sni-bypass/hint-all "$_gp_live" 2>/dev/null
   chmod 0644 "$_gp_live" 2>/dev/null
-  nohup "$MODDIR/bin/ghrp" -addr "127.0.0.1:$_gp" -ca /data/adb/ghsni/ca \
-    -log /data/adb/ghsni/ghrp.log -uid 2000 \
+  nohup "$MODDIR/bin/ghrp" -addr "127.0.0.1:$_gp" -ca /data/adb/github-sni-bypass/ca \
+    -log /data/adb/github-sni-bypass/ghrp.log -uid 2000 \
     -allow "$(ghrp_allow_suffix)" \
     -domains "${GHRP_DOMAINS}" \
     -pass="${GHRP_PASSTHROUGH:-1}" \
@@ -91,7 +90,7 @@ ghrp_start() {
       _rb_hint=$(hint_get 2>/dev/null)
       seed_get >/dev/null 2>&1
       if [ -n "$_rb_hint" ]; then
-        cp -f "${STATE_DIR:-/data/adb/ghsni}/hint-all" "$_gp_live" 2>/dev/null
+        cp -f "${STATE_DIR:-/data/adb/github-sni-bypass}/hint-all" "$_gp_live" 2>/dev/null
         chmod 0644 "$_gp_live" 2>/dev/null
         pb_logf ghrp "快照后台重建完成，已热喂 $_gp_live（ghrp 20s 内换池）"
       else
@@ -102,7 +101,7 @@ ghrp_start() {
     # 第一个真实请求要替用户先踩一次坑（实测 raw.githubusercontent.com 首撞 502/5.0s，
     # 同域第二发就 0.19s）。这里在启动后立刻把清单里每个域各打一发，让坏边缘在用户
     # 请求之前就被标记掉；只写日志，不影响启动结果。
-    if command -v curl >/dev/null 2>&1 && [ -f /data/adb/ghsni/ca/ca.crt ]; then
+    if command -v curl >/dev/null 2>&1 && [ -f /data/adb/github-sni-bypass/ca/ca.crt ]; then
       (
         _w_fail=0
         _w_n=0
@@ -111,7 +110,7 @@ ghrp_start() {
         # 日志常年是「预热完成：1 域各撞一次，失败 1」——冷启首撞惩罚防护等于空转。
         for _d in $(printf '%s' "${GHRP_DOMAINS:-}" | tr ',' ' '); do
           _w_n=$((_w_n+1))
-          curl -s -o /dev/null --max-time 8 --cacert /data/adb/ghsni/ca/ca.crt --resolve "$_d:443:127.0.0.1" "https://$_d/" 2>/dev/null || _w_fail=$((_w_fail+1))
+          curl -s -o /dev/null --max-time 8 --cacert /data/adb/github-sni-bypass/ca/ca.crt --resolve "$_d:443:127.0.0.1" "https://$_d/" 2>/dev/null || _w_fail=$((_w_fail+1))
         done
         pb_logf ghrp "预热完成：$_w_n 域各撞一次，失败 $_w_fail"
       ) >/dev/null 2>&1 &

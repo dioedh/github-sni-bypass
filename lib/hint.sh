@@ -2,7 +2,7 @@
 # lib/hint.sh —— 给降权运行的 ghrp 预热「域名 IP」表
 #
 # 为什么必须有这一层：
-#   ghrp 建好监听后降到 uid 2000。这个身份在本机既读不到 /data/adb/ghsni
+#   ghrp 建好监听后降到 uid 2000。这个身份在本机既读不到 /data/adb/github-sni-bypass
 #   （目录不可列、SELinux 再拦一道），也问不到公共 DNS（UDP 53 建不了 socket，
 #   实测三个域名服务器全在 1 毫秒内失败）。由本层在 root 侧选好「域名 IP」表喂给它，
 #   其余受管域才不至于「解析不到上游 IP」→ 502。
@@ -54,13 +54,13 @@ HINT_ASSET_EDGE_DOMAINS=${HINT_ASSET_EDGE_DOMAINS:-release-assets.githubusercont
 # 候选失败负缓存：本轮探死的「域 × IP」在 NEG_TTL 秒内不再重复打，避免每轮把死节点
 # 重打一遍。键粒度必须是域 + IP（同一 IP 对不同前端可用性不同）；探针一旦成功立刻
 # 清掉该键，一时抖动不被长期拉黑。
-NEG_DIR=${NEG_DIR:-${STATE_DIR:-/data/adb/ghsni}/negcache}
+NEG_DIR=${NEG_DIR:-${STATE_DIR:-/data/adb/github-sni-bypass}/negcache}
 NEG_TTL=${NEG_TTL:-60}
 
 # 系统 DNS 服务器清单缓存：每次解析前按「当前默认出口网卡」重新取一次 DNS 服务器，
 # 网卡一换（WiFi ↔ 蜂窝）立刻失效重读，做到动态跟随系统 DNS，不写死任何解析服务器。
 SYSDNS_TTL=${SYSDNS_TTL:-60}
-SYSDNS_SRV_FILE=${SYSDNS_SRV_FILE:-${STATE_DIR:-/data/adb/ghsni}/sysdns.srv}
+SYSDNS_SRV_FILE=${SYSDNS_SRV_FILE:-${STATE_DIR:-/data/adb/github-sni-bypass}/sysdns.srv}
 
 # 缓存周期跟随解析记录的 TTL：取本轮 DoH 应答里的最小 TTL，夹在 TTL_MIN..TTL_MAX。
 # 对应 FastGithub 的 minTimeToLive 30s / maxTimeToLive 10min。
@@ -240,7 +240,7 @@ hint_cover_fallback() {
 #   ① 官方 meta：/32、/128 精确地址直接用；官方只给大段的族不造地址（meta.go）
 #   ② 该域经系统 DNS 实时解析（hint_sysdns，动态跟随当前网络）
 # 没有任何跨轮累积的末位/地址经验表：这类表在本模块永久禁用（check.ps1 有机器判据）。
-HINT_TAB=${HINT_TAB:-${STATE_DIR:-/data/adb/ghsni}/meta.tab}
+HINT_TAB=${HINT_TAB:-${STATE_DIR:-/data/adb/github-sni-bypass}/meta.tab}
 
 hint_meta_build() {
   _hm_bin=${GHRP_BIN:-${MODDIR:-}/bin/ghrp}
@@ -462,10 +462,10 @@ hint_build() {
   # 域范围：默认全表（GHRP_DOMAINS）；由 _hb_doms_arg 限定成子集时只构建这些域。
   # 单域补位就靠这条路——某域上游全死时只重测它，不把整张表重跑一遍。
   _hb_doms=${_hb_doms_arg:-$(echo "${GHRP_DOMAINS:-}" | tr ',' ' ')}
-  _hb_dir=${STATE_DIR:-/data/adb/ghsni}/.hb.$$
+  _hb_dir=${STATE_DIR:-/data/adb/github-sni-bypass}/.hb.$$
   # 被 kill -9 中断的那一轮会把 .hb.<pid> 留在原地，久了堆一堆垃圾目录。
   # 只清一天前的（不碰本次自己的和正在跑的），成本一次 find。
-  find "${STATE_DIR:-/data/adb/ghsni}" -maxdepth 1 -name '.hb.*' -type d -mmin +1440 -exec rm -rf {} + 2>/dev/null
+  find "${STATE_DIR:-/data/adb/github-sni-bypass}" -maxdepth 1 -name '.hb.*' -type d -mmin +1440 -exec rm -rf {} + 2>/dev/null
   rm -rf "$_hb_dir" 2>/dev/null
   mkdir -p "$_hb_dir" 2>/dev/null
   : > "$_hb_dir/cand"
@@ -718,17 +718,17 @@ hint_build() {
       [ "$_hb_ttl" -gt "${TTL_MAX:-600}" ] && _hb_ttl=${TTL_MAX:-600}
       ;;
   esac
-  [ -n "$_hb_out" ] && printf '%s\n' "$_hb_ttl" > "${STATE_DIR:-/data/adb/ghsni}/hint.ttl" 2>/dev/null
+  [ -n "$_hb_out" ] && printf '%s\n' "$_hb_ttl" > "${STATE_DIR:-/data/adb/github-sni-bypass}/hint.ttl" 2>/dev/null
   if [ "${_hb_carry:-0}" -gt 0 ]; then
-    printf '%s\n' "$_hb_carry" > "${STATE_DIR:-/data/adb/ghsni}/hint.carry" 2>/dev/null
+    printf '%s\n' "$_hb_carry" > "${STATE_DIR:-/data/adb/github-sni-bypass}/hint.carry" 2>/dev/null
   else
-    rm -f "${STATE_DIR:-/data/adb/ghsni}/hint.carry" 2>/dev/null
+    rm -f "${STATE_DIR:-/data/adb/github-sni-bypass}/hint.carry" 2>/dev/null
   fi
   # 借用条数落盘只为可观测：借用不改变准入判据，借来的地址同样是本轮已过证书自证的地址。
   if [ "${_hb_borrowed:-0}" -gt 0 ]; then
-    printf '%s\n' "$_hb_borrowed" > "${STATE_DIR:-/data/adb/ghsni}/hint.borrow" 2>/dev/null
+    printf '%s\n' "$_hb_borrowed" > "${STATE_DIR:-/data/adb/github-sni-bypass}/hint.borrow" 2>/dev/null
   else
-    rm -f "${STATE_DIR:-/data/adb/ghsni}/hint.borrow" 2>/dev/null
+    rm -f "${STATE_DIR:-/data/adb/github-sni-bypass}/hint.borrow" 2>/dev/null
   fi
 
   rm -rf "$_hb_dir" 2>/dev/null
@@ -738,7 +738,7 @@ hint_build() {
 # cache_ttl → 当前生效的缓存周期（跟随上一轮解析记录的 TTL，缺失时回 HINT_CACHE_TTL）
 cache_ttl() {
   _ct=${HINT_CACHE_TTL:-120}
-  _ct_f="${STATE_DIR:-/data/adb/ghsni}/hint.ttl"
+  _ct_f="${STATE_DIR:-/data/adb/github-sni-bypass}/hint.ttl"
   if [ -s "$_ct_f" ]; then
     _ct_v=$(cat "$_ct_f" 2>/dev/null)
     case "$_ct_v" in
@@ -899,7 +899,7 @@ hint_refresh() {
   # gist 整域归零，全是假 000。拿到锁的那份才写 hint-all / seed，其余直接返回。
   _hrf_lk=
   if [ -z "${HINT_REFRESH_LOCKED:-}" ]; then
-    _hrf_lk=${STATE_DIR:-/data/adb/ghsni}/hint.refresh.lk
+    _hrf_lk=${STATE_DIR:-/data/adb/github-sni-bypass}/hint.refresh.lk
     # 残留锁回收：进程被 kill -9 时来不及清锁，按 30 分钟判过期，不让人为中断变成永久死锁
     if [ -d "$_hrf_lk" ]; then
       _hrf_age=$(( $(date +%s) - $(stat -c %Y "$_hrf_lk" 2>/dev/null || echo 0) ))

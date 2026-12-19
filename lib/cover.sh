@@ -4,7 +4,7 @@
 # 存在理由（v3.6.7 重构）：三族规则（nat 443 REDIRECT / filter UDP·443 REJECT /
 # mangle TCPMSS）原先只写在 service.sh 里，启动时按「当时的 GH_COVER」建一次。
 # 但 GH_COVER 是自更新的：任何短命令脚本（action）启动时
-# 若发现缓存过期就会 meta_refresh，把新网段写进 /data/adb/ghsni/meta.cidrs。
+# 若发现缓存过期就会 meta_refresh，把新网段写进 /data/adb/github-sni-bypass/meta.cidrs。
 # 实测后果：缓存涨到 43 段，nat 仍只有启动时的 37 段，MSS 38 条 —— 新段既不接管
 # 443 也不做 MSS，GitHub 打到新段等于裸连；C01/C07 因此失败。
 #
@@ -13,7 +13,7 @@
 #   只补缺（新网段立刻生效）、只删失效（网段被移除后不留死规则），
 #   中途不清空，避免对账窗口内 443 裸奔。
 
-COVER_APPLIED=${COVER_APPLIED:-/data/adb/ghsni/cover.applied}
+COVER_APPLIED=${COVER_APPLIED:-/data/adb/github-sni-bypass/cover.applied}
 
 # 规范化的期望网段集合（每行一条 CIDR）
 cover_expected() {
@@ -56,7 +56,7 @@ cover_rule_purge() {
 cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   [ -n "${MODDIR:-}" ] || return 1
   # 用户净空（off）时绝不能把 443 重新指回代理：等手动 on 或重建主路径后再对账。
-  if [ "$(cat /data/adb/ghsni/fb 2>/dev/null)" = "off" ]; then
+  if [ "$(cat /data/adb/github-sni-bypass/fb 2>/dev/null)" = "off" ]; then
     return 0
   fi
   # 依赖 probe.sh 的锚点与 uid0 维护；没载入就按需载入（只定义函数，无副作用）
@@ -71,7 +71,7 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
 
   # 快路径：覆盖文件没变、且 nat 规则数已不少于期望值，则无事可做。
   # force 用于「动态 /32 刚写进去，MSS 要跟着补」这类规则集扩大的场景。
-  _crs_ck=$(cksum "${META_FILE:-/data/adb/ghsni/meta.cidrs}" 2>/dev/null | awk '{print $1"-"$2}')
+  _crs_ck=$(cksum "${META_FILE:-/data/adb/github-sni-bypass/meta.cidrs}" 2>/dev/null | awk '{print $1"-"$2}')
   _crs_applied=$(cat "$COVER_APPLIED" 2>/dev/null)
   _crs_have=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- "--dport 443")
   if [ "$1" != "force" ] && [ -n "$_crs_ck" ] && [ "$_crs_ck" = "$_crs_applied" ] \
@@ -142,12 +142,12 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
       set -- $_ml; shift
       iptables -t mangle -D "$@" 2>/dev/null
     done >/dev/null 2>&1
-    echo "$_crs_mssv" > /data/adb/ghsni/mss-val 2>/dev/null
+    echo "$_crs_mssv" > /data/adb/github-sni-bypass/mss-val 2>/dev/null
   else
     iptables -t mangle -S OUTPUT 2>/dev/null | grep -- 'ghsni-mss' | while read -r _ml; do
       set -- $_ml; shift; iptables -t mangle -D "$@" 2>/dev/null
     done >/dev/null 2>&1
-    echo 0 > /data/adb/ghsni/mss-val 2>/dev/null
+    echo 0 > /data/adb/github-sni-bypass/mss-val 2>/dev/null
   fi
 
   # 只有 nat 侧真的补齐了才记「已应用」，否则下一轮还会重试（锚点缺失时就是这种情形）

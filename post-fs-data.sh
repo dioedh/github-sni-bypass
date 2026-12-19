@@ -10,9 +10,9 @@
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
 # 权限由进程 umask 决定，不靠调用方的默认值（adb/su 侧常见 000：mkdir 建 777、>> 建 666）
 umask 022
-STATE=/data/adb/ghsni
+STATE=/data/adb/github-sni-bypass
 # 打点必须落在 /data/adb/<id>/run（骨架 tools\verify.ps1 只认这个路径），
-# 状态目录仍是 /data/adb/ghsni，两者分开。
+# 状态目录仍是 /data/adb/github-sni-bypass，两者分开。
 RUN=/data/adb/github-sni-bypass/run
 mkdir -p "$RUN" 2>/dev/null
 date +%s > "$RUN/pfd.start" 2>/dev/null

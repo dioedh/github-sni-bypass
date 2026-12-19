@@ -9,7 +9,7 @@
 #
 # 状态文件路径集中定义，其余脚本引用；独立入口（action / clean / uninstall）
 # 不加载本文件，仍自带字面量——卸载时模块文件可能已被删，不能依赖这里。
-GHSD=${GHSD:-${STATE_DIR:-/data/adb/ghsni}}
+GHSD=${GHSD:-${STATE_DIR:-/data/adb/github-sni-bypass}}
 PROBE_STATE=${PROBE_STATE:-$GHSD/probe}
 DYN_STATE=${DYN_STATE:-$GHSD/dyn}
 LOG=${LOG:-$GHSD/log}
@@ -20,7 +20,7 @@ log_h() { pb_log_cap; echo "$(date '+%F %T') [dns] $*"; }
 # 解析映射里不在 GH_COVER 静态网段的 GitHub IP，静态规则管不到，等于裸连，
 # 被阻断时表现为大附件下载失败/极慢。这里把实际出现的 GitHub 域名 IP 补成 /32 规则，只增删自己加的那部分。
 DYNSTATE=$DYN_STATE
-DYN_WARN=/data/adb/ghsni/dynwarn
+DYN_WARN=/data/adb/github-sni-bypass/dynwarn
 
 # gh_ip_ok 唯一实现在 lib/hint.sh（可信前缀族，v4.4.7 起不再有写死黑名单），
 # 这里不重复定义，避免后载入的宽松副本覆盖严格副本。
@@ -34,7 +34,7 @@ dyn_wanted() {
   [ -f "$_dw_ha" ] && tr ';' '\n' < "$_dw_ha" | awk 'NF>=2 {print $2, $1}' >> "$DYNIN" 2>/dev/null
   [ -f "$_dw_sd" ] && awk '{for(i=1;i<=NF;i++) print $i, "github.com"}' "$_dw_sd" >> "$DYNIN" 2>/dev/null
   [ -s "$DYNIN" ] || return 0
-  printf '%s\n' ${GH_COVER:-} > /data/adb/ghsni/cidr || return 0
+  printf '%s\n' ${GH_COVER:-} > /data/adb/github-sni-bypass/cidr || return 0
   rm -f "$DYN_WARN"
   awk -v max="${DYN_MAX:-24}" -v sfx="${DYN_SUFFIX:-github githubusercontent githubassets}" -v warnf="$DYN_WARN" \
     -v trust="${GH_TRUST:-20. 140.82. 185.199. 151.101. 2606:50c0:}" '
@@ -72,8 +72,8 @@ dyn_wanted() {
       out++; print ip
     }
     END { if (total > max) print total > warnf }
-  ' /data/adb/ghsni/cidr "$DYNIN"
-  rm -f /data/adb/ghsni/cidr "$DYNIN"
+  ' /data/adb/github-sni-bypass/cidr "$DYNIN"
+  rm -f /data/adb/github-sni-bypass/cidr "$DYNIN"
 }
 
 # 把已加的动态规则全部撤掉（开关关掉、hosts 关掉、模块卸载时都要用）
@@ -325,7 +325,7 @@ cd_reset() {
 # 实测灌到 484109B（上限 204800B）后日志继续原样增长，收尾写入也不触发轮转——上限形同虚设。
 # 现在只有这一个函数负责容量：所有写日志路径写入前调用它，超限就地轮转（只留 .1 一份）。
 pb_log_cap() {
-  _lf="${LOG:-/data/adb/ghsni/log}"
+  _lf="${LOG:-/data/adb/github-sni-bypass/log}"
   [ -f "$_lf" ] || return 0
   _max=${LOG_MAX:-204800}
   _sz=$(wc -c < "$_lf" 2>/dev/null || echo 0)
@@ -349,7 +349,7 @@ pb_log_cap() {
 # 走上面的 mv 轮转会让它继续写旧 inode（新文件不涨、旧文件白占空间），所以只能原地截断。
 # 由 log_rotate 统一驱动，哨兵与 service 既有的调用点不需要新增。
 pb_log_cap_open() {
-  _gf=${GHLOG_PATH:-/data/adb/ghsni/ghrp.log}
+  _gf=${GHLOG_PATH:-/data/adb/github-sni-bypass/ghrp.log}
   [ -f "$_gf" ] || return 0
   _gmax=${GHLOG_MAX:-8388608}
   _gsz=$(wc -c < "$_gf" 2>/dev/null || echo 0)
@@ -357,7 +357,7 @@ pb_log_cap_open() {
   : > "$_gf" 2>/dev/null || return 0
   chown 2000:2000 "$_gf" 2>/dev/null
   chmod 0600 "$_gf" 2>/dev/null
-  echo "$(date '+%F %T') [log] ghrp.log 达 ${_gsz} 字节（上限 ${_gmax}），已原地截断" >> "${LOG:-/data/adb/ghsni/log}"
+  echo "$(date '+%F %T') [log] ghrp.log 达 ${_gsz} 字节（上限 ${_gmax}），已原地截断" >> "${LOG:-/data/adb/github-sni-bypass/log}"
   return 0
 }
 

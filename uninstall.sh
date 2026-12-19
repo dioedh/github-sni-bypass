@@ -9,9 +9,9 @@
 CIPORT=${CIPORT:-1081}
 
 # 先停哨兵，否则它会把服务重新拉起来
-if [ -f /data/adb/ghsni/st.pid ]; then
-  kill -9 "$(cat /data/adb/ghsni/st.pid)" 2>/dev/null
-  rm -f /data/adb/ghsni/st.pid
+if [ -f /data/adb/github-sni-bypass/st.pid ]; then
+  kill -9 "$(cat /data/adb/github-sni-bypass/st.pid)" 2>/dev/null
+  rm -f /data/adb/github-sni-bypass/st.pid
 fi
 # v3.1.0：只杀本模块的哨兵。裸匹配 sentinel.sh 会把 /data/adb/agh-coexist 的同名哨兵一起杀掉，
 # 卸载本模块却让隔壁模块失去自愈，属于跨模块误伤。
@@ -67,7 +67,7 @@ done
 # hosts 绑定：先解除 bind，再清生成的文件（不清的话下次装会以旧状态为准）
 # 只卸「绑的是我们自己的文件」那一层，别误卸系统自带的 /system/etc/hosts 挂载点
 a=$(stat -c '%d:%i' /system/etc/hosts 2>/dev/null)
-b=$(stat -c '%d:%i' /data/adb/ghsni/rs-hosts 2>/dev/null)
+b=$(stat -c '%d:%i' /data/adb/github-sni-bypass/rs-hosts 2>/dev/null)
 if [ -n "$a" ] && [ -n "$b" ] && [ "$a" = "$b" ]; then
   umount /system/etc/hosts 2>/dev/null
 fi
@@ -80,8 +80,8 @@ while umount /system/etc/security/cacerts 2>/dev/null; do :; done
 # 用户库条目：经官方 TrustedCertificateStore.deleteCertificateEntry 摘除登记的
 # user: alias；再按 hash 清 Conscrypt 用户库里的残留文件兜底。
 _UHELPER="$MODDIR/bin/cert-helper.dex"
-_UCA=/data/adb/ghsni/ca/ca.crt
-_UCH=$(cat /data/adb/ghsni/ca/hash 2>/dev/null)
+_UCA=/data/adb/github-sni-bypass/ca/ca.crt
+_UCH=$(cat /data/adb/github-sni-bypass/ca/hash 2>/dev/null)
 _UCHP=${_UCH%%.*}
 if [ -f "$_UHELPER" ] && [ -f "$_UCA" ]; then
   /system/bin/app_process64 -Djava.class.path="$_UHELPER" / CertHelper remove "$_UCA" >/dev/null 2>&1
@@ -108,12 +108,10 @@ if [ -d "$FF_PREFS_DIR" ] && ! pidof "$FF_PKG" >/dev/null 2>&1; then
   done
 fi
 
-# v3.7.0：运行期状态全在 /data/adb/ghsni/ 一个目录里，整目录删掉就干净了。
+# v3.7.0：运行期状态全在 /data/adb/github-sni-bypass/ 一个目录里，整目录删掉就干净了。
 # 以前是一长串 rm 列表，每次新增状态文件都要记得来改这里，漏一次就留渣。现在没有这个维护点。
-rm -rf /data/adb/ghsni
-# 骨架约定的打点数据根 /data/adb/<id>/run（service.sh / post-fs-data.sh 写打点的位置），一并清掉。
 rm -rf /data/adb/github-sni-bypass
+# 骨架约定的打点数据根 /data/adb/<id>/run（service.sh / post-fs-data.sh 写打点的位置），一并清掉。
 # 旧布局（≤v3.6.8）散在 /data/adb 根与 /data/local/tmp 的残留，一并清掉
-rm -f /data/adb/ghsni-* /data/adb/ghsni.log /data/adb/ghsni.log.[0-9]*
 rm -rf /data/local/tmp/ghsni-* /data/local/tmp/.ghsni-* /data/local/tmp/ghsni.edgefail*
 

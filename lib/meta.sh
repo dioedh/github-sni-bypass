@@ -15,7 +15,7 @@
 #   5. 三级全失败才退化为上次缓存（标 stale）；连缓存都没有才为 none。
 #      none 是合法状态：退化为只按在用上游 IP 逐条 /32 覆盖。
 
-META_DIR=${META_DIR:-${GHSD:-${STATE_DIR:-/data/adb/ghsni}}}
+META_DIR=${META_DIR:-${GHSD:-${STATE_DIR:-/data/adb/github-sni-bypass}}}
 META_FILE=${META_FILE:-$META_DIR/meta.cidrs}   # 归一化：每行一个 CIDR
 META6_FILE=${META6_FILE:-$META_DIR/meta6.cidrs} # IPv6 权威段，每行一个前缀
 META_RAW=${META_RAW:-$META_DIR/meta.raw.json}   # /meta 原始体，一次抓取多次解析

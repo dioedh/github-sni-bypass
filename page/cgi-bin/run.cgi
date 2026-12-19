@@ -2,7 +2,7 @@
 # 页面执行通道（浏览器版 httpd 的 CGI）
 # 只认白名单 op；不接收任何自由拼接的命令，避免本机任意应用借 127.0.0.1 拿到 root 执行面。
 MOD=/data/adb/modules/github-sni-bypass
-D=/data/adb/ghsni
+D=/data/adb/github-sni-bypass
 export PATH=/system/bin:/system/xbin:/system/sbin:/sbin:/data/adb/magisk:/data/adb/magisk/busybox:$PATH
 date +%s > "$D/page-hb" 2>/dev/null
 printf 'Content-Type: text/plain; charset=utf-8\r\n\r\n'

@@ -6,7 +6,7 @@
 # 整条反代被绕过。上游活边缘由 ghrp 的 -hint/-seed（lib/hint.sh）当刻选路喂入。本层不探活选路、
 # 不把真实 v4/v6 地址写进 hosts，也不做「直连优先 / 反代兜底」的回退分层。
 #
-# 运行数据在 /data/adb/ghsni/，不进模块目录，卸载时由 uninstall.sh 一并清掉。
+# 运行数据在 /data/adb/github-sni-bypass/，不进模块目录，卸载时由 uninstall.sh 一并清掉。
 
 MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
@@ -15,7 +15,7 @@ MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 # gh_ip_ok 唯一实现在 lib/hint.sh；本层保留载入是为与上游选路共用同一前缀族判据。
 [ -f "$MODDIR/lib/hint.sh" ] && . "$MODDIR/lib/hint.sh"
 
-GHSD=${STATE_DIR:-/data/adb/ghsni}
+GHSD=${STATE_DIR:-/data/adb/github-sni-bypass}
 RS_WORK=${RS_WORK:-$GHSD/rs-hosts}      # 实际生效的 hosts 内容（bind 源）
 RS_BASE=${RS_BASE:-$GHSD/rs-base}       # 系统原始 hosts（去掉标记段）
 RS_RUN=${RS_RUN:-$GHSD/rs-run}         # 落地进程 PID + 起始秒，单实例判重

@@ -8,12 +8,12 @@
 
 MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
-LOG=/data/adb/ghsni/log
+LOG=/data/adb/github-sni-bypass/log
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 
-LOCK=/data/adb/ghsni/warmup.lock
+LOCK=/data/adb/github-sni-bypass/warmup.lock
 if ! mkdir "$LOCK" 2>/dev/null; then
   _old=$(cat "$LOCK/pid" 2>/dev/null)
   if [ -n "$_old" ] && kill -0 "$_old" 2>/dev/null; then
@@ -44,4 +44,4 @@ done
 log "预热：$_wu_ok 个域已把 -A 参数写进 IP 缓存${_wu_bad:+；仍不通：$_wu_bad}"
 # 预热证据另存一个戳。日志按大小轮转（ghsni.log → .1），一次轮转就把
 # 「预热已跑」这条唯一证据切走，检测侧只能看到"没预热"。
-printf '%s %s\n' "$(date +%s 2>/dev/null)" "$_wu_ok" > /data/adb/ghsni/warm.stamp 2>/dev/null
+printf '%s %s\n' "$(date +%s 2>/dev/null)" "$_wu_ok" > /data/adb/github-sni-bypass/warm.stamp 2>/dev/null

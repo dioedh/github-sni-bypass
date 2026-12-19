@@ -16,7 +16,7 @@ PB_MIN_KBPS=${ST_MIN_KBPS:-10}        # 低于这个速率判定「200 但慢死
 # 这里把每段耗时落成一行，重排前后各跑一天，就有可比的数据。
 # 关掉：config.conf 里 STAGE_LOG=0。日志 256KB 轮转，不和主日志抢容量守卫。
 STAGE_LOG=${STAGE_LOG:-1}
-STG_FILE=${GHSNI_STG_FILE:-${STATE_DIR:-/data/adb/ghsni}/log/stage.log}
+STG_FILE=${GHSNI_STG_FILE:-${STATE_DIR:-/data/adb/github-sni-bypass}/log/stage.log}
 
 # 毫秒时间戳。toybox 的 date 不认 %N，只能拿 /proc/uptime（单位秒、带两位小数）换算。
 pb_now_ms() { awk '{printf "%d", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0; }
@@ -70,7 +70,7 @@ redir_anchor() {
 
 # v3.5.4：443 /32 与 QUIC(UDP/443) 拦截必须成对维护。
 # 实测缺陷（C05 未覆盖 1 条）：为运行期新 IP 补 443 REDIRECT 后，
-# filter 里却没有对应的 UDP 拒绝——因为 QUIC 那套只认 GH_COVER 云端网段 + /data/adb/ghsni/dyn
+# filter 里却没有对应的 UDP 拒绝——因为 QUIC 那套只认 GH_COVER 云端网段 + /data/adb/github-sni-bypass/dyn
 # 动态名单，而运行期新补的 /32 走的是 pb_ensure_route 这条无注释路径，两处都不认。
 # 现在插入/撤销 443 时同步维护同 IP 的 QUIC 拒绝；落在 GH_COVER 网段内的不重复补（静态已按网段拒过）。
 pb_quic_covered() { # ip → 1 表示落在 GH_COVER 网段内
@@ -114,11 +114,11 @@ pb_quic_cover_ensure() {
 # v3.5.9：兜底也要对账。
 # 实测缺陷：filter 与 nat 会被外部同一时刻整批清掉。nat 的 443 还没重建时，
 # pb_quic_reconcile 从 nat 里取不到任何 /32，动态那批 QUIC 只能等下一轮（≈60s 空窗）。
-# 动态名单的权威来源本来就是 /data/adb/ghsni/dyn，不该反过来依赖 nat。
+# 动态名单的权威来源本来就是 /data/adb/github-sni-bypass/dyn，不该反过来依赖 nat。
 pb_quic_dyn_ensure() {
   [ "${ST_QUIC_REJECT:-1}" = "1" ] || { echo 0; return 0; }
   _qn_dy=0
-  for _di in $(cat "${DYN_STATE:-/data/adb/ghsni/dyn}" 2>/dev/null); do
+  for _di in $(cat "${DYN_STATE:-/data/adb/github-sni-bypass/dyn}" 2>/dev/null); do
     case "$_di" in ''|*[!0-9.]*) continue ;; esac
     iptables -w 2 -C OUTPUT -p udp -d "$_di/32" --dport 443 -m comment --comment ghsni-quic-dyn \
       -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && continue
@@ -166,7 +166,7 @@ pb_quic_reconcile() {
 pb_logf() { # tag msg...   只写日志文件
   _t=$1; shift
   type pb_log_cap >/dev/null 2>&1 && pb_log_cap
-  echo "$(date '+%F %T') [$_t] $*" >> "${LOG:-/data/adb/ghsni/log}"
+  echo "$(date '+%F %T') [$_t] $*" >> "${LOG:-/data/adb/github-sni-bypass/log}"
 }
 
 # ---- 规则维护 ----
@@ -234,7 +234,7 @@ ipt_foreign_demote() {
   # 纯 xtables 空转并把日志刷满，而功能上不抢也能通（反代出站在它链里有常备规则、
   # 主站走 hosts）。默认 300s 内只抢一次；要立刻抢可以 ST_DEMOTE_GAP=0。
   _fd_gap=${ST_DEMOTE_GAP:-300}
-  _fd_ts=${STATE_DIR:-/data/adb/ghsni}/.demote.ts
+  _fd_ts=${STATE_DIR:-/data/adb/github-sni-bypass}/.demote.ts
   _fd_now=$(date +%s)
   _fd_prev=$(cat "$_fd_ts" 2>/dev/null)
   case "$_fd_prev" in ''|*[!0-9]*) _fd_prev=0 ;; esac
