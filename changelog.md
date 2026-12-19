@@ -1,4 +1,4 @@
-## 待发布（打包时 -Bump 至 v5.8.2 / 343）修复：日志时区 / 资源域验收探针 / 双栈判据读注释 / 私有判据加载范围
+## v5.8.2 (343) 修复：日志时区 / 资源域验收探针 / 双栈判据读注释 / 私有判据加载范围
 - **需求**：四个"测不出来"的缺陷从根因上消除——日志时间对不上、资源域坏了照样报绿、双栈判据被一句注释骗过、模块私有判据把 selftest 夹具污染。
 - **现象**：①`ghrp.log` 写 `11:5x`，设备 `date` 是 `19:5x`，差 8 小时，排错时把刚写的日志读成"没写"；②`verify.sh` 的 `camo/raw/avatars/...` 只打根路径，4xx 即判 OK，业务路径或证书坏了也绿；③`check.ps1` 对只靠 hosts `::1` 接管的模块判「IPv4 与 IPv6 成对接管」，依据是 `hint.sh` 一句注释里的 `ip6tables`；④模块 `selftest-check.ps1` 跑 39 个探针漏 1 个（「独立模块上传提醒」），骨架跑同一批 0 漏检。
 - **根因**：①ghrp 用 `log.LstdFlags`（走 `time.Local`），而二进制是 `GOOS=linux` 交叉编译；Android 无 `/etc/localtime`、`/system/usr/share/zoneinfo` 只有打包 `tzdata` 单文件，Go 初始化 `time.Local` 两条来源都失败 → UTC。设备实测 `TZ=Asia/Shanghai`、`TZ=UTC-8`、`ZONEINFO=zoneinfo.zip`、`TZ` 指 tzdata 单文件四种全无效；②判据把「能握手」当「资源可用」，没有可证伪的业务路径，`curl -s` 又把证书错配（rc=60/51）和 404 一起吞成绿；③族别证据扫的是含注释的原始文本，且 `ipv6` 这种宽泛词也算 v6 证据——判据读的是文字，不是接管动作；④`check.ps1` 用 `$PSScriptRoot` 找 `check.local.ps1`，`-Root` 指夹具时仍加载本模块私有判据，夹具缺 `lib/*.sh` → 整片 FAIL → 上传提醒被 FAIL 闸门压掉 → 文案不含「未上传仓库」→ 探针漏检。
