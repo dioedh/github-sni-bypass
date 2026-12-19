@@ -1134,10 +1134,16 @@ func isFastlyFamily(host string) bool {
 	return false
 }
 
-	// 资产下载域（objects / release-assets）刻意不归入这一族：现场「全部候选失败
-	// （24 个）」的成因就是内置段族占了首波，把这轮实测可用的 hint 候选（如
-	// 20.207.73.89）推到 15s 预算之外，好 IP 一次都没被试到。它们改走 hint 前置，
-	// 竞速、首响应校验、判死淘汰、成功记忆全部不变，地址仍由实测与 meta 驱动，不写死。
+// isAssetHost 报告该域是否为发布资产的下载域。
+//
+// 这两域刻意不归入 Fastly 族：现场「全部候选失败（24 个）」的成因就是内置段族占了
+// 首波，把这轮实测可用的 hint 候选（如 20.207.73.89）推到 15s 预算之外，好 IP
+// 一次都没被试到，故它们改走 hint 前置。同时它们的首响应判据更严：只有真资产
+// （octet-stream / 302 / 404）才算合格，前置层那种 text/plain 的 `OK` 空壳必须
+// 判不合格——实测它会让下载跳到一个写着 OK 的空白页。
+func isAssetHost(host string) bool {
+	return host == "objects.githubusercontent.com" || host == "release-assets.githubusercontent.com"
+}
 
 func isGitHubWeb(host string) bool {
 	return host == "github.com" || strings.HasSuffix(host, ".github.com")
@@ -1580,7 +1586,37 @@ func (p *proxy) verifyEdgeFirstResponse(ctx context.Context, host, ip string, di
 	if _, isCore := coreHost(host); isCore && code >= 400 && code < 500 {
 		return false
 	}
+	// 资产域（objects / release-assets）的 200 必须是真资产：实测 koreacentral 一类
+	// 前置层会对任意路径回 `200` + `Content-Type: text/plain` + `Content-Length: 4`，
+	// 正文就是两个字 `OK`。只看状态码会把它当好边缘选中，用户点下载就跳到一个
+	// 写着 OK 的空白页（现场即此）。资产的正常响应是 octet-stream 或 302，绝不会
+	// 是 text/plain，故见到 text/plain 直接判不合格，让它退出候选。
+	if isAssetHost(host) && code == 200 {
+		h := strings.ToLower(readHeaderBlock(tc, 4096))
+		if strings.Contains(h, "content-type: text/plain") || strings.Contains(h, "content-type: text/html") {
+			log.Printf("边缘 %s 对 %s 回 200 空壳（text/plain 或 text/html），判不合格", ip, host)
+			return false
+		}
+	}
 	return true
+}
+
+// readHeaderBlock 把响应头剩余部分读到空行为止，最多 limit 字节。
+// 只用于辨认「200 空壳边缘」，不参与正文传输。
+func readHeaderBlock(r io.Reader, limit int) string {
+	buf := make([]byte, 0, 256)
+	b := make([]byte, 1)
+	for len(buf) < limit {
+		n, rerr := r.Read(b)
+		if n == 0 || rerr != nil {
+			break
+		}
+		buf = append(buf, b[0])
+		if len(buf) >= 4 && string(buf[len(buf)-4:]) == "\r\n\r\n" {
+			break
+		}
+	}
+	return string(buf)
 }
 
 // readStatusCode 只读响应首行里的三位状态码，不读正文——正文会拖慢校验且没有判据价值。
