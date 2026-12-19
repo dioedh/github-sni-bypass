@@ -1216,3 +1216,35 @@ if ($ps1NoBom.Count -eq 0) {
 } else {
     Add-Result 'FAIL' ('缺 UTF-8 BOM 的 .ps1：' + ($ps1NoBom -join '、') + '（5.1 下中文判据会静默失效）')
 }
+
+# 36) dist 历史版本不许被自动清理（v5.8.1，R31 / 执行者约束 §18）
+#     根因：旧规范写的是「dist 只留最近 5 个版本」，build.ps1 里因此留着一个 Invoke-DistRetention，
+#     每次打包都删最老的包。规范改成"历史版本全部保留、旧包是回退锚点"之后，这段自动清理成了
+#     反向动作：打一次包就抹掉一个可退回节点，而且是静默的——包打完你才知道少了东西。
+#     判据认的是"枚举 dist 里的 zip 然后删"这个形态：
+#       先出现 Get-ChildItem 且该行带 *.zip（列举历史包），同一文件其后出现 Remove-Item。
+#     不判单行 Remove-Item：§29 允许返工沿用同一版本号重打包，那样就得先删同名包再写
+#     （build.ps1 的 Remove-Item $zipPath 属这一类，删的是本次产物本身，不是历史版本）。
+#     判据文件自己排除：它里面必然写着被禁的串，不自命中。
+$distClean = @()
+Get-ChildItem -LiteralPath $Root -Recurse -Filter *.ps1 -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -notmatch '\\dist\\|\\\.git\\|\\build\\' -and $_.Name -ne 'check.local.ps1' } |
+    ForEach-Object {
+        $rel = $_.FullName.Substring($Root.Length + 1)
+        $raw = [IO.File]::ReadAllText($_.FullName, [Text.Encoding]::UTF8) -split "`n"
+        $enumAt = -1
+        for ($k = 0; $k -lt $raw.Count; $k++) {
+            $trim = $raw[$k].Trim()
+            if ($trim.StartsWith('#')) { continue }
+            if ($enumAt -lt 0 -and $trim -match 'Get-ChildItem' -and $trim -match '\*\.zip') { $enumAt = $k; continue }
+            if ($enumAt -ge 0 -and $trim -match '\bRemove-Item\b') {
+                $distClean += "$rel(L$($enumAt + 1)→L$($k + 1))"
+                break
+            }
+        }
+    }
+if ($distClean.Count -eq 0) {
+    Add-Result 'OK' '没有任何脚本枚举 dist 旧包后删除（历史版本全保留，回退锚点不被抹掉）'
+} else {
+    Add-Result 'FAIL' ('发现自动清理 dist 旧包的代码：' + ($distClean -join '、') + '（§18/R31 禁止自动清理，旧包是回退锚点）')
+}

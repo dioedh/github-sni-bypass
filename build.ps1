@@ -9,24 +9,8 @@ if (-not $Root) { $Root = $PSScriptRoot }
 $Root = (Resolve-Path -LiteralPath $Root).Path
 $DistDir = Join-Path $Root 'dist'
 
-# ---- 0. 产物留存：dist 只留最近 5 个版本（R31）----
-# 必须跑在 check 之前。check.ps1 第 27 段对"超 5 个"判 FAIL，而本脚本 check 非 0 就 throw，
-# 所以留存若放在打包之后，包一旦攒到第 6 个，check 先红、这里中止，自动清理永远执行不到。
-# 排序看版本号，不看时间；解析不出版本号的包不动它（由 check 第 27 段后半点名）。
-function Invoke-DistRetention {
-    if (-not (Test-Path -LiteralPath $DistDir)) { return }
-    $zips = @(Get-ChildItem -LiteralPath $DistDir -Filter *.zip -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '-v(\d+\.\d+\.\d+)\.zip$' })
-    if ($zips.Count -le 5) { return }
-    $sorted = @($zips | Sort-Object { [version](([regex]::Match($_.Name, '-v(\d+\.\d+\.\d+)\.zip$')).Groups[1].Value) })
-    $old = @($sorted[0..($sorted.Count - 6)])
-    foreach ($o in $old) {
-        Remove-Item -LiteralPath $o.FullName -Force
-        Remove-Item -LiteralPath ($o.FullName + '.sha256') -Force -ErrorAction SilentlyContinue
-    }
-    Write-Output ("[留存] 清掉 " + $old.Count + " 个旧包，dist 保留最近 5 个版本")
-}
-Invoke-DistRetention
+# ---- 0. 产物留存：dist 历史版本一律全保留（R31 / 执行者约束 §18）----
+# 这里不删任何旧包：旧包是回滚锚点和追溯源码的依据（§28）。任何"攒多了就清"的处理都禁止。
 
 # ---- 0.5 出包必须对应一个提交 ----
 # v5.7.9 现场事故：设备包 build-info 记 commit=d74047d，仓库全部分支 103 个提交里都查不到这个对象，
@@ -200,17 +184,7 @@ $shaFile = "$zipPath.sha256"
 [IO.File]::WriteAllText($shaFile, "$sha  $([IO.Path]::GetFileName($zipPath))`n",
     (New-Object System.Text.UTF8Encoding($false)))
 
-# ---- 5.5 产物留存：打完再收一次兜底 ----
-# 起手（第 0 段）已经清过，这里再调一次：万一有人手动往 dist 塞了旧包，
-# 也保证打完包之后 dist 一定只有最近 5 个版本。
-if ((Split-Path -Parent $zipPath) -ne $DistDir) {
-    $savedDist = $DistDir
-    $DistDir = Split-Path -Parent $zipPath
-    Invoke-DistRetention
-    $DistDir = $savedDist
-} else {
-    Invoke-DistRetention
-}
+# ---- 5.5 产物留存：不做任何清理，历史版本全保留（R31）----
 
 Write-Output ""
 Write-Output "[完成] $zipPath"
