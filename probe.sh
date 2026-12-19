@@ -16,7 +16,7 @@ PB_MIN_KBPS=${ST_MIN_KBPS:-10}        # 低于这个速率判定「200 但慢死
 # 这里把每段耗时落成一行，重排前后各跑一天，就有可比的数据。
 # 关掉：config.conf 里 STAGE_LOG=0。日志 256KB 轮转，不和主日志抢容量守卫。
 STAGE_LOG=${STAGE_LOG:-1}
-STG_FILE=${GHSNI_STG_FILE:-${STATE_DIR:-/data/adb/github-sni-bypass}/log/stage.log}
+STG_FILE=${GHSNI_STG_FILE:-${STATE_DIR:-/data/adb/github-sni-bypass}/stage.log}
 
 # 毫秒时间戳。toybox 的 date 不认 %N，只能拿 /proc/uptime（单位秒、带两位小数）换算。
 pb_now_ms() { awk '{printf "%d", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0; }
