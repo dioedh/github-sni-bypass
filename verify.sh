@@ -93,6 +93,28 @@ n=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- '--dport 443')
 if [ "${n:-0}" -ge 10 ]; then p "规则条数|OK|" "$n 条 443 规则"; else p "规则条数|FAIL|" "只有 ${n:-0} 条，重定向不完整"; fi
 
 
+# 5) 工具可执行：bin/ 下除 .dex 外每个文件都必须带执行位，真源是目录内容不是文件名清单。
+#    根因（v5.8.1 现场）：bin/sysdns 装成 0644，而 lib/hint.sh 的 hint_sysdns 第一句就是
+#    `[ -x "$_hy_bin" ] || return 1` —— 实时解析整条通道静默全灭，只靠官方 meta 精确地址的
+#    github.dev / github.githubassets.com 永远拿不到候选，hosts 却照旧把它们指向回环，
+#    实测 github.githubassets.com 走模块 502 / 6.0s，直连 200 / 2.0s。
+#    这条判据放在这里的原因：它只有在设备上才看得见，静态检查只能判安装器写没写对。
+_tx_n=0; _tx_bad=
+for _tx_f in "$MOD"/bin/*; do
+  [ -f "$_tx_f" ] || continue
+  case "$_tx_f" in *.dex) continue ;; esac
+  _tx_n=$((_tx_n + 1))
+  [ -x "$_tx_f" ] || _tx_bad="$_tx_bad ${_tx_f##*/}"
+done
+if [ "$_tx_n" -eq 0 ]; then
+  p "工具可执行|FAIL|" "bin/ 下没有二进制，包内容不全"
+elif [ -n "$_tx_bad" ]; then
+  ck "工具可执行" 1 "缺执行位：$_tx_bad（安装器 set_perm 未覆盖到，实时解析会整条静默失效）"
+else
+  p "工具可执行|OK|" "$_tx_n 个二进制全部可执行"
+fi
+
+
 # 6) 落地层（纯反代）：受管域在 hosts 里必须同时指到 v4 127.0.0.1 与 v6 ::1。
 #    两条都要核：只写 v4 时火狐按 AAAA 拿真实 IPv6 裸连 Fastly，反代被整条绕过
 #    （实测 raw 走 v6 3.84s，资源域整页转圈）。

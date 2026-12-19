@@ -1,4 +1,4 @@
-# 模块基线 · ghrp 重建（Android/arm64）
+﻿# 模块基线 · ghrp 重建（Android/arm64）
 # 为什么存在：bin\ghrp 是装进设备执行的反代主进程，源在 src\ghrp\main.go。
 # 没有这个脚本时，"改了 Go 但装的还是旧二进制"没有任何人能发现——旧二进制不报错，只是照旧行为。
 # 交叉编译必须 CGO_ENABLED=0：设备侧不允许依赖任何 libc 动态库，产物自包含。

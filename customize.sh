@@ -48,12 +48,21 @@ set_permissions() {
   set_perm_recursive $MODPATH/page 0 0 0755 0644
   set_perm $MODPATH/page/cgi-bin/run.cgi 0 0 0755
 
+  # bin/ 下的权限按目录内容派生，不再逐个点文件名。
+  # 根因（v5.8.1 现场）：v4.9.4 起这里写的是 ghrp / ciadpi 两条 set_perm，等价于把「bin 里有几个
+  # 二进制」抄了一份清单；后来新增 bin/sysdns 时清单没跟着改，它装成 0644，
+  # lib/hint.sh 的 hint_sysdns 第一句 `[ -x "$_hy_bin" ] || return 1` 恒假 ——
+  # 实时解析整条通道全灭，只靠官方 meta 精确地址的域（github.dev / github.githubassets.com）
+  # 永远拿不到候选，hosts 却照旧把它们指向回环，实测 assets 走模块 6.0s、直连 2.0s。
+  # 现在真源是 bin/ 目录本身：新增任何二进制都不需要再改这里。
   # helper dex 由 app_process 加载，不是直接执行，0644 即可；标签归 system_file。
-  set_perm $MODPATH/bin/cert-helper.dex 0 0 0644 u:object_r:system_file:s0
-  # 反代与分片二进制必须可执行：打包层给 0755，安装器这里再显式落一次，
-  # 不把权限全压到 service.sh 运行时补 chmod（ghrp 曾因缺这句兜底落成 0644 起不来）。
-  set_perm $MODPATH/bin/ghrp 0 0 0755 u:object_r:system_file:s0
-  set_perm $MODPATH/bin/ciadpi 0 0 0755 u:object_r:system_file:s0
+  for _bp_bin in "$MODPATH"/bin/*; do
+    [ -f "$_bp_bin" ] || continue
+    case "$_bp_bin" in
+      *.dex) set_perm "$_bp_bin" 0 0 0644 u:object_r:system_file:s0 ;;
+      *)     set_perm "$_bp_bin" 0 0 0755 u:object_r:system_file:s0 ;;
+    esac
+  done
 
   # Note that all files/folders in magisk module directory have the $MODPATH prefix - keep this prefix on all of your files/folders
   # Some examples:

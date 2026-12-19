@@ -1,4 +1,4 @@
-# check.local.ps1 —— 模块私有判据（骨架升级不覆盖本文件）
+﻿# check.local.ps1 —— 模块私有判据（骨架升级不覆盖本文件）
 # 约定：与 check.ps1 同作用域 dot-source，直接用 $Root / Add-Result。
 # 本模块为「纯反代」架构：受管域在 hosts 恒指 127.0.0.1，本地 CA 终结 TLS；
 # 真实 v4/v6 只作为 ghrp 上游候选由 -hint/-seed 喂入，不写进 hosts，不做直连优先/兜底回退。
@@ -772,23 +772,30 @@ if (Test-Path -LiteralPath $svcPath17) {
     }
 }
 
-# 18) bin 二进制权限兜底（v4.9.4）：ghrp/ciadpi 打包判 0755、安装器 set_perm、运行时补权
-#     三处缺一不可。根因：打包层可执行位只认 .sh，bin 无扩展名二进制落成 0644；ghrp 又缺
-#     service.sh 运行时补权，装机后起不来（rc=1），ciadpi 因有 chmod 兜底幸免。
-$bp18 = Join-Path $Root 'build.ps1'
+# 18) bin 二进制权限（v5.8.1 重写判据）：真源是 bin/ 目录本身，不是文件名清单。
+#     根因：本段旧判据把 ghrp / ciadpi 两个名字写死，安装器 customize.sh 里也是同样两条
+#     写死的 set_perm —— 同一份「bin 里有哪几个可执行」在三个地方各存一份。后来新增
+#     bin/sysdns 时三处都没改，它装成 0644，lib/hint.sh 的 hint_sysdns 第一句
+#     `[ -x "$_hy_bin" ] || return 1` 恒假，实时解析整条通道全灭：只靠官方 meta 精确地址的
+#     github.dev / github.githubassets.com 永远无候选，hosts 照旧指向回环，实测 502 与 6.0s。
+#     现在：安装器必须按目录遍历设权；本段按目录实际内容逐个核对，新增二进制无法再漏。
 $cp18 = Join-Path $Root 'customize.sh'
 $sv18 = Join-Path $Root 'service.sh'
-$bp18Txt = ''; $cp18Txt = ''; $sv18Txt = ''
-if (Test-Path -LiteralPath $bp18) { $bp18Txt = [IO.File]::ReadAllText($bp18, [Text.Encoding]::UTF8) }
+$cp18Txt = ''; $sv18Txt = ''
 if (Test-Path -LiteralPath $cp18) { $cp18Txt = [IO.File]::ReadAllText($cp18, [Text.Encoding]::UTF8) }
 if (Test-Path -LiteralPath $sv18) { $sv18Txt = [IO.File]::ReadAllText($sv18, [Text.Encoding]::UTF8) }
-$perm18Build = $bp18Txt -match 'bin/\(ghrp\|ciadpi\)'
-$perm18Custom = ($cp18Txt -match 'bin/ghrp' -and $cp18Txt -match '0755' -and $cp18Txt -match 'bin/ciadpi')
+$bin18 = @()
+$binDir18 = Join-Path $Root 'bin'
+if (Test-Path -LiteralPath $binDir18) {
+    $bin18 = @(Get-ChildItem -LiteralPath $binDir18 -File | Where-Object { $_.Extension -ne '.dex' } | ForEach-Object { $_.Name })
+}
+$perm18Loop = $cp18Txt -match 'for\s+_bp_bin\s+in\s+"\$MODPATH"/bin/\*' -and $cp18Txt -match 'set_perm\s+"?\$_bp_bin"?'
+$perm18Named = @([regex]::Matches($cp18Txt, 'set_perm\s+"?\$MODPATH"?/bin/([A-Za-z0-9._-]+)') | ForEach-Object { $_.Groups[1].Value })
 $perm18Svc = ($sv18Txt -match 'chmod 755 "\$MODDIR/bin/ghrp"')
-if ($perm18Build -and $perm18Custom -and $perm18Svc) {
-    Add-Result 'OK' 'bin/ghrp/ciadpi 权限三处在役（打包 0755 + 安装 set_perm + 运行时补权）'
+if ($bin18.Count -gt 0 -and $perm18Loop -and $perm18Named.Count -eq 0 -and $perm18Svc) {
+    Add-Result 'OK' ("bin 权限按目录派生（{0} 个二进制走同一段循环 + ghrp 运行时补权）" -f $bin18.Count)
 } else {
-    Add-Result 'FAIL' ("bin 二进制权限兜底断裂：build={0} custom={1} svc={2}，ghrp 可能落成 0644 起不来" -f $perm18Build, $perm18Custom, $perm18Svc)
+    Add-Result 'FAIL' ("bin 权限判据断裂：目录内二进制={0} 个；安装器按目录遍历={1}；仍逐个点名={2}；运行时补权={3}。逐个点名等于把 bin 清单又抄一份，新增二进制必漏 chmod" -f $bin18.Count, $perm18Loop, ($perm18Named -join ','), $perm18Svc)
 }
 
 # 19) 段轮换入探（v4.9.4）：候选按段前缀分桶 round-robin，避免前几段占满 POOL_MAX 配额、
@@ -1189,4 +1196,23 @@ if ($bad34.Count -eq 0) {
     Add-Result 'OK' '入口脚本 MODDIR 只走 MMT 注入/cd+pwd 一条路径（3 处）；verify.sh 忙闲判据走本模块打点'
 } else {
     Add-Result 'FAIL' ("MODDIR 取法或验收判据不合规：" + ($bad34 -join ' | '))
+}
+
+# 35) 判据脚本自身编码（v5.8.1）：所有 .ps1 必须是 UTF-8 with BOM。
+#     根因：Windows PowerShell 5.1 在文件没有 BOM 时按本地代码页解码，中文判据被读成乱码，
+#     整份 check.local.ps1 点源后段落静默消失——实测把 §18 改成必然违规的写法，5.1 仍报
+#     「0 项失败」，同一用例在 pwsh 7 才报 FAIL。判据文件读错，等于所有私有判据都失效。
+$ps1NoBom = @()
+$ps1Root = $Root
+Get-ChildItem -LiteralPath $ps1Root -Recurse -Filter *.ps1 -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -notmatch '\\dist\\|\\\.git\\|\\build\\' } | ForEach-Object {
+        $bb = [IO.File]::ReadAllBytes($_.FullName)
+        if (-not ($bb.Length -ge 3 -and $bb[0] -eq 0xEF -and $bb[1] -eq 0xBB -and $bb[2] -eq 0xBF)) {
+            $ps1NoBom += $_.FullName.Substring($ps1Root.Length + 1)
+        }
+    }
+if ($ps1NoBom.Count -eq 0) {
+    Add-Result 'OK' '全部 .ps1 带 UTF-8 BOM（PowerShell 5.1 不会把中文判据读成乱码）'
+} else {
+    Add-Result 'FAIL' ('缺 UTF-8 BOM 的 .ps1：' + ($ps1NoBom -join '、') + '（5.1 下中文判据会静默失效）')
 }

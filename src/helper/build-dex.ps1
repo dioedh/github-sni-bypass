@@ -1,4 +1,4 @@
-# 模块基线 · cert-helper.dex 重建
+﻿# 模块基线 · cert-helper.dex 重建
 # 为什么存在：bin\cert-helper.dex 是装进设备执行的二进制，源在 src\helper\CertHelper.java。
 # 没有这个脚本时，"改了 Java 但装的还是旧 dex"没有任何人能发现——旧 dex 不报错，只是照旧行为。
 # 用法: .\src\helper\build-dex.ps1
