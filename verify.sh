@@ -21,6 +21,11 @@ ck() { # 名称 结果(0通/1不通) 说明
 # 在这些窗口里读数，读到的是「正在搬家」而不是「搬完对不对」——判成 FAIL 就是误判，
 # 而误判比测不到更糟：它会把真缺陷淹掉，下次真坏了也没人信。
 busy_phase() {
+  # 判据只认本模块自己的状态，不看整机命令行：
+  # 旧写法 `ps -A | grep -q "service.sh"` 不区分是谁的 service.sh。本机实测 coloros-cloud-block
+  # 的 service.sh 是常驻 `while :; sleep 3600` 循环（pid 12729），于是本函数**永远**返回「正在同步」，
+  # 下面所有 FAIL 都被降级成「未判定」——33 域全 502 时验收照样报 OK、退出码 0。这不是误报风险，
+  # 是判据必然失效，所以改成认本模块自己的两个来源，一个进程名都不数。
   # rs-run 以前是「写一次就永不删除」的：只判文件存在，等于第一次 sync 之后永远「同步进行中」，
   # 三条判据从此再也不会 FAIL——比没有判据更糟。现在按文件里的 PID 判活。
   if [ -f "$S/rs-run" ]; then
@@ -30,8 +35,16 @@ busy_phase() {
       *) [ -d "/proc/$_bp" ] && return 0 ;;
     esac
   fi
-  ps -A -o ARGS 2>/dev/null | grep -q "service.sh" && return 0
-  ps -A -o ARGS 2>/dev/null | grep -q "resolve.sh" && return 0
+  # service.sh 正在跑：svc.start 已写、svc.end 还没写（或早于本次 start）。
+  # 认打点文件而不是进程名：别的模块同名脚本再常驻也影响不到这里。
+  _bp_run=/data/adb/$(basename "$MOD")/run
+  if [ -f "$_bp_run/svc.start" ]; then
+    _bp_s=$(cat "$_bp_run/svc.start" 2>/dev/null)
+    _bp_e=$(cat "$_bp_run/svc.end" 2>/dev/null)
+    case "$_bp_s" in ''|*[!0-9]*) _bp_s=0 ;; esac
+    case "$_bp_e" in ''|*[!0-9]*) _bp_e=0 ;; esac
+    [ "$_bp_s" -gt 0 ] && [ "$_bp_e" -lt "$_bp_s" ] && return 0
+  fi
   return 1
 }
 

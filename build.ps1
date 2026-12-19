@@ -28,6 +28,42 @@ function Invoke-DistRetention {
 }
 Invoke-DistRetention
 
+# ---- 0.5 出包必须对应一个提交 ----
+# v5.7.9 现场事故：设备包 build-info 记 commit=d74047d，仓库全部分支 103 个提交里都查不到这个对象，
+# 包内 34 个文件有 29 个与 HEAD 字节不同——包是从「未提交、后来又被丢弃的工作区」打出来的。
+# 装上出问题就回不到当时的源码，这比包本身坏更难查。
+# 判据：工作区必须干净；唯一允许的改动是 module.prop（版本号由本脚本写回）。
+# 不干净就拒绝出包并点名文件，不许打一个 dirty 包再标「同版本重打」。
+$gitHead = ''
+$gitBranch = ''
+$gitDirty = @()
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $topOut = & git -C $Root rev-parse --show-toplevel 2>$null
+    if ($LASTEXITCODE -eq 0 -and $topOut) {
+        $gitHead = ((& git -C $Root rev-parse HEAD 2>$null) | Out-String).Trim()
+        $gitBranch = ((& git -C $Root rev-parse --abbrev-ref HEAD 2>$null) | Out-String).Trim()
+        $st = & git -C $Root status --porcelain -- . 2>$null
+        $gitDirty = @($st | Where-Object { "$_".Trim() -ne '' } | ForEach-Object { "$_".Trim() })
+    }
+    # 外部命令的退出码会漏给调用方，这里显式归零
+    $global:LASTEXITCODE = 0
+    $ErrorActionPreference = $prevEap
+} else {
+    throw '未安装 git：出包必须能记录对应的提交，装好 git 再出包。'
+}
+if (-not $gitHead) {
+    throw ("$Root 不是 git 工作区：出包必须对应一个提交，否则装上出问题无法回溯源码。")
+}
+$gitBad = @($gitDirty | Where-Object { $_ -notmatch '\smodule\.prop$' })
+if ($gitBad.Count -gt 0) {
+    throw ("工作区不干净，拒绝出包（打出的包将无法对应任何提交）：`n  " + ($gitBad -join "`n  ") + "`n先把改动提交，再出包。")
+}
+$dirtyNote = ''
+if ($gitDirty.Count -gt 0) { $dirtyNote = "，待写回：$($gitDirty -join ';')" }
+Write-Output ("[提交] {0} ({1}){2}" -f $gitHead, $gitBranch, $dirtyNote)
+
 # ---- 1. 静态检查 ----
 # 每个模块自带一份 tools\check.ps1，各管各的规则，互不影响。
 # 刻意不做"仓库共享一份"：共享脚本一旦改坏，所有模块会同时打不出包，
@@ -132,26 +168,17 @@ try {
     }
 
     # ---- 构建信息：只用于排错，不参与模块运行 ----
-    # 装上出问题时能一眼看出这包是哪次提交、什么时候打的
-    $commit = ''
-    $oldEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $c = & git -C $Root rev-parse --short HEAD 2>&1
-        if ($LASTEXITCODE -eq 0 -and $c) { $commit = (($c | Out-String).Trim() -split "`n")[0] }
-    } catch { }
-    # 脚本没显式 exit 时，PowerShell 会把最后一条外部命令的退出码带出去。
-    # git 在非仓库目录会返回 128，调用方（build-all.ps1、CI）会误判成打包失败。
-    $global:LASTEXITCODE = 0
-    $ErrorActionPreference = $oldEap
-
+    # commit 记全 40 位：短 sha 就是这次事故的入口——包上写着 d74047d，仓库里查不到这个对象。
+    # 同时记分支与脏文件清单，装上出问题时能对上「哪次提交 + 工作区有没有被改」。
     $infoLines = @(
         "id=$id",
         "version=$ver",
         "versionCode=$code",
         "built=$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz'))",
         "host=$env:COMPUTERNAME",
-        "commit=$commit"
+        "commit=$gitHead",
+        "branch=$gitBranch",
+        "dirty=$($gitDirty -join ';')"
     )
     $ib = [Text.Encoding]::UTF8.GetBytes(($infoLines -join "`n") + "`n")
     $bi = $zip.CreateEntry('build-info.txt', [IO.Compression.CompressionLevel]::Optimal)

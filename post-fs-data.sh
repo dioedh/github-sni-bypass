@@ -3,7 +3,10 @@
 # 只做「打点 + 调用装配」；装配实现唯一在 lib/cacert.sh，运行期由 service.sh 复用同一份。
 # 上限约 10 秒，超时会被强杀，所以这里不探测、不联网。
 
-: "${MODDIR:=${0%/*}}"
+# 取法只有一条：MMT 注入的 MODDIR 优先，没注入才 cd+pwd 求绝对路径。
+# 不能用 MODDIR=${0%/*} / MODDIR:=${0%/*}：相对启动（cd 到模块目录后 sh ./post-fs-data.sh）时
+# "${0%/*}" 是 "."，既把下面的判据全变成相对路径，也会把「非空才求绝对路径」短路掉。
+[ -n "$MODDIR" ] || MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
 # 权限由进程 umask 决定，不靠调用方的默认值（adb/su 侧常见 000：mkdir 建 777、>> 建 666）
 umask 022

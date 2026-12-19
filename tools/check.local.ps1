@@ -1148,3 +1148,45 @@ if ($bad33.Count -eq 0 -and $ok33lib -and $ok33svc -and $ok33act -and $ok33cl -a
 } else {
     Add-Result 'FAIL' "cmdline 读取仍有直连写法或封装缺失：直连=$($bad33.Count) 处 $($bad33 -join ' | ')；lib=$ok33lib svc=$ok33svc act=$ok33act clean=$ok33cl fb=$ok33fb；这种读法在进程中途退出时会让 tr 空转吃满一个核，必须走 proc_args/proc_alive"
 }
+
+# 34) 入口脚本 MODDIR 取法唯一 + 验收判据不得按进程名认模块
+#     旧写法 MODDIR=${0%/*} / : "${MODDIR:=${0%/*}}" 在相对启动（cd 到模块目录后 sh ./service.sh）时
+#     得到 "."，把后面「非空才求绝对路径」那行短路掉，按模块路径找进程的判据全部失效。
+#     verify.sh 的 busy_phase 曾用 `ps -A | grep -q "service.sh"`：别的模块（本机实测 coloros-cloud-block）
+#     有常驻 service.sh 循环，于是这条判据永久成立，全域 FAIL 被降级成「未判定」——33 域全 502 也报 OK。
+$bad34 = @()
+foreach ($f34 in @('service.sh', 'post-fs-data.sh', 'uninstall.sh')) {
+    $p34 = Join-Path $Root $f34
+    if (-not (Test-Path -LiteralPath $p34)) { $bad34 += "$f34(缺失)"; continue }
+    $t34 = [IO.File]::ReadAllText($p34, [Text.Encoding]::UTF8)
+    $assign34 = @()
+    foreach ($l34 in ($t34 -split "`n")) {
+        $s34 = $l34.Trim()
+        # 注释里会引用旧写法原文（用来说明为什么禁），剔掉注释行再判，否则判据骂自己
+        if ($s34.StartsWith('#')) { continue }
+        # 白名单口径：MODDIR 只允许被写一次，且必须是下面这条规范形态。
+        # 不列出「不许 ${0%/*}」这种黑名单——换写成 MODDIR=. / MODDIR="$PWD" 照样短路，列不完。
+        if ($s34 -match 'MODDIR\s*:?=') { $assign34 += $s34 }
+    }
+    if ($assign34.Count -lt 1 -or $assign34.Count -gt 2) {
+        $bad34 += "$f34(MODDIR 有 $($assign34.Count) 处赋值，只许规范的 1–2 处)"
+    } elseif ($assign34[0] -notmatch '^\[ -n "\$MODDIR" \] \|\| MODDIR=\$\(cd') {
+        $bad34 += "$f34(第一处赋值不是 cd+pwd 规范形态)"
+    } elseif ($assign34.Count -eq 2 -and $assign34[1] -notmatch '^\[ -f "\$MODDIR/module\.prop" \] \|\| MODDIR=/data/adb/') {
+        $bad34 += "$f34(第二处赋值不是 module.prop 兜底形态)"
+    }
+}
+$v34 = Join-Path $Root 'verify.sh'
+if (-not (Test-Path -LiteralPath $v34)) {
+    $bad34 += 'verify.sh(缺失)'
+} else {
+    $tv34 = [IO.File]::ReadAllText($v34, [Text.Encoding]::UTF8)
+    # 同上：注释行不算违规，只判可执行行
+    $tv34 = ((@($tv34 -split "`n") | Where-Object { -not $_.Trim().StartsWith('#') }) -join "`n")
+    if ($tv34 -match 'grep -q "service\.sh"') { $bad34 += 'verify.sh(busy_phase 仍按进程名认模块)' }
+}
+if ($bad34.Count -eq 0) {
+    Add-Result 'OK' '入口脚本 MODDIR 只走 MMT 注入/cd+pwd 一条路径（3 处）；verify.sh 忙闲判据走本模块打点'
+} else {
+    Add-Result 'FAIL' ("MODDIR 取法或验收判据不合规：" + ($bad34 -join ' | '))
+}
