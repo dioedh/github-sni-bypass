@@ -36,8 +36,6 @@ import (
 const (
 	scanPortTimeout  = 1 * time.Second // PortScanTimeout
 	scanHTTPSTimeout = 5 * time.Second // HttpsScanTimeout
-	scanAllEvery     = 2 * time.Hour   // ScanAllInterval
-	scanResultEvery  = 1 * time.Minute // ScanResultInterval
 	scanPara         = 16              // 并发上限（对应 ConcurrentMiddleware）
 	// scanKeepPerHost 是每域保留的可用边缘总数，取「候选面全部」：
 	// 测过能用的地址一条都不丢，按实测耗时每 4 条切一组，组数不设上限
@@ -171,50 +169,6 @@ func (p *proxy) scanFresh(host string) bool {
 		return false
 	}
 	return len(p.scan.last[host]) > 0
-}
-
-// availCount 返回当前实测可用的 (域,IP) 条数，只用于日志观测：
-// 复测前后这个数字的变化，就是「换链路后有多少条边缘在新网上仍然可用」。
-func (s *scanIndex) availCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := 0
-	for _, c := range s.set {
-		if c.avail {
-			n++
-		}
-	}
-	return n
-}
-
-// topPerDomain 按域取「实测耗时最短的 n 条」。
-// scanResults 用它把每分钟复测面限定在当前生效的第 1 组：保留面是全部可用地址
-// （最多 scanKeepPerHost 条、若干组），但每域每分钟把它们全测一遍会让慢链路下的
-// 后台流量翻好几倍；第 2 组及以后的备份，可用性已在扫描时验过，
-// 耗时等真正降级到它们时再由请求侧实测刷新。
-func (s *scanIndex) topPerDomain(n int) []*scanCtx {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	byDom := map[string][]*scanCtx{}
-	for _, c := range s.set {
-		if !c.avail {
-			continue
-		}
-		byDom[c.domain] = append(byDom[c.domain], c)
-	}
-	var out []*scanCtx
-	for _, list := range byDom {
-		for i := 1; i < len(list); i++ {
-			for j := i; j > 0 && list[j].elaps < list[j-1].elaps; j-- {
-				list[j], list[j-1] = list[j-1], list[j]
-			}
-		}
-		if len(list) > n {
-			list = list[:n]
-		}
-		out = append(out, list...)
-	}
-	return out
 }
 
 // addOrUpdate 对应 GithubContextCollection.AddOrUpdate：已有条目只更新耗时与可用性。
@@ -541,92 +495,86 @@ func readStatusAndServer(r io.Reader) (int, string, string) {
 	return code, server, ""
 }
 
-// ---------- 两条后台扫描线（对应两个 HostedService） ----------
-
-// scanAllLoop 对应 GithubFullScanHostedService：先扫一轮，再按 2h 间隔。
-func (p *proxy) scanAllLoop(ctx context.Context, hosts []string) {
-	for {
-		// 扫描前先拉官方网段：候选必须落在 GitHub 官方网段内（FastGithub MetaUri 口径）。
-		p.ensureMeta(ctx)
-		p.scanAll(ctx, hosts)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(scanAllEvery):
-		}
-	}
-}
-
-// scanResultLoop 对应 GithubResultScanHostedService：每 1min 只复扫已可用集合。
-func (p *proxy) scanResultLoop(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(scanResultEvery):
-		}
-		p.scanResults(ctx)
-	}
-}
+// ---------- 扫描没有周期任务 ----------
+// 与 FastGithub 的差别就在这一节：那边是 GithubFullScanHostedService(2h) +
+// GithubResultScanHostedService(1min) 两条常驻循环；这边只有两个触发点——
+//   ① 启动时一次 scanAll（盘上有名单即整域跳过，等价于「只有第一次装模块才全量扫」）；
+//   ② 请求侧即时探测（dialUpstreamRace 发现已知好 IP 偏慢/超时时调 kickScan）。
+// 删掉周期复扫是因为一组 140 条要付完整 TLS 握手（证书链 4–6KB），约 0.84MB；
+// 1 分钟一组即 50MB/小时，纯后台就能把移动流量吃光，而没被访问的域本不需要新鲜度。
 
 func (p *proxy) scanAll(ctx context.Context, hosts []string) {
-	// 每个域自成一组：**该域扫完就 markDone**，不等 36 域全部扫完。
-	// 否则冷启动那一两分钟里，已经扫好的域还要继续走模板盲试——等于把要根治的
-	// 「现场铺全族」多留了一段尾巴。
+	// 每个域自成一组：**该域扫完就 markDone**，不等其余域全部扫完。
+	// 域内同样是逐条流式写入（scanOne 一返回就 addOrUpdate），所以第一条可用边缘
+	// 被验出的一刻，fastList / 竞速立刻就能用上它——不必等整域、更不必等整轮扫完。
 	sem := make(chan struct{}, scanPara)
-	var wg sync.WaitGroup
+	scanHost := func(h string) {
+		ips := p.scanOrder(p.poolFor(h))
+		if len(ips) == 0 {
+			p.scan.markDone(h)
+			return
+		}
+		var (
+			hw      sync.WaitGroup
+			cmu     sync.Mutex
+			nAvail  int
+			stopped bool
+		)
+		for _, ip := range ips {
+			cmu.Lock()
+			stop := stopped
+			cmu.Unlock()
+			if stop {
+				break
+			}
+			hw.Add(1)
+			sem <- struct{}{}
+			go func(ip string) {
+				defer hw.Done()
+				defer func() { <-sem }()
+				c, ok := p.scanOne(ctx, h, ip)
+				if !ok {
+					return
+				}
+				p.scan.addOrUpdate(c)
+				if c.avail {
+					cmu.Lock()
+					nAvail++
+					if nAvail >= scanKeepPerHost {
+						stopped = true
+					}
+					cmu.Unlock()
+				}
+			}(ip)
+		}
+		hw.Wait()
+		p.scan.prune(h)
+		p.scan.markDone(h)
+	}
+	// 主站与 API 先扫完再放其余：这两个域决定「第一次能不能打开仓库子页」，
+	// 让它们独占那 16 个探测位，而不是跟十几个后台域一起抢。
+	// 其余域照常并发，谁先测出可用边缘谁先进表，不存在「全部测完才启用」。
+	lead := 2
+	if len(hosts) < lead {
+		lead = len(hosts)
+	}
 	skipped := 0 // 只在主循环里累加，不进 goroutine，无竞态
-	for _, h := range hosts {
+	var wg sync.WaitGroup
+	for i, h := range hosts {
 		// 已有上一轮实测结论就直接沿用：重启不重扫，这是本函数的唯一例外，
 		// 也是「开机不再挂几十秒」的关键。名单过期（scanStateTTL）或为空才扫。
 		if p.scanFresh(h) {
 			skipped++
 			continue
 		}
+		if i < lead {
+			scanHost(h)
+			continue
+		}
 		wg.Add(1)
 		go func(h string) {
 			defer wg.Done()
-			ips := p.scanOrder(p.poolFor(h))
-			if len(ips) == 0 {
-				p.scan.markDone(h)
-				return
-			}
-			var (
-				hw      sync.WaitGroup
-				cmu     sync.Mutex
-				nAvail  int
-				stopped bool
-			)
-			for _, ip := range ips {
-				cmu.Lock()
-				stop := stopped
-				cmu.Unlock()
-				if stop {
-					break
-				}
-				hw.Add(1)
-				sem <- struct{}{}
-				go func(ip string) {
-					defer hw.Done()
-					defer func() { <-sem }()
-					c, ok := p.scanOne(ctx, h, ip)
-					if !ok {
-						return
-					}
-					p.scan.addOrUpdate(c)
-					if c.avail {
-						cmu.Lock()
-						nAvail++
-						if nAvail >= scanKeepPerHost {
-							stopped = true
-						}
-						cmu.Unlock()
-					}
-				}(ip)
-			}
-			hw.Wait()
-			p.scan.prune(h)
-			p.scan.markDone(h)
+			scanHost(h)
 		}(h)
 	}
 	wg.Wait()
@@ -665,42 +613,16 @@ func (p *proxy) scanOrder(ips []string) []string {
 	return out
 }
 
-func (p *proxy) scanResults(ctx context.Context) {
-	sem := make(chan struct{}, scanPara)
-	var wg sync.WaitGroup
-	for _, c := range p.scan.topPerDomain(scanGroupSize) {
-		if !c.avail {
-			continue
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(c *scanCtx) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if n, ok := p.scanOne(ctx, c.domain, c.ip); ok {
-				p.scan.addOrUpdate(n)
-				// 复测同样是一次「该域结论刚被刷新」，必须刷 done。
-				// 不刷的话 scanFresh 会在 scanStateTTL 之后变 false，scanAll 把整域
-				// 重扫一遍——而同一批条目每分钟本来就在复测，那次全扫是纯重复劳动，
-				// 也正是「24 小时后又扫一次」的来源。
-				p.scan.markDone(n.domain)
-			}
-		}(c)
-	}
-	wg.Wait()
-	// 复扫结论也要落盘：这批就是「下一轮重启直接沿用的名单」。
-	// 不存的话，重启后读到的是上一次 save 的旧结论，新鲜度白白流失。
-	p.saveScanState()
-}
-
-// kickScan 在某域可用集全空时唤醒一次后台补扫（不阻塞请求，对应 FastGithub 的
-// 「结果集 1min 复扫」不足时的即时补位）。
+// kickScan 在某域可用集全空、或已知好 IP 明显劣化时唤醒一次后台补扫
 func (p *proxy) kickScan(host string) {
 	p.kickMu.Lock()
 	if p.kickAt == nil {
 		p.kickAt = map[string]time.Time{}
 	}
-	if t, ok := p.kickAt[host]; ok && time.Since(t) < 30*time.Second {
+	// 同一域的补扫防抖：一次补扫要扫满该域候选面（约 16 条 ≈ 100KB 的 TLS 握手），
+	// 30 秒一档会让持续偏慢的域每分钟烧掉几百 KB。10 分钟一档既保证「慢了就会换」，
+	// 又不会在后台造成可观流量。
+	if t, ok := p.kickAt[host]; ok && time.Since(t) < 10*time.Minute {
 		p.kickMu.Unlock()
 		return
 	}

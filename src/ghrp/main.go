@@ -549,16 +549,15 @@ func main() {
 		}
 		scanDoms = append(scanDoms, h)
 	}
-	go p.scanAllLoop(sctx, scanDoms)
-	go p.scanResultLoop(sctx)
-	// 名单刚从盘上读回，耗时是上一张网的实测值。立刻复测一轮，让 fastList 的排序
-	// 在开机那一刻就按当前链路算，而不是等第一个 60 秒周期。
-	// 这是「重启后直接用另一条链路」那条路的兜底：watchLink 的基线取的是启动时的
-	// 链路指纹，认不出「关机前 WiFi、开机后蜂窝」，靠这一次启动复测覆盖，无需指纹比对。
-	go func() {
-		p.scanResults(sctx)
-		log.Printf("[scan] 启动复测完成：可用 %d 条边缘的耗时已按当前链路刷新", p.scan.availCount())
-	}()
+	// 扫描只在两个时刻发生，没有任何周期探测：
+	//   ① 启动时跑一次 scanAll —— 盘上有名单就整域跳过（scanFresh），
+	//      所以它等价于「只有第一次装模块才全量扫」；
+	//   ② 请求侧实测 —— dialUpstreamRace 每建连都真握手计时，已知好 IP 偏慢或
+	//      超时就 dropPref 并在后台 kickScan 重测该域（对应「操作 GitHub 时瞬时探测」）。
+	// 删掉 1min 结果复扫和 2h 全量循环的原因：单条探测要付完整 TLS 握手、证书链
+	// 4–6KB，一组 140 条约 0.84MB；1 分钟一组就是 50MB/小时，纯后台把移动流量吃光。
+	// 名单保鲜改为「用到才验」：没被访问的域不需要新鲜度，被访问时自然会被验。
+	go p.scanAll(sctx, scanDoms)
 	// 快照热重载：哨兵重写 -hintfile 后这里 20s 内原地换池，不 kill 进程、不断在途连接。
 	if p.hintPath != "" {
 		go p.watchHint(p.hintPath, 20*time.Second)
@@ -1512,6 +1511,10 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 			probeCancel()
 			log.Printf("已知好 IP %s 在 %s 上偏慢（%dms），本次照用、下次重选", good, host, fastMs)
 			p.dropPref(host, good)
+			// 即时探测：既然这条在本次链路上偏慢，就让后台按当前链路把该域重测一遍，
+			// 下次请求直接用实测最快的那条。这就是「操作 GitHub 时才探测」的落点，
+			// 没有周期任务，不访问就不测。
+			p.kickScan(host)
 			return tc, good, nil
 		}
 		timedOut := ctx.Err() == context.DeadlineExceeded
@@ -1521,6 +1524,7 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 		}
 		log.Printf("已知好 IP %s 在 %s 上 %dms 未建好：%v，立即竞速重选", good, host, fastMs, err)
 		p.dropPref(host, good)
+		p.kickScan(host)
 	}
 	// 并发竞速：一波内多条候选同时握手，首个成功者胜出。
 	// 旧的串行口径（3 条 × 3s）里，若前几条正落在当刻死位，整个域就判死，
@@ -2517,22 +2521,15 @@ func (p *proxy) resetLinkState(domains []string) {
 	routeMu.Unlock()
 	// 3.5) 链路档位：旧链路快慢不代表新链路，清零后按新样本重新分档
 	p.resetLinkSample()
-	// 4) 目标端耗时按新链路重测。
-	// 不清名单、不做全量扫描：只对已加载的条目逐条 TLS 复测一次
-	// （上限为扫描域数 × 每域 scanKeepPerHost 条），十几秒内把耗时刷成新链路的实测值。
-	// 这一步同时覆盖两种换链路：
-	//   - 运行中切网：watchLink 检测到指纹变化后调到这里；
-	//   - 重启后直接是另一条链路：启动路径在 loadScanState 之后直接调 scanResults。
-	// 不按「链路指纹」决定清不清表，是因为开机早期 WiFi 常常还没连上，指纹会短暂
-	// 显示成蜂窝；按指纹判断会把好名单误清、把用户又推回几十秒全量扫描。
-	// 复测的代价是后台几十条 TLS，与「删名单重建」不是一个量级。
+	// 4) 换链路后不主动复测，靠请求侧实测纠正排序。
+	// 名单、耗时一律保留（通不通跨链路高度相关，删了只会让用户再等一次全量扫描）；
+	// 第 2 步已清掉「域 → 上次选中的 IP」，所以新链路上第一个请求必然走并发竞速，
+	// 由 noteEdgeOK 实测出当前链路真实耗时、由 dropPref + kickScan 淘汰劣化边缘，
+	// 几百毫秒内就把 fastList 的排序拉回正确方向。
+	// 不在换网瞬间批量复测，是因为一次切网就是一次完整的 TLS 风暴
+	// （35 域 × 4 条 ≈ 0.84MB），而此刻用户很可能只是从 WiFi 走到楼下、
+	// 并没有打开 GitHub——没被访问的域不需要新鲜度。
 	_ = domains
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
-		defer cancel()
-		p.scanResults(ctx)
-		log.Printf("[scan] 链路切换复测完成：可用 %d 条边缘的耗时已按当前链路刷新", p.scan.availCount())
-	}()
 }
 // routeIsMobile 问内核「去往 ip 的路由落在哪个网卡」，dev rmnet* 即蜂窝。
 func routeIsMobile(ip string) bool {
