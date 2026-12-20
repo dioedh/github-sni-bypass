@@ -286,11 +286,19 @@ const (
 	// 24 并发平均 4.63s、最长 17.47s；同一链路 WiFi 是 0.53s / 0.92s。慢链路 RTT 高 +
 	// 分片重传，正常首字节本就要 4-6s，被 3s 误杀后重发一遍，等于自己拖慢自己。
 	// 快慢由 noteLinkSpeed 的实测样本判定：WiFi 与流量跑同一套代码，不认网卡类型。
-	headerFast          = 3 * time.Second
-	headerSlow          = 6 * time.Second
-	dialPerIPSlow       = 3 * time.Second
-	raceDialRetrySlow   = 2500 * time.Millisecond
-	edgeVerifyToSlow    = 5 * time.Second
+	headerFast = 3 * time.Second
+	// 2026-12-21 00:22 纯蜂窝现场，这两个值都吃紧了：
+	// 失败样本量出两组干净的数字——3.007s 与 6.019s。3.007s 是 dialPerIPSlow 打满
+	// （一批 3 条候选同时 3s 超时，整域直接判死）；6.019s 是 headerSlow 打满
+	// （握手成了，但 GitHub 一个字节不回，日志 `timeout awaiting response headers`）。
+	// 同一时刻用 80 端口直连 5 个 GitHub IP 全部 301、0.18~1.5s，说明网络通、IP 没被封，
+	// 慢的是 443 上的握手与首字节——分片 ClientHello 在蜂窝上要多花几个 RTT。
+	// 所以把慢档预算抬到「比实测上限再留一档」：握手 5s、首字节 10s。
+	// 代价是极端坏边缘会多等几秒；收益是不再把「只是慢」的边缘误判成「不可用」而吐 502。
+	headerSlow        = 10 * time.Second
+	dialPerIPSlow     = 5 * time.Second
+	raceDialRetrySlow = 2500 * time.Millisecond
+	edgeVerifyToSlow  = 5 * time.Second
 	latTTL        = 10 * time.Minute
 	resTTL        = 10 * time.Minute
 	// dialMax 是全局同时在飞的「建连 + TLS 握手」上限。旧版每域 raceN×raceWaves
@@ -1574,15 +1582,16 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 		width = 3
 		maxWaves = 2
 	}
-	// 冷启动（该域在当前链路上还没有任何一条验证通过的 IP）只打首波。
-	// 依据是 2026-12-21 00:12 开机现场：pref 已被换链路清空，首波 3 条 × 6s
-	// 全败后还要打第二波，失败再重放一轮，最后首响应校验也超时——用户看到的
-	// 就是「主页转 22 秒然后 502」。而在同一张网里，排在最前的 3 条同时不通，
-	// 基本等于这批名单整体不对，再多打两波只是把白屏从 3 秒拖到 12 秒。
-	// 所以这里立刻失败（触发该域后台补扫），浏览器自动重试时用的已是新名单。
-	// 稳态（pref 有值）仍保留多波：那时的失败往往只是某条边缘抖动，值得换一条。
+	// 冷启动（该域在当前链路上还没有任何一条验证通过的 IP）打两波，不是一波。
+	// 曾经只打一波的依据是 00:12 那次「主页转 22 秒然后 502」——但那次真正拖垮它的是
+	// 四波 × 6s 再叠一次重放再加首响应校验，不是「多打了第二波」本身。
+	// 00:22 蜂窝现场反过来证明：一波 3 条全落在当刻不通的候选上，整域立刻 502，
+	// 而下一波里明明有能握上的（日志 244ms/929ms 都出现过）。一批 3 条同时不通
+	// 只说明「最前面 3 条此刻不好」，不等于整张名单作废。
+	// 两波 + 慢档 5s 的账：最坏 5 + 2.5 = 7.5s 出结果，比 22s 短得多，也比直接 502 强。
+	// 冷启动仍不做 replayOut（见请求阶段），避免同一请求打第三轮。
 	if p.prefOf(host) == "" {
-		maxWaves = 1
+		maxWaves = 2
 	}
 	try := ips
 	if lim := width * maxWaves; len(try) > lim {
