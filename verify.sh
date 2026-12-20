@@ -409,5 +409,40 @@ _pu_bad=0
 [ -f "$S/meta.cidrs" ] && grep -qE '^(127\.|0\.0\.0\.0|255\.)' "$S/meta.cidrs" 2>/dev/null && _pu_bad=$((_pu_bad + 1))
 if [ "$_pu_bad" = "0" ]; then p "上游纯净|OK|" "候选与网段无回环/未定义残留"; else p "上游纯净|FAIL|" "候选或网段混入回环地址"; fail=$((fail + 1)); fi
 
+# 14) 池轮换完整性：hint-all 不得被「本次系统 DNS 能解析的域」整份覆盖削薄
+# 2026-12-20 实测：切网瞬间系统 DNS 全空 → fast 表以「本次能解析的域」整份覆盖池，
+# 35 域掉到 14 域，github.com 与 20 个镜像域整块消失；ghrp 对缺席域只能自解析/seed，
+# 同一 IP 被多域复用、SNI 不匹配，表现为主页资源时好时坏 + 加载错序。
+# 判据两条：① 镜像域必须逐域在池（mirror 行或 IP 行都算），整块缺席直接 FAIL；
+#           ② 全量受管域允许 2 个瞬时缺口（解析抖动），再多视为被削。
+_pl_f=$S/hint-all
+if [ -f "$_pl_f" ] && [ -s "$_pl_f" ]; then
+  _pl_mirs=$(sed -n 's/^RS_MIRROR="\{0,1\}\(.*\)"\{0,1\}$/\1/p' "$MOD/config.conf" 2>/dev/null | head -1 | tr ' ' '\n' | awk -F= 'NF >= 2 { print $1 }')
+  _pl_mn=$(printf '%s\n' "$_pl_mirs" | awk 'NF' | wc -l | tr -d ' ')
+  case "$_pl_mn" in ''|*[!0-9]*) _pl_mn=0 ;; esac
+  _pl_mh=0
+  for _pl_d in $_pl_mirs; do
+    grep -q "^$_pl_d " "$_pl_f" 2>/dev/null && _pl_mh=$((_pl_mh + 1))
+  done
+  _pl_need=0; _pl_hit=0
+  # 域清单只从 config.conf 读：verify.sh 不加载 env.sh，${GHRP_DOMAINS} 在这里恒为空，
+  # 直接用它会让 _pl_need=0、_pl_gap=0，判据恒 OK（假绿）。
+  _pl_doms=$(sed -n 's/^GHRP_DOMAINS=//p' "$MOD/config.conf" 2>/dev/null | head -1 | tr -d '"')
+  for _pl_d in $(printf '%s' "$_pl_doms" | tr ',' '\n' | awk 'NF'); do
+    _pl_need=$((_pl_need + 1))
+    grep -q "^$_pl_d " "$_pl_f" 2>/dev/null && _pl_hit=$((_pl_hit + 1))
+  done
+  _pl_gap=$(( _pl_need - _pl_hit ))
+  if [ "$_pl_mn" -gt 0 ] && [ "$_pl_mh" -lt "$_pl_mn" ]; then
+    p "池轮换完整性|FAIL|" "镜像域只有 ${_pl_mh}/${_pl_mn} 个在池里，整块被削（缺席域会回落自解析/seed）"
+    fail=$((fail + 1))
+  elif [ "$_pl_gap" -gt 2 ]; then
+    p "池轮换完整性|FAIL|" "池覆盖 ${_pl_hit}/${_pl_need} 域（缺 ${_pl_gap} 个），超过瞬时抖动容差 2"
+    fail=$((fail + 1))
+  else
+    p "池轮换完整性|OK|" "池覆盖 ${_pl_hit}/${_pl_need} 域，镜像域 ${_pl_mh}/${_pl_mn}"
+  fi
+fi
+
 [ "$fail" -eq 0 ] && exit 0
 exit 1

@@ -22,6 +22,7 @@
 | 反代陈旧守卫 | manual | 哨兵按 `ST_GHRP_EVERY` 巡检 ghrp 上游快照；致命判定只计 `DOM_CORE` 控制面域，连续 `ST_GHRP_FAILS` 轮不通才 `hint_refresh` 重建池并热重启 ghrp；`DOM_ASSET`/`DOM_STATIC` 资源域不通只记观察日志、不进致命 streak、不触发整池重建（资源域被链路封死换池也救不回，混计会反复杀掉还活着的反代）。`ghrp_start` 成功须「端口监听 + `pidof` 进程」双齐备，进程没留住返回 1 记 ERROR，不再误记 `started pid=` 空；bin/ghrp、bin/ciadpi 权限三处兜底在役：打包判 100755、customize.sh `set_perm 0755`、service.sh 运行时 `chmod 755`，不致落成 0644 拉起失败 |
 | 分片范围收窄 | manual | Fastly 段（`RS_NOFRAG_SEG`）绕过分片，规则排在 catch-all 之前：实测同一 IP 直连 `301`、经分片 `000`，分片本身是故障点；不分片后 `raw` 等资源域直接通 |
 | 动态 /32 | manual | 接管网段之外但反代上游已在用的地址（`hint-all` + `seed`）自动补成 `/32` 规则；输入只来自本轮上游候选，仍过可信前缀族与域名后缀门，条数受 `DYN_MAX` 上限 |
+| 池轮换完整性 | verify | `hint-all` 不得被「本次系统 DNS 能解析的域」整份覆盖削薄：镜像域必须逐域在池（`mirror:` 行或 IP 行都算），全量受管域只容 2 个瞬时缺口。切网瞬间解析全空时池会从 35 域掉到 14 域、`github.com` 与镜像域整块消失，缺席域改由 ghrp 自解析/seed，表现为主页资源时好时坏与加载错序；`hint_fast` 非镜像域解析为空时沿用旧池行（只补不削），镜像行首轮由 `hint_mirror_fill` 6 路并发补齐 |
 | 根证书 | verify | 本地 CA 已挂进系统证书库，Chrome/系统应用才肯信任反代 |
 | 用户库信任 | verify | 本地 CA 经 helper 登记进 Conscrypt 用户库（`user:` alias），writer 与 reader 同目录——本机 SDK35 实测 AndroidCAStore 只枚举 `/data/misc/keychain/cacerts-added`（Conscrypt 默认用户库根）；per-user 镜像目录只作上一版游离残留的清理轨，不作写入目标；权限走 `chown` 跟随目录 + `chmod 644` + `restorecon`/`chcon` 沿用目录标签，不硬编码 SELinux 标签 |
 | 证书巡检 | lifecycle | `lib/fftrust.sh` 的 `ff_ca_audit` 查三处：`user:` alias 可枚举、legacy 用户库目录有与 `ca.der` 一致的证书、火狐两处开关为 true；`service.sh` 开机跑一次、哨兵按 `ST_CERT_EVERY`（默认 900s）周期复用同一入口 `ff_trust`，缺一处即补装并回读如实记结果——用户库被系统在重启/切用户/清凭据时重建后能自愈，不再长时间假绿 |

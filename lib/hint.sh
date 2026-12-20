@@ -522,17 +522,16 @@ hint_build() {
   # 裸连本身可用；坏边缘由证书自证与稳定性阈值淘汰，不再整族排除。
 
   hint_meta_build
+  # 镜像域不进 IP 候选面（ghrp 不 dial 镜像站），但在同一轮里并发测一次、写成池内
+  # 「域 mirror:站」条目：与 IP 候选同文件、同 TTL、同 watchHint 热换。镜像挂了这一行
+  # 就消失，ghrp 当场回落直连；镜像恢复，下一轮又写回来。并发在这里做（fill），
+  # 不放在下面的逐域循环里串行等——20 个域串行探测会把建池拖长一到两分钟。
+  hint_mirror_fill 2>/dev/null | awk -v d="$_hb_doms" '
+    BEGIN { n = split(d, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+    want[$1]' > "$_hb_dir/mirror" 2>/dev/null
   for _hb_x in $_hb_doms; do
-    # 镜像域不进 IP 候选面（ghrp 不 dial 镜像站），但必须在同一轮里测一次它活着没有：
-    # 结果写成池内一条「域 mirror:站」条目，与 IP 候选同文件、同 TTL、同 watchHint 热换。
-    # 镜像挂了这一行就消失，ghrp 当场回落直连竞速；镜像恢复，下一轮又自己写回来。
-    if hint_skip_mirror "$_hb_x"; then
-      _hb_mst=$(hint_mirror_station "$_hb_x")
-      if [ -n "$_hb_mst" ] && hint_mirror_probe "$_hb_x" >/dev/null; then
-        printf '%s mirror:%s\n' "$_hb_x" "$_hb_mst" >> "$_hb_dir/mirror"
-      fi
-      continue
-    fi
+    # 镜像域已由上面 fill 统一测过，这里只跳过 IP 路径。
+    hint_skip_mirror "$_hb_x" && continue
     # 资产回源域取两源并集、且候选排序不抬高自有段（见 HINT_ASSET_EDGE_DOMAINS 注释）。
     _hb_ae=0
     for _hb_ad in ${HINT_ASSET_EDGE_DOMAINS:-}; do
@@ -874,6 +873,18 @@ hint_fast() {
       [ "$_hf_n" -le "$_hf_cap" ] || break
       _hf_line="$_hf_line$_hf_ip;"
     done
+    # DNS 未就绪/被投毒成空解析时，沿用上一份池里该域的行，而不是整行丢掉。
+    # 旧口径「解析空就 continue」的后果是根因级的：每次切网、冷启、DoH 未就绪的那几十秒，
+    # 池都会被削成「只剩能解析的十几个域」，ghrp 对缺席域只能走自解析/seed，同一条边缘
+    # 被多个域复用，于是主页资源时好时坏、加载错序（现场 22:06 池从 35 域被削到 14 域，
+    # github.com 与全部 user-content 域整行消失）。fast 的职责是「保住已有覆盖」，
+    # 不是「用这一刻的解析结果重新裁定谁配待在池里」。
+    if [ -z "$_hf_line" ]; then
+      _hf_old=$(awk -v d="$_hf_x" '$1 == d { sub(/^[^ ]* /, ""); print; exit }' "${STATE_DIR:-/data/adb/github-sni-bypass}/hint-all" 2>/dev/null)
+      # 旧行里可能混着镜像条目（mirror:站），这里只留 IP 候选
+      _hf_old=$(printf '%s\n' "$_hf_old" | tr ';' '\n' | grep -v '^mirror:' | grep -v '^$' | head -n "$_hf_cap" | tr '\n' ';')
+      _hf_line="$_hf_old"
+    fi
     [ -n "$_hf_line" ] || continue
     # 域名只能写一次、放在行首：旧写法把「域」拼在每条候选前面，一个域 4 条候选就写成
     # 「域 ip1;域 域ip2;…」，解析方按 `$1` 取域、其余当候选，第 2 条起全是废地址
@@ -888,6 +899,27 @@ hint_fast() {
   printf '%s\n' "$_hf_out"
 }
 
+# hint_mirror_fill → 对 RS_MIRROR 里的镜像域各探测一次，输出「域 mirror:站;」行。
+# 只用来给 fast 首份池补齐镜像行：首次安装、换镜像站后，旧池里没有 mirror 行可沿用，
+# 这 20 个域会整块缺席，头像/图片只能回落直连空壳。按 6 路并发把等待压在 2s 量级，
+# 不让「秒级首份池」退化成串行等 20 次探测。
+hint_mirror_fill() {
+  _hmf_f=${STATE_DIR:-/data/adb/github-sni-bypass}/.hmf.$$
+  : > "$_hmf_f" 2>/dev/null
+  _hmf_n=0
+  for _hmf_x in $(echo "${GHRP_DOMAINS:-}" | tr ',' ' '); do
+    hint_skip_mirror "$_hmf_x" || continue
+    ( hint_mirror_probe "$_hmf_x" >/dev/null 2>&1 \
+        && printf '%s mirror:%s;\n' "$_hmf_x" "$(hint_mirror_station "$_hmf_x")" >> "$_hmf_f" ) &
+    _hmf_n=$((_hmf_n + 1))
+    [ $((_hmf_n % 6)) -eq 0 ] && wait
+  done
+  wait
+  cat "$_hmf_f" 2>/dev/null
+  rm -f "$_hmf_f" 2>/dev/null
+}
+
+
 # hint_get → 优先读缓存；缺失/过期时先用 hint_fast 落一份系统 DNS 直出表，
 # 再把 hint_build（逐候选实测收敛）丢到后台覆盖同一份文件，启动不等它。
 hint_get() {
@@ -898,6 +930,16 @@ hint_get() {
   fi
   # 第一段：系统 DNS 直出，秒级可用。
   _hg_fast=$(hint_fast)
+  # 镜像域没有旧 mirror 行可沿用（首次安装 / 换了镜像站）时，这一份会整块缺 20 行静态域。
+  # 用并发探测补齐并按域合并（镜像行优先），代价是一次秒级等待，换回「首份池就完整」。
+  _hg_fill=$(hint_mirror_fill)
+  if [ -n "$_hg_fill" ] && [ -n "$_hg_fast" ]; then
+    _hg_fast=$(printf '%s\n%s\n' "$_hg_fast" "$_hg_fill" | awk -v doms="${GHRP_DOMAINS:-}" '
+      BEGIN { n = split(doms, a, ",") }
+      NF == 0 { next }
+      { k = $1; if ($2 ~ /^mirror:/) m[k] = $0; else o[k] = $0 }
+      END { for (i = 1; i <= n; i++) { k = a[i]; if (k in m) print m[k]; else if (k in o) print o[k] } }')
+  fi
   if [ -n "$_hg_fast" ]; then
     _hg_ft=$_hg_f.$$
     printf '%s\n' "$_hg_fast" > "$_hg_ft" 2>/dev/null && mv -f "$_hg_ft" "$_hg_f" 2>/dev/null
