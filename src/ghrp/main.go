@@ -1211,15 +1211,34 @@ func edgeFailTTL(err error) time.Duration {
 // 一轮就把候选面清空，主页与全部子页 502，且要等 10 分钟才解冻。
 // 传输层失败的正确处理是「换下一条继续试」——竞速本身就在做这件事，
 // 不需要额外给它记一笔十年账。
+// purityFail 只在「对端证书本身证明这条 IP 不是本域的 GitHub 边缘」时成立。
+//
+// 根因（v5.9.6）：旧实现见 certificate 字样就判纯，把两类完全不同的错误混成一种：
+// ① `x509: certificate is valid for X, not host`——对端真的不是本域边缘，该踢；
+// ② `x509: certificate signed by unknown authority`——是我们自己的根池问题；
+// ③ `remote error: tls: bad certificate`——是客户端/服务端 alert，属于传输层噪声。
+// ②③ 被判死时，一条握手噪声就能把该域候选面整轮清空，现象就是「开机一阵能上一阵不能」。
+// 纯净判据只有一个：SAN 是否覆盖当前域。握手时 ServerName 就是真实域名，
+// 所以不覆盖必然以 x509 的 SAN 措辞报出来，不需要另加一层探测。
 func purityFail(err error) bool {
 	if err == nil {
 		return false
 	}
 	s := err.Error()
-	if strings.Contains(s, "x509") || strings.Contains(s, "certificate") {
-		return true
+	if strings.Contains(s, "x509") {
+		for _, k := range []string{
+			"certificate is valid for",   // 只对别的域有效
+			"certificate is not valid for",
+			"cannot validate certificate for", // 不含该域
+			"not valid for any host",          // 完全不含域名
+		} {
+			if strings.Contains(s, k) {
+				return true
+			}
+		}
 	}
-	// 「状态码=NNN」这类协议级判定（如 GitHub 的 400 Bad Request 页）
+	// 「状态码=NNN」这类协议级判定（如 GitHub 的 400 Bad Request 页 / 返回 OK 的假边缘）：
+	// 对端应答本身不是 GitHub 的内容，属于硬证据。
 	return strings.Contains(s, "状态码") || strings.Contains(s, "协议级")
 }
 
