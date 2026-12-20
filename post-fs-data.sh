@@ -36,5 +36,15 @@ if [ -f "$MODDIR/lib/certack.sh" ]; then
   certack_apply || certack_log "登记未完成（不影响证书装配）"
 fi
 
+# 代理在 post-fs-data 就拉起来，跟面具一起起，不再等 late_start。
+#
+# 根因（v5.9.6）：service.sh 由 Magisk 在 late_start 阶段调用，实测 svc.start 已是开机
+# 后约 10s，加上脚本内准备，ghrp 监听要到开机 20s，浏览器一唤就只能吃 502。
+# 现在启动不再依赖联网：权威段在监听前从本机副本直装、ciadpi 只绑本地端口、
+# hosts 也已经在本次 post-fs-data 里写好，所以没有必须等系统的理由。
+# GHSNI_FAST=1 让 service.sh 跳过 boot_completed 等待；单实例保护保证之后
+# late_start 的正式调用只会让位，不会起第二份。
+( GHSNI_FAST=1 sh "$MODDIR/service.sh" >/dev/null 2>&1 & ) 2>/dev/null
+
 date +%s > "$RUN/pfd.end" 2>/dev/null
 exit 0
