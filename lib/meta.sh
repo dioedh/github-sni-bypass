@@ -143,9 +143,9 @@ meta_store() {
 # 它只能读 /data/local/tmp。这份是 ghrp 权威段的唯一可读来源。
 meta_sync_public() {
   [ -s "$META_RAW" ] || return 0
-  cp -f "$META_RAW" /data/local/tmp/ghsni-meta.json 2>/dev/null &&
-    chmod 644 /data/local/tmp/ghsni-meta.json 2>/dev/null
-  echo "${1:-meta}" > /data/local/tmp/ghsni-meta.src 2>/dev/null
+  cp -f "$META_RAW" /data/local/tmp/ghsni/meta.json 2>/dev/null &&
+    chmod 644 /data/local/tmp/ghsni/meta.json 2>/dev/null
+  echo "${1:-meta}" > /data/local/tmp/ghsni/meta.src 2>/dev/null
   return 0
 }
 

@@ -85,7 +85,7 @@ case "$1" in
     echo "  $REPO_URL/releases"
     exit 0 ;;
   clean|cache)
-    rm -f /data/adb/github-sni-bypass/probe
+    rm -f /data/local/tmp/ghsni/probe
     echo "已清空：探测缓存（代理与 iptables 规则不受影响）"
     exit 0 ;;
 esac
@@ -173,7 +173,7 @@ show_tbl() {
 }
 show_tbl "落地hosts"  /data/adb/github-sni-bypass/rs-hosts
 show_tbl "动态规则"    /data/adb/github-sni-bypass/dyn
-show_tbl "探测缓存"    /data/adb/github-sni-bypass/probe
+show_tbl "探测缓存"    /data/local/tmp/ghsni/probe
 show_tbl "MSS值"       /data/adb/github-sni-bypass/mss-val
 show_tbl "hint候选"    /data/adb/github-sni-bypass/hint-all
 show_tbl "v4网段"      /data/adb/github-sni-bypass/meta.cidrs

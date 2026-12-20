@@ -2,7 +2,7 @@
 # 哨兵：定时自检 GitHub 连通性
 #   v1.3  代理进程/iptables 规则丢失 → 重跑 service.sh
 #   v1.3.3 探测改成「下载 + 计时」，握手通了但被限速也算失败
-# 热快照 /data/local/tmp/ghsni-hint 的清理不放在这里：哨兵会重写这份文件、但 ghrp 同时在读，
+# 热快照 /data/local/tmp/ghsni/hint 的清理不放在这里：哨兵会重写这份文件、但 ghrp 同时在读，
 # 退出即删会把活实例的唯一热重载源抽掉（实测 ghrp 日志「热重载快照读取失败 … no such file」）。
 # 清理只放在「停」的两个入口：service.sh --stop 与 lib/ghrp.sh 的 ghrp_start（写前先删除旧副本）。
 # 绝对化：用相对路径启动（cd 到模块目录后 sh ./service.sh）时 "${0%/*}" 是 "."，
@@ -314,8 +314,8 @@ ghrp_health_guard() {
       (
         hint_refresh $hg_badlist $hg_asset_list
         # 热快照必须落在 /data/local/tmp：/data/adb 下 adb_data_file 标签，uid2000 的 ghrp 读不到
-        cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni-hint 2>/dev/null
-        chmod 0644 /data/local/tmp/ghsni-hint 2>/dev/null
+        cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni/hint 2>/dev/null
+        chmod 0644 /data/local/tmp/ghsni/hint 2>/dev/null
       ) >/dev/null 2>&1 &
     fi
     # 落地状态不在这里判：本函数的探针带 --resolve 钉回 127.0.0.1，hosts 没接管时它照样全通，
@@ -337,8 +337,8 @@ ghrp_health_guard() {
   log "上游连续 $hg_streak 轮陈旧：重建快照并原地热重载（不重启 ghrp）"
   hint_refresh
   # 快照热文件放 /data/local/tmp：/data/adb 下是 adb_data_file 标签，降权到 uid2000 的 ghrp 读不到（实测 EACCES）。
-  cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni-hint 2>/dev/null
-  chmod 0644 /data/local/tmp/ghsni-hint 2>/dev/null
+  cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni/hint 2>/dev/null
+  chmod 0644 /data/local/tmp/ghsni/hint 2>/dev/null
   _hg_carry=$(cat /data/adb/github-sni-bypass/hint.carry 2>/dev/null)
   [ -n "$_hg_carry" ] && log "本轮 $_hg_carry 个域本轮候选全灭，按域覆盖保持沿用上轮已验活条目"
   if [ -z "$(pidof ghrp)" ]; then
@@ -366,15 +366,15 @@ hint_periodic_guard() {
   case "$_hpg_last" in ''|*[!0-9]*) _hpg_last=0 ;; esac
   [ $((_hpg_now - _hpg_last)) -ge "$_hpg_every" ] || return 0
   # 单实例：上一轮全量还没跑完就不叠第二轮（锁目录由后台子 shell 收尾时删除）
-  _hpg_lk=/data/local/tmp/ghsni-hintfull.lk
+  _hpg_lk=/data/local/tmp/ghsni/hintfull.lk
   mkdir "$_hpg_lk" 2>/dev/null || return 0
   pr_set hint_last_full "$_hpg_now"
   log "候选池周期全量刷新（周期 ${_hpg_every}s）→ 后台执行"
   (
     hint_refresh
     # 热快照必须落在 /data/local/tmp：/data/adb 下 adb_data_file 标签，uid2000 的 ghrp 读不到
-    cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni-hint 2>/dev/null
-    chmod 0644 /data/local/tmp/ghsni-hint 2>/dev/null
+    cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni/hint 2>/dev/null
+    chmod 0644 /data/local/tmp/ghsni/hint 2>/dev/null
     _hpg_carry=$(cat /data/adb/github-sni-bypass/hint.carry 2>/dev/null)
     [ -n "$_hpg_carry" ] && log "周期刷新：$_hpg_carry 个域本轮候选全灭，按域覆盖沿用上轮已验活条目"
     log "候选池周期全量刷新完成"
@@ -597,8 +597,8 @@ while true; do
 done
 # 停机收尾：热快照只有 ghrp 在读。ghrp 已不在时才删，删的是孤儿文件；
 # 循环中途绝不删——哨兵每轮重写这份文件、ghrp 同时在读，中途删会让它拿不到热重载源
-# （实测日志：热重载快照读取失败 /data/local/tmp/ghsni-hint: no such file）。
+# （实测日志：热重载快照读取失败 /data/local/tmp/ghsni/hint: no such file）。
 if [ -z "$(pidof ghrp)" ]; then
-  rm -f /data/local/tmp/ghsni-hint 2>/dev/null
-  log "哨兵退出：ghrp 已不在，热快照 /data/local/tmp/ghsni-hint 已清除"
+  rm -f /data/local/tmp/ghsni/hint 2>/dev/null
+  log "哨兵退出：ghrp 已不在，热快照 /data/local/tmp/ghsni/hint 已清除"
 fi

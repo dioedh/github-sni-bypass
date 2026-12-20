@@ -64,8 +64,12 @@ type cacheMeta struct {
 	TTL    int64       `json:"ttl"`
 }
 
-// cacheDir 让缓存目录跟着 scanstate 走：两者同属「跨重启保留的本机状态」，
-// scanstate 在哪，缓存就放在它旁边的 ghsni.cache。
+// cacheDir 让缓存目录跟着 scanstate 走：两者同属「跨重启保留的本机状态」。
+//
+// 所有落盘状态统一收在同一个根目录 <根>/ghsni/ 下，但每类仍然各自独立成文件/子目录
+// （http/ 资源、meta.json 权威段、scan 扫描结果、edgefail 坏边缘、hint 候选快照、
+// ciadpi.params 分片参数、probe 探测），不许混写进同一个文件——
+// 混在一个文件里，任何一类的清理或格式变化都会连带毁掉其余几类。
 func (p *proxy) cacheDir() string {
 	if p.cacheRoot != "" {
 		return p.cacheRoot
@@ -74,7 +78,8 @@ func (p *proxy) cacheDir() string {
 	if p.scanPath != "" {
 		d = filepath.Dir(p.scanPath)
 	}
-	p.cacheRoot = filepath.Join(d, "ghsni.cache")
+	// scanPath 现在就在 <根>/ghsni/scan，所以根的父目录再拼 ghsni/http。
+	p.cacheRoot = filepath.Join(d, "http")
 	return p.cacheRoot
 }
 

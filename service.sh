@@ -34,6 +34,23 @@ type state_gc >/dev/null 2>&1 && state_gc
 type rl_gc >/dev/null 2>&1 && rl_gc
 type neg_gc >/dev/null 2>&1 && neg_gc
 type sysdns_gc >/dev/null 2>&1 && sysdns_gc
+
+# ---- 缓存根（唯一一处）----
+# 所有跨重启状态都收在这一个目录下，但每一类各自独立成文件/子目录，互不混写：
+#   http/          资源缓存（页面 JS/CSS，之前那份 ghsni.cache）
+#   meta.json      官方权威网段副本      meta.src 它的来源标记
+#   scan           扫描结果（域 IP 耗时 时间戳）
+#   edgefail       坏边缘表（host ip 时间 存活期）
+#   hint           候选池热快照
+#   ciadpi.params  ciadpi 每条 IP 试出来的分片参数
+#   probe          探测缓存
+# 混成一个文件会出问题：任何一类的清理、格式变更都会连带毁掉其余几类。
+GHSNI_ROOT=${GHSNI_ROOT:-/data/local/tmp/ghsni}
+mkdir -p "$GHSNI_ROOT" 2>/dev/null
+# ghrp 以 uid 2000 跑，要能在这个根下建 http/ 并写 scan/edgefail/hint/probe。
+# 用「属主给 2000 + 0770」满足它，不给 others 写位。
+chown 2000:2000 "$GHSNI_ROOT" 2>/dev/null
+chmod 0770 "$GHSNI_ROOT" 2>/dev/null
 ARGS_BASE=${ARGS_BASE:-"-E -i 127.0.0.1"}
 # 出站切法唯一真源在 config.conf 的 ST_CIADPI_EXTRA：
 #   -r 1+s:4  TLS record 在 SNI 处切断并分 4 段重发（常规分片）
@@ -44,7 +61,11 @@ ARGS=${ARGS:-"$ARGS_BASE -p $CIPORT ${ST_CIADPI_EXTRA:--r 1+s:4 -o 1+s:1}"}
 # 握手参数自适应。ciadpi 自带 -A：检测到 reset / redirect / ssl_err 时就地换分片
 # 参数（-s / -f / -o 之类轮着试），-u 把试出来的参数按 IP 缓存住，避免每次都重试。
 if [ "${ST_ARG_AUTO:-0}" = "1" ]; then
-  ARGS="$ARGS -A ${ST_ARG_AUTO_SPEC:-t,r,s,n} -L ${ST_ARG_AUTO_MODE:-2} -T ${ST_ARG_AUTO_T:-5} -u ${ST_ARG_AUTO_CACHE:-3600}"
+  # -y 把每条 IP 试出来的分片参数落到文件里。
+  # 根因（v5.9.6）：不给 -y 时这份缓存只在内存里，ciadpi 每次启动都是空的，
+  # 开机后头两枪就必然撞在「这条 IP 还没试过参数、静默丢包等超时」上（实测 6.4s 后 502）。
+  # /data/local/tmp 跨重启保留，等于让参数缓存和我们自己的资源缓存一样活过重启。
+  ARGS="$ARGS -A ${ST_ARG_AUTO_SPEC:-t,r,s,n} -L ${ST_ARG_AUTO_MODE:-2} -T ${ST_ARG_AUTO_T:-5} -u ${ST_ARG_AUTO_CACHE:-604800} -y ${GHSNI_ROOT:-/data/local/tmp/ghsni}/ciadpi.params"
 fi
 
 # ---- 系统证书库：选主之前先装配 ----
@@ -114,10 +135,15 @@ if [ "${1:-}" = "--stop" ]; then
     esac
   done
   for _p in $(pidof ghrp 2>/dev/null); do kill -9 "$_p" 2>/dev/null; done
+  # ciadpi 用 TERM：它只在正常退出时把 -y 参数缓存写盘（见文件下部「停掉旧实例」）。
+  # 这里清的是上次会话残留的实例，同样不能把参数缓存打掉。
+  for _p in $(pidof ciadpi 2>/dev/null); do kill -TERM "$_p" 2>/dev/null; done
+  _i=0
+  while [ $_i -lt 15 ] && [ -n "$(pidof ciadpi 2>/dev/null)" ]; do sleep 0.2; _i=$((_i+1)); done
   for _p in $(pidof ciadpi 2>/dev/null); do kill -9 "$_p" 2>/dev/null; done
   # 停机即清热文件：/data/local/tmp 是 shell_data_file，残留下来任何应用都能读到这份上游快照。
   # 清理放在停机入口，而不是等卸载，是为了「停了就不该留」——卸载也会走这里一次。
-  rm -f /data/local/tmp/ghsni-hint 2>/dev/null
+  rm -f /data/local/tmp/ghsni/hint 2>/dev/null
   # 停机要连单实例锁一起收：锁留给下一个实例当残锁处理会多一次清理往返
   rm -f "$RUNDIR/svc.lock/owner" 2>/dev/null
   rmdir "$RUNDIR/svc.lock" 2>/dev/null
@@ -221,20 +247,27 @@ if [ -z "$GHSNI_FAST" ]; then
   # v1.4.7：清掉重启前的探测缓存/冷却。以前开机首轮 tick 会「复用 X 秒前的结论」，
   # 把最该验的那一次跳过（实测重启后 5 分钟还在用重启前的结论）
   if [ "$(cut -d. -f1 /proc/uptime 2>/dev/null)" -lt 300 ] 2>/dev/null; then
-    rm -f /data/adb/github-sni-bypass/probe
+    rm -f /data/local/tmp/ghsni/probe
     log "已清掉重启前的探测缓存"
   fi
 fi
 
 # 停掉旧实例
+#
+# 必须优雅停：ciadpi 的 -y 参数缓存只在正常退出时才写盘（实测 SIGTERM 后
+# /data/local/tmp/ghsni/ciadpi.params 立刻出现 750 字节、按 IP 一条；kill -9 则什么都不留）。
+# 旧实现一律 kill -9，等于每次重启都把「哪条 IP 用哪套分片参数」全丢掉，
+# 开机后头几枪又得逐条现场试参（静默丢包等超时），就是那两次 502。
+# 顺序：TERM → 等最多 3s → 仍在才 KILL。
 if [ -f "$PIDFILE" ]; then
-  kill -9 "$(cat "$PIDFILE")" 2>/dev/null
+  _op=$(cat "$PIDFILE" 2>/dev/null)
+  [ -n "$_op" ] && kill -TERM "$_op" 2>/dev/null
   rm -f "$PIDFILE"
 fi
-for p in $(pidof ciadpi); do kill -9 "$p" 2>/dev/null; done
-# v3.0.6：等旧实例真正退出再起新的，最多 3s；kill -9 后通常 0.2s 内就没了
+for p in $(pidof ciadpi); do kill -TERM "$p" 2>/dev/null; done
 _i=0
 while [ $_i -lt 15 ] && [ -n "$(pidof ciadpi)" ]; do sleep 0.2; _i=$((_i+1)); done
+for p in $(pidof ciadpi); do kill -9 "$p" 2>/dev/null; done
 
 # 启动透明代理
 rm -f "${STATE_DIR:-/data/adb/github-sni-bypass}"/pb.* 2>/dev/null || true

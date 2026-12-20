@@ -35,11 +35,11 @@ _wu_bad=""
 _wu_list=$(printf '%s' "${GHRP_DOMAINS}" | tr ',' ' ')
 [ -n "$_wu_list" ] || { log "预热跳过：config.conf 的 GHRP_DOMAINS 为空"; exit 0; }
 
-# 落盘快照复用（v5.9.1）：ghrp 每次建连都会把「域 → 好 IP」写进 /data/local/tmp/ghsni-hint。
+# 落盘快照复用（v5.9.1）：ghrp 每次建连都会把「域 → 好 IP」写进 /data/local/tmp/ghsni/hint。
 # 上一轮留下的快照只要新鲜且覆盖面够，开机/热重启就该直接接管，不该再联网重扫一遍——
 # 重扫是逐域 GET 全正文（github.com 首页 533KB × 35 域 ≈ 15MB/次），在蜂窝上是纯浪费。
 # 只有「首次安装（无快照）」「快照过期」「快照缺域」三种情况才真去建池。
-HINT=/data/local/tmp/ghsni-hint
+HINT=/data/local/tmp/ghsni/hint
 HINT_TTL=${ST_HINT_TTL:-86400}
 _wu_need=$(printf '%s\n' $_wu_list | grep -c .)
 if [ -f "$HINT" ] && [ "$_wu_need" -gt 0 ]; then

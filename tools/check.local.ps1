@@ -998,17 +998,21 @@ if ($g25 -match 'flag\.String\("edgefail"' -and $g25 -match 'func \(p \*proxy\) 
     Add-Result 'FAIL' 'ghrp 缺少坏边缘落盘（-edgefail / loadEdgeFail / saveEdgeFail），重启后又要重踩同一批坏 IP'
 }
 $s25 = [IO.File]::ReadAllText((Join-Path $Root 'lib\ghrp.sh'), [Text.Encoding]::UTF8)
-if ($s25 -match '-edgefail\s+"?\$_gp_edge' -and $s25 -match '_gp_edge=/data/local/tmp/ghsni\.edgefail') {
-    Add-Result 'OK' 'ghrp_start 传入坏边缘表落盘路径（且避开 state.sh 的 ghsni- 迁移通配）'
+# 本轮起所有落盘状态收进统一缓存根 /data/local/tmp/ghsni/（每类各自独立成文件），
+# 所以路径从 ghsni.edgefail 变成 ghsni/edgefail。判据本身不变：
+#   ① ghrp_start 真的把 -edgefail 传进去；② 路径不落在 ghsni-* 那条旧布局迁移通配里。
+if ($s25 -match '-edgefail\s+"?\$_gp_edge' -and $s25 -match '_gp_edge=/data/local/tmp/ghsni/edgefail' -and $s25 -notmatch '_gp_edge=/data/local/tmp/ghsni-') {
+    Add-Result 'OK' 'ghrp_start 传入坏边缘表落盘路径（且在缓存根内、不踩 state.sh 的 ghsni- 迁移通配）'
 } else {
     Add-Result 'FAIL' 'ghrp_start 没有传 -edgefail，或路径踩了 state.sh 的 ghsni-* 迁移通配（会被搬走）'
 }
 $u25 = [IO.File]::ReadAllText((Join-Path $Root 'uninstall.sh'), [Text.Encoding]::UTF8)
 $c25 = [IO.File]::ReadAllText((Join-Path $Root 'clean.sh'), [Text.Encoding]::UTF8)
-if ($u25 -match 'ghsni\.edgefail' -and $c25 -match 'ghsni\.edgefail') {
-    Add-Result 'OK' '卸载与清理都会带走坏边缘表文件（不留死文件）'
+# 清理粒度跟着布局走：整根删掉，天然覆盖 edgefail/scan/hint/meta/http/ciadpi.params 全部
+if ($u25 -match 'rm -rf [^\r\n]*/data/local/tmp/ghsni(\s|$)' -and $c25 -match 'rm -rf [^\r\n]*/data/local/tmp/ghsni(\s|$)') {
+    Add-Result 'OK' '卸载与清理都会带走整个缓存根（不留任何落盘死文件）'
 } else {
-    Add-Result 'FAIL' 'uninstall.sh / clean.sh 没清理 ghsni.edgefail，会在设备上留死文件'
+    Add-Result 'FAIL' 'uninstall.sh / clean.sh 没有清理缓存根 /data/local/tmp/ghsni，会在设备上留死文件'
 }
 
 # 26) 建连失败的候选只有在「父请求还活着」时才许进坏边缘表（缺陷 #142，v5.2.3 修复）：

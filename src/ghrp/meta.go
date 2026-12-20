@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,10 +34,10 @@ const (
 	// shell 侧 lib/meta.sh 用 curl（系统 CA，已验证 200）拉官方 /meta 原体落盘；
 	// ghrp 自己走 Go 的 TLS 根池时对 GitHub/gitee 证书都报 unknown authority（实测），
 	// 所以权威段优先读 shell 的官方原体，只有它过期才自行回源，回源也失败才用旧副本。
-	metaSharedPath  = "/data/local/tmp/ghsni-meta.json"
-	metaSharedSrc   = "/data/local/tmp/ghsni-meta.src"
-	metaCachePath   = "/data/local/tmp/ghsni-meta.json"
-	metaCacheSrc    = "/data/local/tmp/ghsni-meta.src"
+	metaSharedPath  = "/data/local/tmp/ghsni/meta.json"
+	metaSharedSrc   = "/data/local/tmp/ghsni/meta.src"
+	metaCachePath   = "/data/local/tmp/ghsni/meta.json"
+	metaCacheSrc    = "/data/local/tmp/ghsni/meta.src"
 	metaRefresh     = 12 * time.Hour
 	metaFetchTo     = 10 * time.Second
 	// metaCandCap 单域由 meta 段生成的候选上限（v4+v6 合计）。
@@ -316,6 +317,7 @@ func (p *proxy) ensureMeta(ctx context.Context) {
 			body = b
 			src = s
 			log.Printf("[meta] %s 拉取成功：%d bytes", s, len(b))
+			_ = os.MkdirAll(filepath.Dir(metaCachePath), 0o777)
 			_ = os.WriteFile(metaCachePath, b, 0o600)
 			_ = os.WriteFile(metaCacheSrc, []byte(s), 0o600)
 		} else {
