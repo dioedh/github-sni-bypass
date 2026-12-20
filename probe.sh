@@ -224,37 +224,12 @@ ipt_uid0_ensure() { # 0=链序正确 1=已纠正 2=无需处理（没有本模�
   return 1
 }
 
-# 外模块跳转降位：别的模块会往 nat OUTPUT 头部插一条「-j 自己的链」，把所有出站 TCP 先交给它。
-# 实测 autoegress 的 AE_OUT 就插在 OUTPUT 第 1 行，末尾 -p tcp -j REDIRECT --to-ports 7892，
-# 于是本模块几十条 443 REDIRECT 永远轮不到执行，用户侧表现是「模块在跑、规则条数也对，
-# 但每个域都 1ms 内 000」——比规则全无更迷惑：验收只看条数，条数一直是满的。
-# 处理只动链序：把不属于本模块的「-j <链>」整条跳到链尾。别的链内容一个字不改。
-ipt_foreign_demote() {
-  # 节流：外部模块每轮都会把我们挤下去，抢一次它能立刻再挤回来。实测 3 小时 144 次删插，
-  # 纯 xtables 空转并把日志刷满，而功能上不抢也能通（反代出站在它链里有常备规则、
-  # 主站走 hosts）。默认 300s 内只抢一次；要立刻抢可以 ST_DEMOTE_GAP=0。
-  _fd_gap=${ST_DEMOTE_GAP:-300}
-  _fd_ts=${STATE_DIR:-/data/adb/github-sni-bypass}/.demote.ts
-  _fd_now=$(date +%s)
-  _fd_prev=$(cat "$_fd_ts" 2>/dev/null)
-  case "$_fd_prev" in ''|*[!0-9]*) _fd_prev=0 ;; esac
-  if [ $((_fd_now - _fd_prev)) -lt "$_fd_gap" ] 2>/dev/null; then
-    return 3
-  fi
-  _fd=0
-  iptables -w 2 -t nat -S OUTPUT 2>/dev/null | grep -E '^-A OUTPUT -j [A-Za-z0-9_]+$' | while read -r _fl; do
-    _fc=$(printf '%s\n' "$_fl" | awk '{print $4}')
-    case "$_fc" in ghsni*|GHSNI*) continue ;; esac
-    set -- $_fl
-    shift
-    iptables -w 2 -t nat -D "$@" 2>/dev/null || continue
-    iptables -w 2 -t nat -A "$@" 2>/dev/null && _fd=$((_fd + 1))
-  done
-  echo "$_fd_now" > "$_fd_ts" 2>/dev/null
-  return 0
-}
-
-# 链序总校验：uid0 例外在任何 REDIRECT 之前 + 没有任何外模块跳转压在本模块规则之上。
+# 链序总校验：uid0 例外在任何 REDIRECT 之前 + 报出是否有外模块跳转压在本模块规则之上。
+#
+# 旧实现里这里还调 ipt_foreign_demote：把别人的「-A OUTPUT -j <别人的链>」整条 -D 再 -A
+# 挪到链尾，用来抢回执行顺序。那是移动别的模块建的 iptables 条目，§31 明令禁止；
+# 而且实测对方每轮都会再插回来（3 小时 144 次删插，纯 xtables 空转、日志刷满），
+# 功能上不抢也能通。现在只读不写：别人的规则一个字节不动，压在上面就如实报出来。
 ipt_order_guard() {
   ipt_uid0_ensure >/dev/null 2>&1
   _first=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '$2=="REDIRECT"{print $1; exit}')
@@ -262,7 +237,5 @@ ipt_order_guard() {
   _jump=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null \
     | awk -v lim="$_first" '$1 < lim && $3 != "REDIRECT" && $3 != "RETURN" && $3 != "ACCEPT" && $3 != "" {print $1; exit}')
   [ -z "$_jump" ] && return 0
-  ipt_foreign_demote
-  [ $? = 3 ] && return 0
   return 1
 }

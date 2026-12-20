@@ -167,11 +167,16 @@ prio_guard() {
     # v3.0.5：改为调用公共实现（清光再插一条，带锁），不再自带一份删不掉的旧规格。
     ipt_uid0_sync && log "优先级：uid 0 例外已重建为带 DNS(53) 放行的版本（原 ${_un:-0} 条）"
   fi
-  _r443=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -m1 -- '--dport 443')
-  # 外模块整条跳转压在链首时，443 规则条数一切正常、顺序却是死的：每轮都要把它降下去。
+  # 判据只认「接管规则」。本模块自己那条出站进 ciadpi 的
+  # `-m owner --uid-owner 2000 -p tcp --dport 443 -j REDIRECT --to-ports 1081`
+  # 目的端口也是 443，直接用 grep -m1 取链里第一条 443 会把它当「别人的 443」，
+  # 于是每轮都判「被插队」→ 把全部接管规则删了重插（实测半小时 23 次，白抢
+  # xtables 锁、日志刷满，重建窗口里规则短暂缺失）。先排除自家这条再取首条。
+  _r443=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -v -- '--uid-owner 2000' | head -n 1)
+  # 外模块整条跳转压在本模块 REDIRECT 之上时只报，不去挪别人的规则（§31）。
   ipt_order_guard
   case "$?" in
-    1) log "优先级：外部跳转压在本模块规则之上，已降到链尾" ;;
+    1) log "优先级：有外部跳转压在本模块规则之上（不动别人的规则，只报）" ;;
   esac
   [ -z "$_r443" ] && return 0
   case "$_r443" in

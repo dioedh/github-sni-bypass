@@ -247,9 +247,8 @@ ghrp_start
 _t_ru=$(_svc_now)
 ipt_uid0_sync \
   || log "WARN uid 0 例外规则同步失败（iptables 权限或表被锁定）"
-# 链序收口：外模块（实测 autoegress 的 AE_OUT）会把整条跳转插到 OUTPUT 链首，
-# 本模块的 443 REDIRECT 就永远轮不到。这里把外部跳转降到最后，只改顺序。
-ipt_foreign_demote && log "链序：外部跳转已降到本模块规则之后"
+# 外模块跳转压在我们规则之上时只报，不去挪别人的规则（§31）：移动别人的 iptables 条目
+# 属于干扰别的模块，而且实测对方每轮都会再插回来，挪了也只是空转。
 
 if type cover_rules_sync >/dev/null 2>&1; then
   cover_rules_sync force
