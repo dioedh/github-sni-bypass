@@ -160,6 +160,11 @@ type proxy struct {
 	// 内存表随进程一起消失，同一批坏 IP 立刻又被选中：实测 20.205.243.168 一个 IP
 	// 被降级 16 次、20.247.166.65 10 次，跨了十几次重启。落盘后重启不再清记忆。
 	edgePath string
+	// scanPath 是扫描结果的落盘文件。它与 edgePath 是一对：
+	// edgePath 记「哪条 (域,IP) 被降级」，scanPath 记「哪条 (域,IP) 实测通过」。
+	// 少了它，进程一重启扫描表就是空的，scanAllLoop 只能全量重扫，把用户开机后
+	// 的几十秒链路全部占满——这正是「每次重启都要挂很久」的根因。
+	scanPath string
 	// edgeWrites 记录落盘追加次数，每 64 次做一次整体裁剪，避免文件无限增长。
 	edgeWrites int
 	// 出站 Transport 按域分开建，重放时只作废该域的空闲连接。
@@ -373,6 +378,7 @@ func main() {
 	fsocks := flag.String("socks", "", "出站走本地 SOCKS5（如 ciadpi 127.0.0.1:1081）")
 	fdirect := flag.String("direct", "", "直连域名（后缀匹配）：这些域先直连，失败再走 SOCKS")
 	edgeFail := flag.String("edgefail", "", "坏边缘表的落盘文件（留空则只在内存；降权进程写不进 /data/adb，故落在 /data/local/tmp）")
+	scanState := flag.String("scanstate", "", "扫描结果的落盘文件（留空则只在内存）。重启是重启、不是换网，上一轮验过的名单必须读回来，不能每次开机都全量重扫")
 	domains := flag.String("domains", "", "受管域名清单（逗号分隔），真源是 config.conf 的 GHRP_DOMAINS")
 	utcOffset := flag.Int("utcoffset", -1, "日志时间的本地时区偏移（秒，东八区=28800）；-1 表示沿用 time.Local")
 	flag.Parse()
@@ -442,7 +448,7 @@ func main() {
 	}
 	log.SetFlags(log.LstdFlags)
 
-	p := &proxy{allowed: splitList(*allow), seed: splitList(*seed), direct: splitList(*fdirect), cliHint: parseHint(*hint), mirrorOK: parseMirrorHint(*hint), hintPath: strings.TrimSpace(*hintFile), edgePath: strings.TrimSpace(*edgeFail),
+	p := &proxy{allowed: splitList(*allow), seed: splitList(*seed), direct: splitList(*fdirect), cliHint: parseHint(*hint), mirrorOK: parseMirrorHint(*hint), hintPath: strings.TrimSpace(*hintFile), edgePath: strings.TrimSpace(*edgeFail), scanPath: strings.TrimSpace(*scanState),
 		certs: map[string]*tls.Certificate{}, resCache: map[string]resEntry{}, pref: map[string]string{}, edges: map[string]*edgeState{}, verified: map[string]time.Time{}}
 	// 扫描层要在降权之前建好（补扫时读状态目录是 root 权限），但扫描本身在后台线程跑。
 	p.scan = newScanIndex()
@@ -489,6 +495,10 @@ func main() {
 	// 载入后统一把落盘文件放开到可写，否则降权到 uid 2000 之后 append 会 EACCES，
 	// 落盘就变成「只读一次、之后永不更新」的空架。
 	p.loadEdgeFail()
+	// 扫描结果也在降权之前读回：重启只是重启，上一轮验过的 (域,IP) 名单必须还在，
+	// 读回来之后 scanAllLoop 会跳过这些域，不再把开机后的几十秒链路拿去全量重扫。
+	// 只有「第一次装模块」（盘上没有文件）才走全量扫描，这正是应有的口径。
+	p.loadScanState()
 	// 冷启时不载入就等于把整个大段候选面归零。
 	// 监听必须在降权之前：443 是特权端口，降到 uid 2000 后再 bind 会 EPERM。
 	// 现役进程实测口径就是「root 先绑 443，再降权，然后 CapEff=0 只做转发」。

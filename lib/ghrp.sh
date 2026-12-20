@@ -75,6 +75,11 @@ ghrp_start() {
   # /data/local/tmp/ghsni-* 整个搬走或删掉，带这个前缀的表活不过一次启动。
   # ghsni.edgefail 不匹配那条通配，能跨启停活下来（这是它存在的全部意义）。
   _gp_edge=/data/local/tmp/ghsni.edgefail
+  # 扫描结果的落盘位置，与 edgefail 同目录同命名口径（同样避开 ghsni- 通配，
+  # 否则 state.sh 的旧布局迁移会把这个文件删掉，重启就又变回全量扫描）。
+  # 它存的是上一轮「实测通」的 (域,IP)。重启时读回来，scanAll 就不再重扫，
+  # 用户开机后那几十秒不必再等一轮全量扫描。
+  _gp_scan=/data/local/tmp/ghsni.scan
   # 先清旧副本再写：上一轮被杀时留下的快照不该继续被任何人读到（shell_data_file 对其他应用可读）。
   rm -f "$_gp_live" 2>/dev/null
   cp -f /data/adb/github-sni-bypass/hint-all "$_gp_live" 2>/dev/null
@@ -102,6 +107,7 @@ ghrp_start() {
     -hint "$_gp_hint" \
     -hintfile "$_gp_live" \
     -edgefail "$_gp_edge" \
+    -scanstate "$_gp_scan" \
     -seed "$_gp_seed" \
     </dev/null >/dev/null 2>&1 &
   _i=0

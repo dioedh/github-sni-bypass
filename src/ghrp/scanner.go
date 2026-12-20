@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"log"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +41,10 @@ const (
 	scanPara         = 16              // 并发上限（对应 ConcurrentMiddleware）
 	scanKeepPerHost  = 4               // 每域最多留 4 条可用边缘
 	scanCandPerHost  = 16               // 每域每轮最多试 16 条候选（v6 单点在前，够覆盖活位，又不把后台拖成十几分钟）
+	// scanStateTTL 是落盘扫描结果的有效期。重启不等于换网，名单必须直接复用；
+	// 只有超过这个时长的旧结论才扔掉重扫。24 小时足够跨过任何一次手机重启，
+	// 且 scanResults 每分钟都会复扫已可用集合，实测数据会不断刷新这个时间戳。
+	scanStateTTL = 24 * time.Hour
 )
 
 // scanCtx 对应 GithubContext：可用性是 (域, IP) 二元组的属性，不是 IP 的属性。
@@ -67,6 +72,99 @@ func newScanIndex() *scanIndex {
 }
 
 func scanKey(domain, ip string) string { return domain + "|" + ip }
+
+// loadScanState 把上一轮落盘的「实测通过」名单读回扫描表。
+//
+// 口径：重启是重启，不是换网。用户重启手机，链路、运营商、基站都没变，
+// 上一轮验过的边缘照样可用，没有任何理由把它扔掉再花几十秒全量重扫。
+// 只有盘上没有文件（第一次装模块）才是真的冷启动。
+//
+// 过期条目（超过 scanStateTTL）直接丢弃，交回 scanAll 重扫；
+// 单条失败不需要在这里处理——请求侧撞到死 IP 会降级并换边，
+// scanResults 每分钟复扫已可用集合，坏条目会自然被新结论覆盖。
+func (p *proxy) loadScanState() {
+	if p.scanPath == "" {
+		return
+	}
+	b, err := os.ReadFile(p.scanPath)
+	if err != nil {
+		log.Printf("[scan] 无历史扫描结果（首次装模块或已被清除），本轮走全量扫描")
+		return
+	}
+	now := time.Now()
+	n, drop := 0, 0
+	for _, ln := range strings.Split(string(b), "\n") {
+		fs := strings.Fields(ln)
+		if len(fs) < 4 {
+			continue
+		}
+		ms, e1 := strconv.ParseInt(fs[2], 10, 64)
+		ts, e2 := strconv.ParseInt(fs[3], 10, 64)
+		if e1 != nil || e2 != nil {
+			continue
+		}
+		at := time.Unix(ts, 0)
+		if now.Sub(at) > scanStateTTL {
+			drop++
+			continue
+		}
+		d := strings.ToLower(fs[0])
+		ip := fs[1]
+		p.scan.set[scanKey(d, ip)] = &scanCtx{domain: d, ip: ip, avail: true, elaps: time.Duration(ms) * time.Millisecond}
+		p.scan.rememberGood(d, ip)
+		if p.scan.done[d].Before(at) {
+			p.scan.done[d] = at
+		}
+		n++
+	}
+	log.Printf("[scan] 载入上一轮扫描结果 %d 条 / %d 域（过期丢弃 %d 条）", n, len(p.scan.done), drop)
+}
+
+// saveScanState 把当前「实测通过」的 (域,IP) 连同耗时与最近扫完时刻整体落盘。
+// 写临时文件再 rename，避免掉电/被 kill 时留下半个文件把下次启动读崩。
+func (p *proxy) saveScanState() {
+	if p.scanPath == "" {
+		return
+	}
+	p.scan.mu.Lock()
+	var b strings.Builder
+	for _, c := range p.scan.set {
+		if !c.avail {
+			continue
+		}
+		at := p.scan.done[c.domain]
+		if at.IsZero() {
+			at = time.Now()
+		}
+		fmt.Fprintf(&b, "%s %s %d %d\n", c.domain, c.ip, c.elaps.Milliseconds(), at.Unix())
+	}
+	p.scan.mu.Unlock()
+	if b.Len() == 0 {
+		return
+	}
+	tmp := p.scanPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o666); err != nil {
+		return
+	}
+	_ = os.Chmod(tmp, 0o666)
+	if err := os.Rename(tmp, p.scanPath); err != nil {
+		return
+	}
+	_ = os.Chmod(p.scanPath, 0o666)
+}
+
+// scanFresh 判断某域是否已有「足够新」的实测结论，有就跳过本轮全量扫描。
+// 这是「重启不再扫几十秒」的执行点：loadScanState 把名单填进来之后，
+// scanAll 逐域问一遍，全都有新鲜数据就一条都不扫。
+func (p *proxy) scanFresh(host string) bool {
+	p.scan.mu.Lock()
+	defer p.scan.mu.Unlock()
+	t, ok := p.scan.done[host]
+	if !ok || time.Since(t) > scanStateTTL {
+		return false
+	}
+	return len(p.scan.last[host]) > 0
+}
 
 // addOrUpdate 对应 GithubContextCollection.AddOrUpdate：已有条目只更新耗时与可用性。
 func (s *scanIndex) addOrUpdate(c *scanCtx) {
@@ -438,7 +536,14 @@ func (p *proxy) scanAll(ctx context.Context, hosts []string) {
 	// 「现场铺全族」多留了一段尾巴。
 	sem := make(chan struct{}, scanPara)
 	var wg sync.WaitGroup
+	skipped := 0 // 只在主循环里累加，不进 goroutine，无竞态
 	for _, h := range hosts {
+		// 已有上一轮实测结论就直接沿用：重启不重扫，这是本函数的唯一例外，
+		// 也是「开机不再挂几十秒」的关键。名单过期（scanStateTTL）或为空才扫。
+		if p.scanFresh(h) {
+			skipped++
+			continue
+		}
 		wg.Add(1)
 		go func(h string) {
 			defer wg.Done()
@@ -486,7 +591,12 @@ func (p *proxy) scanAll(ctx context.Context, hosts []string) {
 		}(h)
 	}
 	wg.Wait()
-	log.Printf("[scan] 全量扫描完成：%d 域", len(hosts))
+	if skipped > 0 {
+		log.Printf("[scan] 全量扫描完成：%d 域（另有 %d 域沿用上一轮结果，未重扫）", len(hosts)-skipped, skipped)
+	} else {
+		log.Printf("[scan] 全量扫描完成：%d 域", len(hosts))
+	}
+	p.saveScanState()
 }
 
 // scanOrder 照 FastGithub `IPRange.From(...).OrderBy(item => item.Size)` 的口径：
@@ -534,6 +644,9 @@ func (p *proxy) scanResults(ctx context.Context) {
 		}(c)
 	}
 	wg.Wait()
+	// 复扫结论也要落盘：这批就是「下一轮重启直接沿用的名单」。
+	// 不存的话，重启后读到的是上一次 save 的旧结论，新鲜度白白流失。
+	p.saveScanState()
 }
 
 // kickScan 在某域可用集全空时唤醒一次后台补扫（不阻塞请求，对应 FastGithub 的
@@ -566,6 +679,9 @@ func (p *proxy) kickScan(host string) {
 		wg.Wait()
 		p.scan.prune(host)
 		p.scan.markDone(host)
+		p.saveScanState()
+		// 补扫是「现场救急」写出的新结论，必须立刻落盘：
+		// 否则紧接着的一次重启又会丢掉刚验活的边缘，重新回到全量扫描。
 		log.Printf("[scan] 补扫完成：%s", host)
 	}()
 }
