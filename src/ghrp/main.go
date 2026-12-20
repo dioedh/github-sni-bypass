@@ -603,7 +603,10 @@ func main() {
 		go p.watchHint(p.hintPath, 20*time.Second)
 	}
 	// 链路切换（WiFi↔蜂窝）：旧的选路记忆一律作废，见 watchLink 注释。
-	go p.watchLink(scanDoms, 2*time.Second)
+	// 链路切换的检测间隔：原来是 2s，等于切网后最多 2 秒仍在用旧网的选路记忆。
+	// 2026-12-21 01:42 互切实测：切到蜂窝首枪 1.22s、切回 WiFi 有一枪顶到 5.0s（-m 5 打满），
+	// 期间全是 200 但明显卡顿。linkSig 只读内核网卡表（不 spawn 进程），500ms 一次成本可忽略。
+	go p.watchLink(scanDoms, 500*time.Millisecond)
 	// TLSConfig 这里不参与握手（握手在 handleConn 里用逐 SNI 的叶子证书自己做），
 	// 它的唯一作用是让 http.Server.Serve 注册内置 HTTP/2：Go 的 setupHTTP2_Serve 只在
 	// 「TLSConfig 非空且 NextProtos 含 h2」时才挂上 h2 handler；挂上之后，ALPN 协商到 h2 的连接
