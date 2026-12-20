@@ -664,9 +664,22 @@ hint_build() {
         }
         END { for (i = 0; i < n; i++) print out[i] }')
     _hb_sel=$_hb_best
-    # 主池只收本轮整轮通过的候选：本轮通过几条就给几条，不把「证书过但响应/耗时不过」
-    # 的次优地址补进主序列。ghrp 上游是启动时的内存快照、运行期不重读磁盘，单条一抖
-    # 整域 502 的缺口由哨兵 ghrp_health_guard 周期巡检、连续陈旧后重建池喂新快照补上。
+    # 候选不因「本轮探针没过」被剔除，只按实测排序垫后（v5.8.6 返工第三段）。
+    # 根因（2026-12-20 纯蜂窝现场）：本层原口径是「只收本轮双枪都过的候选」，
+    # 而蜂窝到 Fastly 的丢包 30%–80%，双枪口径下 githubassets 整域只留下 1 条
+    # （日志 `上游 github.githubassets.com 全部候选失败（1 个）` 连刷十几行），
+    # 于是所有静态资源挤在那一条劣化 v6 上，128KB 正文传 20s、页面一直转圈。
+    # ghrp 侧的原则本来就是「降级不剔除、越早判死越沉底」，本层却把没过探针的
+    # 直接扔掉——两层口径不一致正是池被削到 1 条的根因。
+    # 现在：探针通过的按耗时升序在前（这些是「稳定的好的」），没通过的原序垫后，
+    # 总数封顶 HINT_POOL_MAX。取用时 ghrp 逐条真握手 + 实测吞吐排序，失败的边缘
+    # 会自然沉底、并在失败表里待 10 分钟，不会再出现「整域只有 1 条可试」。
+    _hb_rest=$(awk -v d="$_hb_x" -v best="$(printf '%s' "$_hb_best" | tr '\n' ' ')" '
+        BEGIN { n = split(best, b, " "); for (i = 1; i <= n; i++) if (b[i] != "") inbest[b[i]] = 1 }
+        $1 == d && !($2 in inbest) && !seen[$2]++ { print $2 }
+      ' "$_hb_dir/cand" 2>/dev/null | head -n "$((${HINT_POOL_MAX:-10} - $(printf '%s' "$_hb_best" | grep -c .)))")
+    _hb_sel=$(printf '%s\n%s\n' "$_hb_best" "$_hb_rest" | awk 'NF && !seen[$0]++')
+    # 说明：探针结果只决定顺序（通过的在前），不再决定生死——见上方 _hb_rest 的根因注释。
     # 每域一行、行尾带换行：整池一行时，任何 `while read` 的消费方都会把
     # 未终止的最后一行吞掉（purity 的清洗就是这么把池清成 0 字节的）。
     _hb_line=
@@ -787,10 +800,13 @@ hint_fast() {
       END { for (i = 1; i <= na || i <= nb; i++) { if (i <= na) print a[i]; if (i <= nb) print b[i] } }')
     _hf_line=
     _hf_n=0
+    # fast 路径同样不截到 3 条：它是「秒级可用」的首份池，截太狠会让 ghrp 一开始
+    # 只有一两条可试（蜂窝下就是只剩一条 v6 劣化边缘）。上限与 hint_build 一致。
+    _hf_cap=${HINT_POOL_MAX:-10}
     for _hf_ip in $_hf_l; do
       gh_ip_ok "$_hf_ip" || continue
       _hf_n=$((_hf_n + 1))
-      [ "$_hf_n" -le "${HINT_CAND_MAX:-4}" ] || break
+      [ "$_hf_n" -le "$_hf_cap" ] || break
       _hf_line="$_hf_line$_hf_ip;"
     done
     [ -n "$_hf_line" ] || continue
