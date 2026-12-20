@@ -193,6 +193,12 @@ type edgeState struct {
 	ms     int64     // 最近一次握手成功耗时（毫秒），0 表示没有可用实测
 	exp    time.Time // ms 的有效期，过期即作废重新测
 	deadAt time.Time // 判死时刻，零值表示未判死
+	// bps 是这条 (域,IP) 实测的正文吞吐（字节/秒，EWMA），bpsAt 是本次更新时刻。
+	// 为什么握手耗时不够用：蜂窝现场 v6 边缘握手 127ms 比 v4 的 85ms 只差一点，
+	// 但传 128KB 正文要 20s（实测 19–140KB/s），而排序只看握手就会把它排到最前，
+	// 于是整页静态资源都挂在这条劣化链路上——「转圈点不了」正是这么来的。
+	bps   int64
+	bpsAt time.Time
 }
 
 type resEntry struct {
@@ -268,6 +274,15 @@ const (
 	// 又凭速度回到首波，于是每次开主站都先吃一次 Bad Request。抬到 10 分钟，让它在
 	// 下一轮快照重建（哨兵 120s 一轮）之前都进不了候选。
 	ipFailTTL  = 10 * time.Minute
+	// slowBps 是「实测吞吐低到不可用」的水位（字节/秒）。低于它的边缘不算死，
+	// 只是在排序里降级到所有正常边缘之后：正常 Fastly 边缘在同一条蜂窝链路上
+	// 传 33KB 是 140–260KB/s，劣化边缘只有 19–47KB/s（2026-12-20 纯蜂窝实测）。
+	// 64KB/s 意味着 128KB 的 GitHub 404 页要 2s、一个页面几十个资源要几十秒——
+	// 那就是「转圈点不了」。这个值只用来排序降级，不做判死，避免一时抖动把边缘拔掉。
+	slowBps = 64 * 1024
+	// bpsMinBytes 是「够不够格拿来做吞吐评分」的响应体下限：小于它的响应（favicon、
+	// 小 JS）耗时全被 RTT 主导，量出来的不是吞吐。
+	bpsMinBytes = 8192
 	// fastMaxMs 是「已知好 IP 直取」的可接受上限：超过它说明这条边缘已经劣化，
 	// 本次仍用已建好的连接，但撤掉偏好，让下一轮竞速换一条更快的。
 	fastMaxMs = 1200
@@ -950,6 +965,50 @@ func (p *proxy) noteEdgeOK(host, ip string, ms int64) {
 	p.edgeMu.Unlock()
 }
 
+// noteEdgeSpeed 记一次「这条边缘实际把正文传完了」的吞吐（字节/秒，EWMA）。
+// 只在大正文（≥ bpsMinBytes）且耗时可用时采信：小响应的耗时由 RTT 主导，
+// 拿它算吞吐会把「RTT 低但一传大文件就掉速」的边缘评成好边缘。
+// 这是选路唯一新增的实测维度，判据完全来自本进程真实转发的字节数，不额外发探针。
+func (p *proxy) noteEdgeSpeed(host, ip string, n int64, d time.Duration) {
+	if host == "" || ip == "" || n < bpsMinBytes || d <= 0 {
+		return
+	}
+	v := n * int64(time.Second) / int64(d)
+	if v <= 0 {
+		return
+	}
+	k := edgeKey(host, ip)
+	now := time.Now()
+	p.edgeMu.Lock()
+	st := p.edges[k]
+	if st == nil {
+		st = &edgeState{}
+		p.edges[k] = st
+	}
+	// 0.5 的 EWMA：一条边缘的吞吐随时间/链路漂移（实测同一条 v6 边缘连用 5 次
+	// 会从 190ms 退化到 3.5s），加权平均才能跟上漂移，又不会被单次抖动带偏。
+	if st.bps > 0 {
+		st.bps = (st.bps + v) / 2
+	} else {
+		st.bps = v
+	}
+	st.bpsAt = now
+	p.edgeMu.Unlock()
+}
+
+// resetEdgeSpeed 清空全部吞吐评分。链路一换（WiFi ↔ 蜂窝），吞吐的历史样本
+// 就是另一条链路的结论，必须作废重测；握手耗时（ms）保留，它与链路相关性小。
+func (p *proxy) resetEdgeSpeed() {
+	p.edgeMu.Lock()
+	for _, st := range p.edges {
+		if st != nil {
+			st.bps = 0
+			st.bpsAt = time.Time{}
+		}
+	}
+	p.edgeMu.Unlock()
+}
+
 // markEdgeDead 判死一条 (域,IP)，并落盘记住是哪个域用坏的。
 func (p *proxy) markEdgeDead(host, ip string) {
 	if ip == "" {
@@ -1408,6 +1467,7 @@ func (p *proxy) rankEdges(host string, ips []string) []string {
 	ms := make(map[string]int64, len(ips))
 	dead := make(map[string]bool, len(ips))
 	deadAt := make(map[string]time.Time, len(ips))
+	bps := make(map[string]int64, len(ips))
 	for _, ip := range ips {
 		st, ok := p.edges[edgeKey(host, ip)]
 		if !ok || st == nil {
@@ -1420,6 +1480,9 @@ func (p *proxy) rankEdges(host string, ips []string) []string {
 			dead[ip] = true
 			deadAt[ip] = st.deadAt
 		}
+		if st.bps > 0 {
+			bps[ip] = st.bps
+		}
 	}
 	p.edgeMu.Unlock()
 
@@ -1429,33 +1492,38 @@ func (p *proxy) rankEdges(host string, ips []string) []string {
 		n++
 	}
 	if n < 2 {
-		return sortByMs(append([]string{}, ips...), ms, dead, deadAt)
+		return sortByMs(append([]string{}, ips...), ms, dead, deadAt, bps)
 	}
-	head := sortByMs(append([]string{}, ips[:n]...), ms, dead, deadAt)
-	return append(head, sortByMs(append([]string{}, ips[n:]...), ms, dead, deadAt)...)
+	head := sortByMs(append([]string{}, ips[:n]...), ms, dead, deadAt, bps)
+	return append(head, sortByMs(append([]string{}, ips[n:]...), ms, dead, deadAt, bps)...)
 }
 
 // sortByMs 层内排序：**降级不剔除**。
 //
-//	① 活的在前，按该 (域,IP) 实测耗时升序——又快又稳的排最前；
-//	② 死的排在最后，且「越早判死的越沉底」：判死时刻由近到远排（刚判死的紧跟活的后面，
-//	   最早判死的排末尾），因为它们最可能在更长时间里都不可用。
+//	① 活且吞吐正常的在前，按该 (域,IP) 实测握手耗时升序；
+//	② 吞吐被实测低于 slowBps 的「劣化」边缘排在所有正常边缘之后（仍可被取用，
+//	   只是不再占前排）——蜂窝现场这一类握手很快、传大正文只有 19–47KB/s；
+//	③ 死的排最后，且「越早判死的越沉底」。
 //
 // 旧实现把判死项整段剔出候选（`if !dead[ip]`），池子越用越小——现场日志
 // `上游 raw.githubusercontent.com 全部候选失败（1 个）` 就是池被削到 1 条的结果；
 // 而且被剔掉的地址即使后来恢复，也再也没有机会被重测回到前排。
 // 每次取用都重排一次，所以「轮换后活的自己上前、死的自己沉底」是自动发生的，
 // 不需要额外的恢复流程。
-func sortByMs(ips []string, ms map[string]int64, dead map[string]bool, deadAt map[string]time.Time) []string {
+func sortByMs(ips []string, ms map[string]int64, dead map[string]bool, deadAt map[string]time.Time, bps map[string]int64) []string {
 	if len(ips) < 2 {
 		return ips
 	}
 	alive := make([]string, 0, len(ips))
+	slow := make([]string, 0, len(ips))
 	bad := make([]string, 0, len(ips))
 	for _, ip := range ips {
-		if dead[ip] {
+		switch {
+		case dead[ip]:
 			bad = append(bad, ip)
-		} else {
+		case bps[ip] > 0 && bps[ip] < slowBps:
+			slow = append(slow, ip)
+		default:
 			alive = append(alive, ip)
 		}
 	}
@@ -1470,6 +1538,14 @@ func sortByMs(ips []string, ms map[string]int64, dead map[string]bool, deadAt ma
 		}
 		return false
 	})
+	// 劣化组按实测吞吐倒序：同一组里快一点的先试；无量测值的按原序稳定排在其后。
+	sort.SliceStable(slow, func(i, j int) bool {
+		bi, bj := bps[slow[i]], bps[slow[j]]
+		if bi == 0 || bj == 0 {
+			return bj == 0 && bi != 0
+		}
+		return bi > bj
+	})
 	// 死的按判死时刻倒序：最近判死的排在死组最前，最早判死的沉到最末。
 	sort.SliceStable(bad, func(i, j int) bool {
 		ti, tj := deadAt[bad[i]], deadAt[bad[j]]
@@ -1478,7 +1554,7 @@ func sortByMs(ips []string, ms map[string]int64, dead map[string]bool, deadAt ma
 		}
 		return ti.After(tj)
 	})
-	return append(alive, bad...)
+	return append(append(alive, slow...), bad...)
 }
 
 // raceWavesFor 按候选条数派生波次数，封顶 raceWaves。
@@ -1977,7 +2053,11 @@ func (p *proxy) setMobile(v bool) {
 	if v {
 		n = 1
 	}
-	atomic.StoreInt32(&p.mobile, n)
+	// 链路一换，吞吐样本立刻作废：WiFi 下的 3MB/s 和蜂窝下的 40KB/s 不是同一条链路，
+	// 混在一起排会把蜂窝边缘按 WiFi 的结论排错。只在值真的变化时清，避免每请求都清。
+	if atomic.SwapInt32(&p.mobile, n) != n {
+		p.resetEdgeSpeed()
+	}
 }
 // routeIsMobile 问内核「去往 ip 的路由落在哪个网卡」，dev rmnet* 即蜂窝。
 func routeIsMobile(ip string) bool {
@@ -2237,11 +2317,15 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// 出口判据：本次请求真实连上的上游 IP 落在 rmnet* 上就走蜂窝回写路径。
 	var n int64
-	if ui := uc.get(); ui != "" && routeIsMobile(ui) {
+	ui := uc.get()
+	if ui != "" && routeIsMobile(ui) {
 		n, _ = p.forwardResponseMobile(w, out, resp)
 	} else {
 		n, _ = forwardResponse(w, resp)
 	}
+	// 正文吞吐回写：in 是本次真正传完的字节数，用它给这条 (域,IP) 打吞吐分，
+	// 下一次选路就能把「握手快但一传大文件就掉速」的边缘排到后面去。
+	p.noteEdgeSpeed(host, ui, n, time.Since(tReady))
 	logSlowReq(host, resp.StatusCode, t0, tReady, n)
 }
 
