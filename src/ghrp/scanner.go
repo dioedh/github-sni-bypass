@@ -79,9 +79,11 @@ func scanKey(domain, ip string) string { return domain + "|" + ip }
 // 上一轮验过的边缘照样可用，没有任何理由把它扔掉再花几十秒全量重扫。
 // 只有盘上没有文件（第一次装模块）才是真的冷启动。
 //
-// 过期条目（超过 scanStateTTL）直接丢弃，交回 scanAll 重扫；
-// 单条失败不需要在这里处理——请求侧撞到死 IP 会降级并换边，
-// scanResults 每分钟复扫已可用集合，坏条目会自然被新结论覆盖。
+// 不按时间丢弃：候选面永远来自权威段（meta）+ hint + 系统 DNS，这是「有哪些 IP」；
+// 名单只回答「哪个快」。关机很久后旧 IP 变慢或不可达，启动复测与 rankEdges 的
+// 下沉会把它挤到候选末尾，不会卡住请求；反过来按时间把名单扔一次，换到的
+// 只是一次几十秒全量扫描，净亏。真正该只看时间的只有一件事——别让 done 陈旧，
+// 所以这里把各域的最近扫完时刻记为「刚接受」，由持续复扫不断刷新。
 func (p *proxy) loadScanState() {
 	if p.scanPath == "" {
 		return
@@ -92,32 +94,28 @@ func (p *proxy) loadScanState() {
 		return
 	}
 	now := time.Now()
-	n, drop := 0, 0
+	n := 0
 	for _, ln := range strings.Split(string(b), "\n") {
 		fs := strings.Fields(ln)
 		if len(fs) < 4 {
 			continue
 		}
 		ms, e1 := strconv.ParseInt(fs[2], 10, 64)
-		ts, e2 := strconv.ParseInt(fs[3], 10, 64)
-		if e1 != nil || e2 != nil {
-			continue
-		}
-		at := time.Unix(ts, 0)
-		if now.Sub(at) > scanStateTTL {
-			drop++
+		if e1 != nil {
 			continue
 		}
 		d := strings.ToLower(fs[0])
 		ip := fs[1]
 		p.scan.set[scanKey(d, ip)] = &scanCtx{domain: d, ip: ip, avail: true, elaps: time.Duration(ms) * time.Millisecond}
 		p.scan.rememberGood(d, ip)
-		if p.scan.done[d].Before(at) {
-			p.scan.done[d] = at
-		}
 		n++
 	}
-	log.Printf("[scan] 载入上一轮扫描结果 %d 条 / %d 域（过期丢弃 %d 条）", n, len(p.scan.done), drop)
+	// 各域一律记为「刚接受」：名单已经读进来了，就不该在第一轮 scanAll 里再被扫一遍。
+	// 之后的 scanResults 每分钟会带着新实测结果刷新这个时刻。
+	for d := range p.scan.last {
+		p.scan.done[d] = now
+	}
+	log.Printf("[scan] 载入上一轮扫描结果 %d 条 / %d 域（耗时将在启动复测中按当前链路刷新）", n, len(p.scan.done))
 }
 
 // saveScanState 把当前「实测通过」的 (域,IP) 连同耗时与最近扫完时刻整体落盘。
@@ -654,6 +652,11 @@ func (p *proxy) scanResults(ctx context.Context) {
 			defer func() { <-sem }()
 			if n, ok := p.scanOne(ctx, c.domain, c.ip); ok {
 				p.scan.addOrUpdate(n)
+				// 复测同样是一次「该域结论刚被刷新」，必须刷 done。
+				// 不刷的话 scanFresh 会在 scanStateTTL 之后变 false，scanAll 把整域
+				// 重扫一遍——而同一批条目每分钟本来就在复测，那次全扫是纯重复劳动，
+				// 也正是「24 小时后又扫一次」的来源。
+				p.scan.markDone(n.domain)
 			}
 		}(c)
 	}
