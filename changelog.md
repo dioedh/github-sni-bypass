@@ -1,3 +1,13 @@
+## v5.8.5 (346) 返工（不升版本）：ghrp 日志落点移出 /data/adb，首次轮转后永久静默的根因消除
+- **现象**：`ghrp.log` 从 `2026-12-20 04:57:45` 起一字不写，而 ghrp 进程 `11:59:27` 才起——进程活着、443 在听、请求 200，日志却冻结。设备侧 `ghrp.log` 8,388,555 B（上限 8,388,608，只差 53 字节），进程 fd 列表里没有任何日志句柄，`fd 0/1/2` 全指 `/dev/null`。
+- **根因（三段，设备实测逐条钉死）**：① 日志由 root 在 `demote` 之前打开，所以能写满 8MB；② 写满触发内部 `rotLog` 轮转：`Close` → `Remove(.1)` → `Rename`，三步都要目录写权限，而 `/data/adb/github-sni-bypass` 是 0711、**`/data/adb` 是 0700 root**，uid2000 连穿过都做不到 → 必然失败；③ 失败分支 `r.f=nil`，此后每次 `Write` 都重试 open、都失败、返回 `os.ErrClosed`，日志永久静默。
+- **排除项（实测验伪）**：把满文件 mv 走、`touch` 一个 0 字节、`chown 2000:2000`、`chmod 600` → 请求 200 后日志仍 0 字节（与文件大小无关，是 open 失败）；再 `chcon u:object_r:shell_data_file:s0` → 仍 0 字节（不是 SELinux 文件标签，挡在 `/data/adb` 目录层）。`su -c 'touch /data/local/tmp/...' 2000` rc=0、追加写 rc=0，确认 `/data/local/tmp` 对 uid2000 可写。
+- **修 1｜落点**：`GHLOG_PATH` 收到 `lib/state.sh` 作唯一真源（默认 `/data/local/tmp/ghrp.log`）；`lib/ghrp.sh` 的创建授权与 `-log` 参数都引用它；`hosts-conf.sh` 的 `pb_log_cap_open` 删掉第二份默认值。`lib/state.sh` 里「0711 是为了让 ghrp 穿过目录写 ghrp.log」这句骗人注释同步改成真实原因。
+- **修 2｜轮转改原地清零**：`src/ghrp/main.go` 的 `rotLog.rotateLocked` 不再 `Close`/`Rename`/重开，改 `Truncate(0)`；`Write` 接近上限时先 `Stat` 对齐真实大小（外部 `pb_log_cap_open` 已经截断过时内部 size 会偏高，不对齐就会每次写都清零、日志只剩一行）。
+- **修 3｜不留渣**：`clean.sh`、`uninstall.sh` 的 `rm -rf /data/local/tmp/ghsni-*` 通配匹配不到 `ghrp.log`，各补一行 `rm -f /data/local/tmp/ghrp.log`。
+- **影响面**：`src/ghrp/main.go`、`bin/ghrp`（重编译）、`lib/state.sh`、`lib/ghrp.sh`、`hosts-conf.sh`、`clean.sh`、`uninstall.sh`、`features.md`。
+- **历史**：`-uid 2000` 自 v4.3.4（`909d2c6`）起；`-log` + `ghrp.log` 自 v5.7.1(332)（`15eec3c`）起，故 v5.7.1 至 v5.8.5 全部受影响，平台在售 v5.8.2 同样有。
+
 ## v5.8.4 (345) 返工（不升版本）：证书库就地同步 + 跨命名空间自愈；火狐同走证书，透传整条拆除
 - **现象与根因**：Chrome 与火狐同时报证书错误、任何站点都打不开。旧 `lib/cacert.sh` 每次装配都 `rm -rf $STORE` 再 `mv` 新目录，把别的命名空间正挂着的挂载源删掉——`mountinfo` 出现 `/adb/github-sni-bypass/ca/store//deleted`，Chrome 与 zygote 视角下 `/apex/com.android.conscrypt/cacerts` 变成 0 张空壳，全机等于没有根证书。依据 `mount_namespaces(7)` 脚注 6：挂载点在某个命名空间被 unlink 后，该命名空间里的挂载点即被移除；平台真正读的是 APEX 那条库（设备 `conscrypt.jar` 的 dex 字面量实证）。
 - **修 1｜就地同步，永不换 inode**：新增 `sync_store()`，逐文件 `cmp -s` 差异后 `cp -f` 覆盖进 `$STORE`，多余文件 `rm -f`，`chmod 755` + `set_context` 沿用目录标签；`ca_install_all` 不再 umount+删源，只有首次装配才 `mv`；`install_ca` 识别 `*deleted*` 空壳挂载先 umount 再重挂。

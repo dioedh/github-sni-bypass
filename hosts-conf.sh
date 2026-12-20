@@ -348,9 +348,11 @@ pb_log_cap() {
 # v4.3.6：长驻进程持有的日志单独处理。ghrp 把 -log 指向 ghrp.log 并长期持有该 fd，
 # 走上面的 mv 轮转会让它继续写旧 inode（新文件不涨、旧文件白占空间），所以只能原地截断。
 # 由 log_rotate 统一驱动，哨兵与 service 既有的调用点不需要新增。
+# 路径来自 lib/state.sh 的 GHLOG_PATH（唯一真源）：/data/adb 是 0700 root，
+# 降权到 uid2000 的 ghrp 打不开，所以日志在 /data/local/tmp。
 pb_log_cap_open() {
-  _gf=${GHLOG_PATH:-/data/adb/github-sni-bypass/ghrp.log}
-  [ -f "$_gf" ] || return 0
+  _gf=${GHLOG_PATH}
+  [ -n "$_gf" ] && [ -f "$_gf" ] || return 0
   _gmax=${GHLOG_MAX:-8388608}
   _gsz=$(wc -c < "$_gf" 2>/dev/null || echo 0)
   [ "${_gsz:-0}" -le "$_gmax" ] 2>/dev/null && return 0

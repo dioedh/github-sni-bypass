@@ -120,6 +120,9 @@ fi
 # 后面两行只清「从旧版升级上来」的残留，新装设备没有这些路径，rm 会静默跳过。
 rm -rf /data/adb/github-sni-bypass
 rm -rf /data/local/tmp/ghsni-* /data/local/tmp/.ghsni-* /data/local/tmp/ghsni.edgefail*
+# ghrp 日志落在 /data/local/tmp（/data/adb 是 0700 root，降权后的 ghrp 写不了），
+# 名字不匹配上面的 ghsni-* 通配，必须单独删，否则卸载后留渣。
+rm -f /data/local/tmp/ghrp.log
 
 echo
 log "清理完成，建议 adb reboot。"

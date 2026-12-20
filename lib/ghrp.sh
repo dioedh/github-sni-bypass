@@ -34,7 +34,10 @@ ghrp_start() {
   [ "${GHRP_ENABLE:-0}" = "1" ] || { pb_logf ghrp "反代未开启（GHRP_ENABLE=0）"; return 0; }
   [ -x "$MODDIR/bin/ghrp" ] || { pb_logf ghrp "ERROR 反代二进制缺失，跳过"; return 1; }
   _gp=${GHRP_PORT:-443}
-  : >> "$STATE_DIR/ghrp.log" 2>/dev/null; chown 2000:2000 "$STATE_DIR/ghrp.log" 2>/dev/null; chmod 0600 "$STATE_DIR/ghrp.log" 2>/dev/null
+  # 日志落点由 lib/state.sh 的 GHLOG_PATH 给（/data/local/tmp，uid2000 可写）。
+  # 旧实现放在 $STATE_DIR 下：/data/adb 是 0700 root，降权后的 ghrp 打不开，
+  # 首次轮转把 fd 关掉后就再也重开不了，日志永久静默。
+  : >> "$GHLOG_PATH" 2>/dev/null; chown 2000:2000 "$GHLOG_PATH" 2>/dev/null; chmod 0600 "$GHLOG_PATH" 2>/dev/null
   for p in $(pidof ghrp); do kill -9 "$p" 2>/dev/null; done
   _i=0
   while [ $_i -lt 15 ] && [ -n "$(pidof ghrp)" ]; do sleep 0.2; _i=$((_i+1)); done
@@ -81,7 +84,7 @@ ghrp_start() {
   nohup "$MODDIR/bin/ghrp" -addr "127.0.0.1:$_gp" -ca /data/adb/github-sni-bypass/ca \
     -utcoffset "$_gp_off" \
     -mirror "$_gp_mirror" \
-    -log /data/adb/github-sni-bypass/ghrp.log -uid 2000 \
+    -log "$GHLOG_PATH" -uid 2000 \
     -allow "$(ghrp_allow_suffix)" \
     -domains "${GHRP_DOMAINS}" \
     -pass="${GHRP_PASSTHROUGH:-1}" \

@@ -37,8 +37,18 @@ import (
 	"time"
 )
 
-// rotLog 是带尺寸上限的日志写入器：超过上限就把当前文件改名为 .1 后重开，
-// 避免 ghrp.log 无限增长（实测曾到 98MB）。
+// rotLog 是带尺寸上限的日志写入器：到上限就原地清零，继续写同一个 fd。
+//
+// 为什么是"原地清零"而不是旧实现的"改名留 .1 再重开"：
+// ghrp 以 -uid 2000 降权运行，日志路径只要落在 /data/adb/<id> 下就打不开——
+// /data/adb 是 0700 的 root 目录，uid2000 连穿过都不行（实测 EACCES），
+// 与文件自己的 SELinux 标签无关（chcon 成 shell_data_file 照样打不开）。
+// 旧实现在轮转时先 Close、再 Rename（要目录写权限）、再 open：Rename 必然失败，
+// 重开被目录权限挡住，r.f 变成 nil，此后每一行都 return os.ErrClosed，
+// 日志永久静默。现场就是 ghrp.log 停在 8388555 字节（距 8MB 上限差 53 字节）、
+// mtime 冻结、进程 fd 里没有任何日志句柄。
+// 原地清零只用已有的可写 fd，不需要目录写权限、也不需要重新 open；
+// 与 hosts-conf.sh 里 log_rotate 对 ghrp.log 的口径（pb_log_cap_open 原地截断）一致。
 type rotLog struct {
 	mu   sync.Mutex
 	path string
@@ -64,19 +74,15 @@ func (r *rotLog) open() {
 	r.f = f
 }
 
+// rotateLocked 把当前日志原地清零，然后继续写同一个 fd。
 func (r *rotLog) rotateLocked() {
-	if r.f != nil {
-		r.f.Close()
-		r.f = nil
+	if r.f == nil {
+		return
 	}
-	_ = os.Remove(r.path + ".1")
-	if err := os.Rename(r.path, r.path+".1"); err != nil {
-		// 改名失败（被杀软/索引占用）时继续写原文件，至少不丢日志
-		r.open()
+	if err := r.f.Truncate(0); err != nil {
 		return
 	}
 	r.size = 0
-	r.open()
 }
 
 func (r *rotLog) Write(p []byte) (int, error) {
@@ -88,8 +94,16 @@ func (r *rotLog) Write(p []byte) (int, error) {
 			return 0, os.ErrClosed
 		}
 	}
-	if r.size > 0 && r.size+int64(len(p)) > r.max {
-		r.rotateLocked()
+	if r.size+int64(len(p)) > r.max {
+		// 外部守卫（hosts-conf.sh 的 log_rotate）会在进程持有 fd 时直接截断这个
+		// 文件，r.size 因此会大于真实大小；不先对齐，就会每次写都触发清零，
+		// 日志只剩最后一行。只在接近上限时 Stat 一次，代价可忽略。
+		if st, err := r.f.Stat(); err == nil {
+			r.size = st.Size()
+		}
+		if r.size+int64(len(p)) > r.max {
+			r.rotateLocked()
+		}
 	}
 	n, err := r.f.Write(p)
 	r.size += int64(n)

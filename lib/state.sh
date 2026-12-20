@@ -13,9 +13,17 @@
 
 STATE_DIR=${STATE_DIR:-/data/adb/github-sni-bypass}
 
+# ghrp 日志的唯一落点。不能放 STATE_DIR 里：
+# /data/adb 是 0700 的 root 目录，降权到 uid 2000 的 ghrp 连穿过都不行，
+# 任何 /data/adb 下的文件都打不开（实测把文件 chcon 成 shell_data_file 也救不了，
+# 挡在目录这一层）。日志会在第一次轮转后永久静默——现场 ghrp.log 停在 8388555
+# 字节、mtime 冻结、进程 fd 里没有日志句柄，就是这条链。
+# /data/local/tmp 是 shell_data_file、uid2000 可读写，hint 热文件本来就在那里。
+GHLOG_PATH=${GHLOG_PATH:-/data/local/tmp/ghrp.log}
+
 state_init() {
   mkdir -p "$STATE_DIR" 2>/dev/null
-  # 0711 而不是 0700：ghrp 以 uid 2000 跑，要能「穿过」目录写 ghrp.log。
+  # 0711 而不是 0700：ghrp 以 uid 2000 跑，要能「穿过」目录读它自己的状态文件。
   # others 没有 r，列不出目录内容，ca.key 仍是 0600，降权进程读不到私钥。
   chmod 711 "$STATE_DIR" 2>/dev/null
 }

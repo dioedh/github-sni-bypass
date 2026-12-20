@@ -139,4 +139,7 @@ rm -rf /data/adb/github-sni-bypass
 # 骨架约定的打点数据根 /data/adb/<id>/run（service.sh / post-fs-data.sh 写打点的位置），一并清掉。
 # 旧布局（≤v3.6.8）散在 /data/adb 根与 /data/local/tmp 的残留，一并清掉
 rm -rf /data/local/tmp/ghsni-* /data/local/tmp/.ghsni-* /data/local/tmp/ghsni.edgefail*
+# ghrp 日志落在 /data/local/tmp（/data/adb 是 0700 root，降权后的 ghrp 写不了），
+# 名字不匹配上面的 ghsni-* 通配，必须单独删，否则卸载后留渣。
+rm -f /data/local/tmp/ghrp.log
 
