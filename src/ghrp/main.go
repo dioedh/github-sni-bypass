@@ -165,6 +165,9 @@ type proxy struct {
 	// 少了它，进程一重启扫描表就是空的，scanAllLoop 只能全量重扫，把用户开机后
 	// 的几十秒链路全部占满——这正是「每次重启都要挂很久」的根因。
 	scanPath string
+	// cacheRoot 是静态资源缓存的目录（见 cache.go）。留空时由 cacheDir() 按
+	// scanPath 推导：两者都是「跨重启保留的本机状态」，放同一个目录下最省心。
+	cacheRoot string
 	// edgeWrites 记录落盘追加次数，每 64 次做一次整体裁剪，避免文件无限增长。
 	edgeWrites int
 	// 出站 Transport 按域分开建，重放时只作废该域的空闲连接。
@@ -2281,11 +2284,34 @@ func isNotFoundEdgePage(resp *http.Response) bool {
 
 // forwardResponse 把上游响应原样回写给前台：复制响应头、状态码并转发 body，返回已写字节数与错误。
 // 非蜂窝出口走这里（原 io.Copy 语义，WiFi/有线的既有行为一点都不动）。
-func forwardResponse(w http.ResponseWriter, resp *http.Response) (int64, error) {
+// forwardResponse 是快链路下的直连回吐：照抄上游头、把 body 一次性读进内存
+// （上限 cacheMaxObj）后同时写回与落盘；不可缓存的对象仍走 io.Copy 流式。
+// 指纹资源/`/assets/` 的 Cache-Control 在这里统一提升为一年 immutable——
+// 镜像那条路已经在 serveMirror 里改过，直连这条不能漏，否则同一页面
+// 一半资源长缓存、一半 60 秒过期，照样会反复回源。
+func (p *proxy) forwardResponse(w http.ResponseWriter, r *http.Request, host string, resp *http.Response) (int64, error) {
 	defer resp.Body.Close()
 	copyRespHeaders(w, resp)
+	if strings.HasPrefix(r.URL.Path, "/assets/") || isFingerprinted(r.URL.Path) {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
 	w.WriteHeader(resp.StatusCode)
-	return io.Copy(w, resp.Body)
+	if r.Method == http.MethodHead || !cacheable(r, resp.StatusCode, resp.Header) {
+		return io.Copy(w, resp.Body)
+	}
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, cacheMaxObj+1))
+	if rerr == nil && int64(len(body)) <= cacheMaxObj {
+		wn, werr := w.Write(body)
+		if werr == nil {
+			p.cachePut(host, r, resp.StatusCode, resp.Header, body)
+		}
+		return int64(wn), werr
+	}
+	n, err := io.Copy(w, io.MultiReader(bytes.NewReader(body), resp.Body))
+	if err == nil && rerr != nil {
+		err = rerr
+	}
+	return n, err
 }
 
 // copyRespHeaders 回写上游响应头；两条出口路径共用这一份，避免各写一遍。
@@ -2565,6 +2591,42 @@ func routeIsMobile(ip string) bool {
 // 正常响应首块就在一个 RTT 内到达，这一步不增加任何等待。
 func (p *proxy) forwardResponseMobile(w http.ResponseWriter, out *http.Request, resp *http.Response, ip string, replay func() (*http.Response, error)) (int64, error) {
 	host := hostOnly(out.Host)
+	// 可缓存的静态资源不走下面那套「首块 + 断点续取」：
+	// 那套逻辑是为慢链路上的大文件传给一半丢包设计的，而静态资源真正需要的是
+	// 「第一次读完就落盘，之后这个 URL 再也不碰链路」。所以这里一次读完、写回、落盘。
+	if cacheable(out, resp.StatusCode, resp.Header) {
+		copyRespHeaders(w, resp)
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, cacheMaxObj+1))
+		resp.Body.Close()
+		if rerr != nil && len(body) == 0 && replay != nil {
+			// 一个字节都没读到：按慢链路原有口径换一条边缘再试一次。
+			log.Printf("首块 %s 在 %s 内没到（%v），换边缘重放", host, bodyStallFirst, rerr)
+			p.markEdgeSlow(host, ip)
+			if r2, e2 := replay(); e2 == nil {
+				b2, e3 := io.ReadAll(io.LimitReader(r2.Body, cacheMaxObj+1))
+				r2.Body.Close()
+				if e3 == nil || len(b2) > 0 {
+					resp = r2
+					body, rerr = b2, e3
+				}
+			}
+		}
+		if len(body) == 0 {
+			if rerr != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				return 0, rerr
+			}
+			w.WriteHeader(resp.StatusCode)
+			return 0, nil
+		}
+		w.WriteHeader(resp.StatusCode)
+		wn, werr := w.Write(body)
+		if werr == nil && int64(len(body)) <= cacheMaxObj {
+			p.cachePut(host, out, resp.StatusCode, resp.Header, body)
+		}
+		return int64(wn), werr
+	}
 	var first []byte
 	if resp.ContentLength != 0 {
 		b, err := readChunk(resp.Body, bodyStallFirst)
@@ -2819,6 +2881,15 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 有体请求（POST 等）无法安全重放，原样返回首跳结果，不能重复提交。
 	replayable := r.Body == nil || r.ContentLength == 0
 	host := hostOnly(r.Host)
+	// 本地缓存优先：命中就直接从磁盘回吐，不经镜像站、不占上游带宽、不看浏览器缓存脸色。
+	// 这一层是「子页转圈」的正面解法——浏览器缓存会被编码分裂击穿、会被清、会被切链路打断，
+	// 而模块自己的缓存不受这三件事影响。
+	if cacheHostOK(host) {
+		if cm, cf, ok := p.cacheGet(host, r); ok {
+			serveCached(w, r, cm, cf)
+			return
+		}
+	}
 	if m := mirrorFor(host); m != "" {
 		// 静态域改道镜像站（实现见 mirror.go 的 serveMirror：本进程代取后原样回吐）。
 		// 不能用 302：github.com 的 CSP 只认 github.githubassets.com，跳到镜像域会被浏览器拒绝执行，
@@ -2910,7 +2981,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		n, _ = p.forwardResponseMobile(w, out, resp, ui, replay)
 	} else {
-		n, _ = forwardResponse(w, resp)
+		n, _ = p.forwardResponse(w, r, host, resp)
 	}
 	// 正文吞吐回写：in 是本次真正传完的字节数，用它给这条 (域,IP) 打吞吐分，
 	// 下一次选路就能把「握手快但一传大文件就掉速」的边缘排到后面去。

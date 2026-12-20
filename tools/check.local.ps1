@@ -1043,7 +1043,9 @@ if ($ok27sem -and $ok27max -and $ok27gate) {
 #     凭体感调并发/超时会重复 v5.2.1 那种越调越差。判据：① forwardResponse 回写字节数；
 #     ② ServeHTTP 里有就绪时刻与慢请求打点；③ 有门槛阈值避免正常流量刷屏。
 $g28 = [IO.File]::ReadAllText((Join-Path $Root 'src\ghrp\main.go'), [Text.Encoding]::UTF8)
-$ok28body = $g28 -match 'func forwardResponse\(w http.ResponseWriter, resp \*http.Response\) \(int64, error\)'
+# 判据认「函数名 + 返回 (int64, error)」这个实质，不锁死形参列表：
+# 签名随实现演进是正常的（加 host、改成方法都要允许），但「回写字节数」这条不能丢。
+$ok28body = $g28 -match '(?m)^func (?:\([^)]*\) )?forwardResponse\(.*\) \(int64, error\) \{'
 $ok28log = $g28.Contains('logSlowReq(') -and $g28.Contains('tReady := time.Now()')
 $ok28gate = $g28.Contains('slowReq =')
 if ($ok28body -and $ok28log -and $ok28gate) {

@@ -17,6 +17,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log"
@@ -233,7 +234,27 @@ func (p *proxy) serveMirror(w http.ResponseWriter, r *http.Request, host, statio
 	w.WriteHeader(resp.StatusCode)
 	var n int64
 	if r.Method != http.MethodHead {
-		n, err = io.Copy(w, resp.Body)
+		if cacheable(r, resp.StatusCode, resp.Header) {
+			// 可缓存对象一次性读进内存（上限 cacheMaxObj），写回客户端的同时落盘：
+			// 下一次同一资源直接走 cacheGet 从磁盘回吐，不再经镜像站。
+			body, rerr := io.ReadAll(io.LimitReader(resp.Body, cacheMaxObj+1))
+			if rerr == nil && int64(len(body)) <= cacheMaxObj {
+				n = int64(len(body))
+				if _, werr := w.Write(body); werr != nil {
+					err = werr
+				} else {
+					p.cachePut(host, r, resp.StatusCode, resp.Header, body)
+				}
+			} else {
+				// 超过单对象上限：已读部分先写出去，剩余继续流式，本轮不缓存。
+				n, err = io.Copy(w, io.MultiReader(bytes.NewReader(body), resp.Body))
+				if err == nil && rerr != nil {
+					err = rerr
+				}
+			}
+		} else {
+			n, err = io.Copy(w, resp.Body)
+		}
 	}
 	if err != nil {
 		log.Printf("镜像回吐中断 host=%s station=%s 已发 %d 字节: %v", host, station, n, err)
