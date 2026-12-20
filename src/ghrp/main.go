@@ -260,6 +260,10 @@ var (
 	dialSem = make(chan struct{}, dialMax)
 )
 
+// procStart：进程启动时刻。用来区分「还在开机窗口」与「运行中切网」，
+// 两者等待口径不同（开机 25s、运行中 8s，见 netWaitBootTries）。
+var procStart = time.Now()
+
 const (
 	dialPerIP = 3 * time.Second
 	// netWaitStep/netWaitTries：开机窗口「本机还没有网」的等待口径，约 25 秒。
@@ -267,8 +271,19 @@ const (
 	// 开机后 ghrp 往往先于 WiFi 关联/蜂窝附着就绪，这段时间 connect 立刻返回
 	// network is unreachable（实测 16 个候选 6ms 全灭），旧实现直接回 502，
 	// 用户开机第一眼就是坏页面。等网络就绪的代价远小于一次 502。
-	netWaitStep  = 500 * time.Millisecond
-	netWaitTries = 50
+	// netWaitStep：轮询间隔。200ms 让「网络刚回来」的那一枪尽早发出，
+	// 不再白等半秒一轮（2026-12-21 第 5 项：恢复要快）。
+	netWaitStep = 200 * time.Millisecond
+	// netWaitTries：运行中（进程启动满 150s 之后）切网/断网的最长等待 = 8s。
+	// 用户口径（2026-12-21 01:55）：10 秒都嫌长，宁可早失败让浏览器重试，
+	// 也不要把「秒回 502」换成「白屏半分钟」。
+	netWaitTries = 40
+	// netWaitBootTries：开机窗口专用 = 25s。开机时 ghrp 先于 WiFi 关联/蜂窝附着就绪，
+	// 实测首枪要等到第 11s 才成功，8s 窗口会直接把 502 甩给用户开机第一眼，
+	// 故进程启动前 150s 仍按 25s 等。
+	netWaitBootTries = 125
+	// bootWindowInside：判「还在开机窗口内」的时长。
+	bootWindowInside = 150 * time.Second
 	raceN     = scanGroupSize // 每波并发握手的候选条数 = 一组 4 条，组间串行推进
 	// raceWaves 只封顶，不固定：真实波次由候选条数决定（见 raceWavesFor）。
 	// 旧值固定 2 是 v5.2.8 的真缺陷：候选池铺全后资源域有 36 条（v6 12 + v4 24），
@@ -3157,7 +3172,13 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// http.NoBody（非 nil），照 Body==nil 判就永远进不来——2026-12-21 01:26 开机实测
 	// 仍 4ms 回 502 的原因就在这里。
 	if err != nil && replayable && isNetDown(err) {
-		for _t := 0; _t < netWaitTries && isNetDown(err) && r.Context().Err() == nil; _t++ {
+		// 开机窗口按 25s 等（首枪要等到第 11s 才有网），运行中切网按 8s 等：
+		// 用户宁可早失败让浏览器重试，也不要白屏半分钟。
+		_tries := netWaitTries
+		if time.Since(procStart) < bootWindowInside {
+			_tries = netWaitBootTries
+		}
+		for _t := 0; _t < _tries && isNetDown(err) && r.Context().Err() == nil; _t++ {
 			log.Printf("上游 %s 暂不可达（本机网络未就绪，%v 后重试第 %d 次）", host, netWaitStep, _t+1)
 			select {
 			case <-r.Context().Done():
