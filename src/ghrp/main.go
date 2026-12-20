@@ -326,10 +326,6 @@ const (
 	// 按满额 10 分钟记，等于把好 IP 集体拔掉，池子越用越空、502 越修越多，形成死循环。
 	// 超时只记 60 秒：够把这一枪的坏运气挡在下一轮之外，又不至于让一条慢边缘长期出局。
 	ipFailTTLSoft = 60 * time.Second
-	// minCandFace 是「一个域的候选面至少要有多少条」。
-	// 低于它就从同族借（见 poolFor / siblingIPs）：候选面太窄时，冷启动前两波
-	// 一定全撞在那几条上，开机首个请求注定 502，而这跟 IP 好不好无关，纯粹是没得选。
-	minCandFace = 12
 	// slowBps 是「实测吞吐低到不可用」的水位（字节/秒）。低于它的边缘不算死，
 	// 只是在排序里降级到所有正常边缘之后：正常 Fastly 边缘在同一条蜂窝链路上
 	// 传 33KB 是 140–260KB/s，劣化边缘只有 19–47KB/s（2026-12-20 纯蜂窝实测）。
@@ -988,64 +984,6 @@ func (p *proxy) resolve(host string) []string {
 
 // poolFor 是候选池的唯一来源：hint 本轮实测 > 内置段族 > seed > 系统解析。
 // 只允许扫描层与冷启动引导期调用；请求路径直接用它就会退化成「现场盲试 36 条」。
-// certFamily 返回按证书覆盖划分的族名，空串表示不参与跨域借用。
-//
-// GitHub 的证书就按三片发：*.github.com（github.com 本体与 api / codeload / uploads /
-// gist / raw.github.com / central 等全在内）、*.githubusercontent.com、*.githubassets.com。
-// github.io / githubapp.com / github.dev 各自单独签发，混借只会白握手一次再被拒，
-// 所以这里不放它们进来。族名只用来「决定能不能借」，真正能不能用仍由 TLS 校验裁决。
-func certFamily(host string) string {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	switch {
-	case h == "github.com" || strings.HasSuffix(h, ".github.com"):
-		return "github.com"
-	case strings.HasSuffix(h, ".githubusercontent.com"):
-		return "githubusercontent.com"
-	case strings.HasSuffix(h, ".githubassets.com"):
-		return "githubassets.com"
-	}
-	return ""
-}
-
-// siblingIPs 从同族其它域借出实测通过的地址，按实测耗时升序，跳过对本域已判死的。
-// 只借扫描表里 avail=true 的条目——那是真的握手通过并取到 200 的地址，
-// 不是「从权威段推测出来的可能值」。
-func (p *proxy) siblingIPs(host, fam string, n int) []string {
-	if n <= 0 {
-		return nil
-	}
-	type cand struct {
-		ip string
-		ms int64
-	}
-	var list []cand
-	seen := map[string]bool{}
-	p.scan.mu.Lock()
-	for _, c := range p.scan.set {
-		if !c.avail || c.domain == host || c.ip == "" || seen[c.ip] {
-			continue
-		}
-		if certFamily(c.domain) != fam {
-			continue
-		}
-		seen[c.ip] = true
-		list = append(list, cand{c.ip, c.elaps.Milliseconds()})
-	}
-	p.scan.mu.Unlock()
-	sort.Slice(list, func(i, j int) bool { return list[i].ms < list[j].ms })
-	out := make([]string, 0, n)
-	for _, c := range list {
-		if len(out) >= n {
-			break
-		}
-		if p.edgeDead(host, c.ip) {
-			continue
-		}
-		out = append(out, c.ip)
-	}
-	return out
-}
-
 func (p *proxy) poolFor(host string) []string {
 	p.resMu.Lock()
 	if e, ok := p.resCache[host]; ok && time.Now().Before(e.exp) {
@@ -1087,19 +1025,14 @@ func (p *proxy) poolFor(host string) []string {
 			add(ip)
 		}
 	}
-	// 同族借用（2026-12-21 00:29 现场）：github.com 在 hint 里只有 2 条候选
-	// （20.247.166.64 / 20.6.7.17），扫描表里 github.com 一条实测记录都没有——
-	// 因为扫描也只拿那 2 条去打，2 条不同时不通就不写表，于是候选面永远只有 2 条，
-	// 形成「越用越空」的死循环：开机首个请求必 502，第二个请求才靠补扫勉强恢复。
-	// 而同族的 api / codeload / uploads / gist 手里握着成批实测可用的 GitHub 边缘地址，
-	// 它们的证书本来就覆盖 *.github.com。所以本域候选面不足时把同族地址借过来，
-	// 由证书做最终裁判：借来一条不覆盖本域的地址，握手当场被 x509 拒掉，
-	// 按 ipFailTTL 记满额，下一次不再借——这正是「用证书做纯净 IP 筛选」的落点。
-	if fam := certFamily(host); fam != "" && len(out) < minCandFace {
-		for _, ip := range p.siblingIPs(host, fam, minCandFace-len(out)) {
-			add(ip)
-		}
-	}
+	// 这里曾经加过「同族借用」（本域候选不足 12 条时从 api/codeload/gist 等同族域借
+	// 实测可用 IP）。2026-12-21 00:34 现场证伪并已撤除：
+	// 借来的地址里混着 20.87.245.2 这类只签 *.githubusercontent.com 的边缘，
+	// 拿它去连 github.com，握手被 x509 直接拒掉，一轮之内把 github.com 的候选面
+	// 全打空——加借用之前（00:29）主页第 2、3 次都是 200，加了之后主页与全部子页 502。
+	// 结论：GitHub 的「同族」在证书层面并不通用，靠域名后缀推不出来，
+	// 只有一条边缘真的对某个域握过手，才算这个域的候选。候选面就按每域自己的
+	// 实测结果来，不再跨域借。
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	if ips, err := net.DefaultResolver.LookupIPAddr(ctx, host); err == nil {
@@ -1244,12 +1177,12 @@ func (p *proxy) markEdgeDead(host, ip string, ttl time.Duration) {
 // edgeFailTTL 按失败类型决定这条 (域,IP) 该记多久。
 //
 // 分界只有一句话：这次失败能不能证明「这条边缘坏」。
-//   - 超时（建连超时、等首字节超时）：证明不了。同一秒里它可能只是排在慢队列后面，
-//     或者蜂窝链路抖了一下。按满额记会把好 IP 成批判死，池子被抽空——00:22 现场
-//     就是这么在一轮 502 里写下 99 条记录的，而其中多个 IP 用 80 端口当场 301。
-//   - 被拒、被重置、TLS 证书验不过、协议级错误：能证明。按满额记。
+//   - 超时、被重置（RST）：证明不了。国内的 RST 是 SNI 阻断的签名，注入在好 IP 上
+//     一样发生；00:34 现场 16 条 github.com 候选在一轮竞速里全被 RST，按满额记
+//     直接把候选面清空，所有页面 502。
+//   - 被拒、TLS 证书验不过、协议级错误：能证明。按满额记。
 //     证书一类尤其要按满额：这正是用户要的「用证书做纯净 IP 筛选」——
-//     一个能给出错误证书的边缘，本身就是被中间人插手的边缘，不配再进候选。
+//     能给出错误证书的边缘，本身就是被中间人插手的边缘，不配再进候选。
 func edgeFailTTL(err error) time.Duration {
 	if err == nil {
 		return ipFailTTL
@@ -1259,10 +1192,32 @@ func edgeFailTTL(err error) time.Duration {
 	}
 	s := err.Error()
 	if strings.Contains(s, "deadline exceeded") || strings.Contains(s, "i/o timeout") ||
-		strings.Contains(s, "timeout awaiting response headers") || strings.Contains(s, "context canceled") {
+		strings.Contains(s, "timeout awaiting response headers") || strings.Contains(s, "context canceled") ||
+		strings.Contains(s, "connection reset") || strings.Contains(s, "EOF") ||
+		strings.Contains(s, "broken pipe") {
 		return ipFailTTLSoft
 	}
 	return ipFailTTL
+}
+
+// purityFail 判断一次失败是不是「这条边缘给了不该给的东西」——证书对不上、
+// 或者回了协议级坏应答。只有这类证据才配让一条边缘按满额出局。
+//
+// 为什么必须收窄（2026-12-21 00:34 现场）：竞速里每条候选失败都会调 markEdgeDead，
+// 而这段蜂窝链路上 16 条 github.com 候选在同一轮里全部 `read: connection reset by peer`，
+// 一轮就把候选面清空，主页与全部子页 502，且要等 10 分钟才解冻。
+// 传输层失败的正确处理是「换下一条继续试」——竞速本身就在做这件事，
+// 不需要额外给它记一笔十年账。
+func purityFail(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	if strings.Contains(s, "x509") || strings.Contains(s, "certificate") {
+		return true
+	}
+	// 「状态码=NNN」这类协议级判定（如 GitHub 的 400 Bad Request 页）
+	return strings.Contains(s, "状态码") || strings.Contains(s, "协议级")
 }
 
 // edgeDead 判断某条 (域,IP) 是否还在判死期内。
@@ -2081,8 +2036,12 @@ func (p *proxy) raceUpstream(ctx context.Context, ips []string, host string, dir
 			// 实测 21:32 一次取消就把 Fastly 整族 4 条（含活边缘 8000::154）同时记成坏，
 			// 黑了 10 分钟；落盘之后这种误判还会跨重启存活，比原先内存表更糟。
 			// soft（握手过、探针没过）同样不进失败表：那不是「连不上」，是「这一枪没答」。
-			if ctx.Err() == nil && !r.soft {
-				p.markEdgeDead(host, r.ip, edgeFailTTL(r.err))
+			// 只有「父请求还活着」且失败属于「证据级」（证书对不上 / 协议级坏应答）
+			// 时才让一条边缘按满额出局。
+			// 传输层失败（超时、RST）不进失败表：竞速本身就会换下一条继续试，
+			// 再给它记 10 分钟没有任何收益，反而会在蜂窝链路上把候选面清空。
+			if ctx.Err() == nil && !r.soft && purityFail(r.err) {
+				p.markEdgeDead(host, r.ip, ipFailTTL)
 			}
 		}
 	}
