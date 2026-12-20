@@ -2265,15 +2265,22 @@ func socks5(c net.Conn, ip, port string) error {
 	if b[0] != 5 || b[1] != 0 {
 		return fmt.Errorf("socks5 协商失败 %d/%d", b[0], b[1])
 	}
+	// 地址类型必须两种都支持：受管域在 hosts 里同时指向 127.0.0.1 与 ::1，
+	// 资源族（Fastly）的稳态活位又大量在 2606:50c0::/32。旧实现只发 ATYP=1，
+	// v6 目标在这里被「需要 IPv4」直接打回，只能裸直连——裸连没有分片，
+	// SNI 阻断下必然 RST，于是 v6 候选全是废位，冷启动首轮撞上去就是 502。
 	p, err := strconv.Atoi(port)
 	if err != nil || p <= 0 || p > 65535 {
 		return fmt.Errorf("端口非法 %s", port)
 	}
-	v4 := net.ParseIP(ip).To4()
-	if v4 == nil {
-		return fmt.Errorf("需要 IPv4: %s", ip)
+	var req []byte
+	if v4 := net.ParseIP(ip).To4(); v4 != nil {
+		req = append([]byte{5, 1, 0, 1}, v4...)
+	} else if v6 := net.ParseIP(ip).To16(); v6 != nil {
+		req = append([]byte{5, 1, 0, 4}, v6...)
+	} else {
+		return fmt.Errorf("地址非法: %s", ip)
 	}
-	req := append([]byte{5, 1, 0, 1}, v4...)
 	req = append(req, byte(p>>8), byte(p&0xff))
 	if _, err := c.Write(req); err != nil {
 		return err
