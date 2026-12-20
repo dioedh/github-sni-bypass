@@ -261,7 +261,7 @@ const (
 	// 同一链路 WiFi 是 0.53s / 0.92s。蜂窝 RTT 高 + 分片重传，正常首字节本就要 4-6s，
 	// 被 3s 误杀后重发一遍，等于自己拖慢自己；128KB 正文传 9.1s 也会被 8s 停滞判据切断。
 	headerToWifi        = 3 * time.Second
-	headerToMobile      = 12 * time.Second
+	headerToMobile      = 6 * time.Second
 	dialPerIPMobile     = 6 * time.Second
 	raceDialRetryMobile = 2500 * time.Millisecond
 	edgeVerifyToMobile  = 5 * time.Second
@@ -289,10 +289,13 @@ const (
 	// 64KB/s 意味着 128KB 的 GitHub 404 页要 2s、一个页面几十个资源要几十秒——
 	// 那就是「转圈点不了」。这个值只用来排序降级，不做判死，避免一时抖动把边缘拔掉。
 	slowBps = 64 * 1024
+	// bpsFastEnough 是「够快，能把页面打开利索」的门槛（字节/秒）。用户口径（2026-12-20）：
+	// 排序以延迟为主，吞吐只要达到这个门槛就算合格，**不比较谁吞吐更高**。
+	// 256KB/s 时 278KB 的仓库页正文约 1.1s，加上握手与子资源仍在可接受范围；
+	// 低于它的边缘降一档沉后，但仍留在候选里（不判死）。
+	bpsFastEnough = 256 * 1024
 	// latSlowMs 是「延迟兜底线」：握手超过它的边缘在排序里降一档。
-	// 吞吐是主排序键（用户口径：以吞吐量排序），但延迟仍必须在考虑范围内——
-	// 一条吞吐 3MB/s 却握手 1.5s 的边缘，首包仍要多等 1.5s，页面首屏感知更差，
-	// 所以这类边缘让给「吞吐够用且首包快」的先上，而不是无条件抢首波。
+	// 排序主键是握手延迟（连得最快的先上），吞吐只当上面那条门槛用。
 	latSlowMs = 1000
 	// bpsMinBytes 是「够不够格拿来做吞吐评分」的响应体下限：小于它的响应（favicon、
 	// 小 JS）耗时全被 RTT 主导，量出来的不是吞吐。
@@ -1649,14 +1652,15 @@ func (p *proxy) rankEdges(host string, ips []string) []string {
 
 // sortByMs 层内排序：**降级不剔除**。
 //
-// 排序口径（2026-12-20 按用户要求改为「吞吐为主、延迟兜底」）：
+// 排序口径（2026-12-20 用户口径修正：**延迟为主，吞吐只当门槛**）：
 //
-//	① 有实测吞吐样本的边缘（bps>0）一律排在「只有握手样本 / 完全没样本」的前面：
-//	   握手快不等于传得动——蜂窝现场一条握手 148ms 的边缘传 10KB 要 12.7s，
-//	   而另一条握手 300ms 的边缘 1MB/s 传完。谁的吞吐高谁先上。
-//	② 有吞吐样本的组内按 bps 降序，但**握手超过 latSlowMs 的降一档**：
-//	   延迟太慢的边缘即使吞吐好看，首包也要多等半秒以上，不能占首波。
-//	③ 没有吞吐样本的组内按实测握手升序（照样先试快的，且超 latSlowMs 的后置）。
+//	① 先分三档，档内一律按实测握手延迟升序（连得最快的先上）：
+//	   档 0 = 有吞吐样本且 ≥ bpsFastEnough（够快，能快速打开页面）；
+//	   档 1 = 没有吞吐样本（还不知道，握手快就给机会；不能因为"未知"沉底）；
+//	   档 2 = 有吞吐样本但 < bpsFastEnough（已证明传不动，沉到最后）。
+//	② 档内主序是握手耗时（ms）升序，没有握手实测的排在有实测的后面。
+//	③ 吞吐**不再参与比较高低**：够门槛就是够，不需要"最高吞吐"。要求最高吞吐会把
+//	   首包快的边缘挤掉，页面打开反而更慢——这正是用户否掉「吞吐为主」的原因。
 //	④ 死的排最后，越早判死的越沉底。
 //
 // 判死项不剔除的理由：旧实现把 dead 整段剔出候选，池子越用越小，现场日志
@@ -1675,27 +1679,22 @@ func sortByMs(ips []string, ms map[string]int64, dead map[string]bool, deadAt ma
 		}
 		live = append(live, ip)
 	}
-	// latBad 把「握手超 latSlowMs」的降档：延时不达标，吞吐再好也不抢首波。
-	latBad := func(ip string) int {
-		if m, ok := ms[ip]; ok && m > latSlowMs {
+	// bpsTier 只回答「够不够快」，不参与比较谁更快：
+	//   0 = 样本达到快速开页门槛；1 = 没样本（未知）；2 = 样本证明传不动。
+	tier := func(ip string) int {
+		v, ok := bps[ip]
+		if !ok || v <= 0 {
 			return 1
 		}
-		return 0
+		if v >= bpsFastEnough {
+			return 0
+		}
+		return 2
 	}
 	sort.SliceStable(live, func(i, j int) bool {
 		a, b := live[i], live[j]
-		bi, bj := bps[a], bps[b]
-		hasI, hasJ := bi > 0, bj > 0
-		if hasI != hasJ {
-			return hasI // 有吞吐样本的在前
-		}
-		if la, lb := latBad(a), latBad(b); la != lb {
-			return la < lb // 延迟达标档在前
-		}
-		if hasI {
-			if bi != bj {
-				return bi > bj // 吞吐高者先上
-			}
+		if ta, tb := tier(a), tier(b); ta != tb {
+			return ta < tb // 够快 → 未知 → 传不动
 		}
 		mi, oi := ms[a]
 		mj, oj := ms[b]
@@ -1703,7 +1702,7 @@ func sortByMs(ips []string, ms map[string]int64, dead map[string]bool, deadAt ma
 			return oi // 有握手实测的在前
 		}
 		if oi {
-			return mi < mj
+			return mi < mj // 主序：连得最快的先上
 		}
 		return false
 	})
@@ -2187,7 +2186,14 @@ const (
 	// bpsSampleMax 是「这次传输的耗时够不够干净」的门槛：只有整段读完在这之内，
 	// 才算没被同页并发挤占，才配当吞吐样本。超过它的只当作慢请求留痕，不参与排序，
 	// 否则并发一高，好边缘会被自己人量成劣化（自伤式降级）。
-	bpsSampleMax = 1500 * time.Millisecond
+	//
+	// 缺陷记录（v5.8.10）：这条 1.5s 门槛是**按 WiFi 定的绝对耗时**，搬到蜂窝上就废了——
+	// 蜂窝一条 278KB 的仓库页本来就要 6–11s，样本一律超门槛被丢，`edges[].bps` 永远是 0，
+	// 排序退化成一味按握手耗时，于是反复选到「握手 200ms、传体 30KB/s」的边缘，
+	// 现场就是主页 25.7s（等头 14.4s + 传体 11.3s）。门槛必须按链路分档，且按**速率**判，
+	// 不能按绝对耗时判——慢链路本来就没有 1.5s 传完的大正文。
+	bpsSampleMax       = 1500 * time.Millisecond
+	bpsSampleMaxMobile = 20 * time.Second
 )
 
 var (
@@ -2697,7 +2703,12 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 下一次选路就能把「握手快但一传大文件就掉速」的边缘排到后面去。
 	// 同样只采信「干净样本」：耗时超过 bpsSampleMax 的传输可能只是被同页并发挤占，
 	// 拿来当吞吐会把自己正在用的好边缘量成劣化，形成换边自伤。
-	if d := time.Since(tReady); d < bpsSampleMax {
+	// 门槛按出口分档：WiFi 1.5s（快链路的干净样本），蜂窝 20s（慢链路只有长传输才是真样本）。
+	sampleMax := bpsSampleMax
+	if mobile {
+		sampleMax = bpsSampleMaxMobile
+	}
+	if d := time.Since(tReady); d < sampleMax {
 		p.noteEdgeSpeed(host, ui, n, d)
 	}
 	logSlowReq(host, resp.StatusCode, t0, tReady, n)
