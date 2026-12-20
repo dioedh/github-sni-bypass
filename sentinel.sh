@@ -138,25 +138,6 @@ rst_streak=0
 # 重拉本身带冷却（ST_REVIVE_COOLDOWN），避免服务起不来时每分钟反复重拉。
 REVIVE_COOL=${ST_REVIVE_COOLDOWN:-120}
 revive_at=0
-revive_guard() {
-  # v5.8.6 判据补齐 ghrp：旧判据只认 ciadpi 与 443 规则，ghrp 单独死掉时
-  # revive_guard 一直 return 0，ghrp_health_guard 又在 pidof ghrp 为空时早退，
-  # 两处都当「没我事」，于是 443 无人监听、前台整页不通（实测 kill 掉 ghrp 后
-  # 12 秒内无人接管，直到手工删打点重跑 service.sh 才恢复）。
-  _rv_need=0
-  [ -z "$(pidof ciadpi)" ] && _rv_need=1
-  rules_ok || _rv_need=1
-  [ "${GHRP_ENABLE:-1}" = "1" ] && [ -z "$(pidof ghrp)" ] && _rv_need=1
-  [ "$_rv_need" = "1" ] || return 0
-  now=$(date +%s)
-  [ "$now" -lt "${revive_at:-0}" ] 2>/dev/null && return 0
-  log "巡检：代理/反代进程或重定向规则缺失（ciadpi=$(pidof ciadpi | awk '{print $1}') ghrp=$(pidof ghrp | awk '{print $1}')），重拉 service.sh"
-  GHSNI_NO_SENTINEL=1 sh "$MODDIR/service.sh" >> "$LOG" 2>&1
-  rc=$?
-  [ "$rc" = "3" ] && log "重拉被选主判据挡住（另一个 service.sh 正在跑）"
-  revive_at=$((now + REVIVE_COOL))
-  return 0
-}
 
 
 # v1.6.3：优先级维护（ST_PRIO=1 默认开）
@@ -387,10 +368,12 @@ tick() {
   # 证书监控通知不再靠轮询：lib/certack.sh 在 post-fs-data 阶段把用户 CA 登记为
   # "已确认"，CertificateMonitor 的 pending 恒为 0，通知压根不生成（源码判据见该文件）。
   # 这里不再做任何周期性 dumpsys，常态零额外开销。
-  # v2.4.0：代理/规则健康判定收敛到唯一负责人 fallback.sh 的 guard（每 60s 一次，
-  # 它处理「代理死但规则还挂着」这个真故障，并按 ST_FB_TRY_EVERY 节流重试拉起主路径，不回纯直连）。
-  # 只有把兜底层整体关掉（ST_FB=0）时，才由哨兵自己承担这项巡检，避免两处重复判断。
-  if [ "${ST_FB:-1}" = "1" ]; then :; else revive_guard; fi
+  # v2.4.0→v5.9.6：这里原本是「代理/规则健康判定 + 发现进程缺失就重拉 service.sh」。
+  # 已删：那是静默自愈——进程死了、规则被别的模块冲掉了，它会在后台悄悄复活，
+  # 前端只表现为偶发异常，日志里查不到任何一次「当场死过」的证据（用户原话：
+  # 「它给我们拉起来，我根本就查不到任何问题」）。现在进程缺失就是缺失：
+  # 443 没人监听、页面直接不通，故障可见，原因留在 ghrp.log / svc.end。
+  # 规则链序维护保留（那是「谁插队」的可见事实，不是复活进程）。
   # v1.6.3：优先级维护——本模块要让位给别的模块时自动抢回链首
   # v3.3.0：先校验一遍链序（uid0 例外必须在所有 REDIRECT 之前），被顶下去就拉回来。
   # 这一步很便宜（两次 iptables -L），但能挡住「规则越插越多把放行顶到链尾」这类渐进性自环。
@@ -416,15 +399,9 @@ tick() {
   if [ "${GHRP_ENABLE:-0}" = "1" ] && type hint_periodic_guard >/dev/null 2>&1; then
     hint_periodic_guard
   fi
-  # v2.3.0：兜底自检（默认 60s）。只处理一种真故障——代理死了但 443 重定向还挂着，
-  # 那时 GitHub 全被导向无人监听的端口、秒拒，比不通更糟。轻量：两次 iptables -S + pidof。
-  if [ "${ST_FB:-1}" = "1" ] && [ -f "$MODDIR/fallback.sh" ]; then
-    now_f=$(date +%s)
-    if [ "${FB_NEXT:-0}" -le "$now_f" ] 2>/dev/null; then
-      FB_NEXT=$((now_f + ${ST_FB_EVERY:-60}))
-      sh "$MODDIR/fallback.sh" guard >> "$LOG" 2>&1
-    fi
-  fi
+  # v2.3.0→v5.9.6：原先这里每 60s 调 fallback.sh guard 做兜底自愈（代理死了就把
+  # 重定向摘掉回直连）。已删，理由同上：兜底会在后台把故障吞掉，前台只是「偶尔快偶尔慢」，
+  # 真正的进程崩溃与规则丢失永远不会留下可追的记录。
   log_rotate
   # 动态 /32 对账：rules_ok 只校验静态网段，看不见动态的那几条，这里每轮补一次。
   ( . "$MODDIR/hosts-conf.sh" 2>/dev/null; dyn_apply ) >> "$LOG" 2>&1
