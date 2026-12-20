@@ -262,6 +262,12 @@ var (
 
 const (
 	dialPerIP = 3 * time.Second
+	// netWaitStep/netWaitTries：开机窗口「本机还没有网」的等待口径，约 9 秒。
+	// 开机后 ghrp 往往先于 WiFi 关联/蜂窝附着就绪，这段时间 connect 立刻返回
+	// network is unreachable（实测 16 个候选 6ms 全灭），旧实现直接回 502，
+	// 用户开机第一眼就是坏页面。等网络就绪的代价远小于一次 502。
+	netWaitStep  = 300 * time.Millisecond
+	netWaitTries = 30
 	raceN     = scanGroupSize // 每波并发握手的候选条数 = 一组 4 条，组间串行推进
 	// raceWaves 只封顶，不固定：真实波次由候选条数决定（见 raceWavesFor）。
 	// 旧值固定 2 是 v5.2.8 的真缺陷：候选池铺全后资源域有 36 条（v6 12 + v4 24），
@@ -1836,6 +1842,31 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 }
 
 // prefOf 取该域当前选中的边缘。
+// isNetDown 报告这个错误是不是「本机此刻还没有可用网络」，而不是上游拒绝。
+// 开机后 ghrp 往往先于 WiFi 关联 / 蜂窝附着就绪：这时 connect 立刻被内核打回
+// ENETUNREACH / ENETDOWN / EHOSTUNREACH，表现为「16 个候选 6ms 全灭」。
+// 区分这两类很关键：上游坏要立刻换边缘，没网只能等——把前者当后者会白等，
+// 把后者当前者就是开机第一眼一个 502 坏页面。
+func isNetDown(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	for _, kw := range []string{"network is unreachable", "network is down", "no route to host"} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	var se *os.SyscallError
+	if errors.As(err, &se) {
+		if en, ok := se.Err.(syscall.Errno); ok {
+			return en == syscall.ENETUNREACH || en == syscall.ENETDOWN || en == syscall.EHOSTUNREACH
+		}
+	}
+	var en syscall.Errno
+	return errors.As(err, &en) && (en == syscall.ENETUNREACH || en == syscall.ENETDOWN || en == syscall.EHOSTUNREACH)
+}
+
 func (p *proxy) prefOf(host string) string {
 	p.edgeMu.Lock()
 	defer p.edgeMu.Unlock()
@@ -3114,6 +3145,20 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	coldStart := p.prefOf(host) == ""
 
 	resp, err := tr.RoundTrip(out)
+	// 开机窗口：本机网络还没起来（WiFi 关联 / 蜂窝附着都没完成）时，内核直接以
+	// 「network is unreachable」把 connect 打回，16 个候选在 6ms 内全灭。
+	// 这不是上游坏，是还没有网；把 502 立刻甩给用户，就是他开机第一眼看到的坏页面。
+	// 这里等它，最多 netWaitTries × netWaitStep（约 9s），网络一通就继续原请求。
+	if err != nil && out.Body == nil && isNetDown(err) {
+		for _t := 0; _t < netWaitTries && isNetDown(err) && r.Context().Err() == nil; _t++ {
+			log.Printf("上游 %s 暂不可达（本机网络未就绪，%v 后重试第 %d 次）", host, netWaitStep, _t+1)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(netWaitStep):
+			}
+			resp, err = tr.RoundTrip(out.Clone(r.Context()))
+		}
+	}
 	if err != nil {
 		log.Printf("上游失败 %s: %v（冷启动=%v）", r.URL, err, coldStart)
 		if replayable && !coldStart {
