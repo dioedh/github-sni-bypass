@@ -1713,7 +1713,18 @@ func socks5(c net.Conn, ip, port string) error {
 // 换边缘会连带清掉其它域的空闲连接，等于让整页资源重走 TCP + TLS。
 func (p *proxy) newUpstreamTransport() *http.Transport {
 	return &http.Transport{
-		ForceAttemptHTTP2:   true,
+		// 根因（v5.8.6 返工）：上游必须走 HTTP/1.1，不能开 h2。
+		// h2 把一条连接上的所有并发流复用在一起，仓库主页一次开 30 多个子域请求，
+		// 每个域只留 1 条 h2 连接 —— 于是某条边缘一旦开始静默丢包，整页几十个
+		// 请求会同时挂在那一条连接上一起等 5s 首响应超时，而 h2 的流无法换连接重放。
+		// 现场读数（2026-12-20）：ghrp.log「上游失败」1771 行，失败原因全部是
+		// `http2: timeout awaiting response headers`，而「换边缘重放成功」只有 5 次
+		// ——重放对 h2 近乎失效，这就是「主页一直转圈、点不动」的成因。
+		// h1 下一条连接只跑一个请求：坏边缘只拖住它自己那一个，其余请求走别的连接，
+		// 且失败后 replayOut 换边能真正生效（h1 可用)。
+		ForceAttemptHTTP2: false,
+		// TLSNextProto 给一个非 nil 空表，禁止 net/http 在 TLS 后协商 h2。
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
 		// 首响应超时：竞速只判到 TLS 握手，握得上不等于边缘在服务这个前端。
 		// 实测 185.199.108.133 对 objects.githubusercontent.com 握手 233ms，
 		// 之后一个字节都不回，前台就是 12-20s 挂死。把预算压到 5s，让它尽早进换边缘重放。
