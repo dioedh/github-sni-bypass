@@ -1502,7 +1502,11 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 		log.Printf("上游 %s:443 建连（%s）", ip, host)
 		// 竞速只证明了「握得上」。这里再验一次首响应码：不合格就当场判死这条 (域,IP)，
 		// 直接进下一波竞速，不把坏边缘交给请求阶段去等 5s 超时 + 3 次重放。
-		if !p.edgeVerified(host, ip) && !p.verifyEdgeFirstResponse(ctx, host, ip, directHost) {
+		// 蜂窝例外（2026-12-20 实测）：这条链路本身 30–80% 丢包，校验要再拨一次，
+		// 5s 预算经常不够，于是把 20.205.243.166 这类完全可用的边缘判成「首响应不合格」，
+		// 24 个候选一路撞空直接 502，冷启动 10–17s 就是这么来的。蜂窝上真正的请求
+		// 本身就是最准的检验：它带回真实响应，坏了还有 replayOut 换边，不必双拨。
+		if !p.isMobile() && !p.edgeVerified(host, ip) && !p.verifyEdgeFirstResponse(ctx, host, ip, directHost) {
 			if ctx.Err() == nil {
 				p.markEdgeDead(host, ip)
 				log.Printf("竞速胜出但首响应不合格（%s）：%s，已判坏边缘并继续下一波", ip, host)
