@@ -2407,9 +2407,17 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		log.Printf("上游 %s 回了可疑响应 %d（只留痕，不判死边缘）", host, resp.StatusCode)
 	}
 	// 出口判据：本次请求真实连上的上游 IP 落在 rmnet* 上就走蜂窝回写路径。
+	// 同时把结论写进全局链路状态：蜂窝与 WiFi 的首响应/拨号/暂停预算不同，
+	// 下一次请求开始选路时（dialUpstream 里读 p.isMobile()）就要用对那套预算。
+	// 缺陷记录（v5.8.6）：setMobile 一度只有定义、没有任何调用点，
+	// 结果蜂窝下一直跑 WiFi 预算（首响应 3s、拨号 3s、竞速 width=6），
+	// 表现就是「有时秒开、有时整页转圈」，且与链路质量对不上。
 	var n int64
 	ui := uc.get()
-	if ui != "" && routeIsMobile(ui) {
+	if ui != "" {
+		p.setMobile(routeIsMobile(ui))
+	}
+	if ui != "" && p.isMobile() {
 		n, _ = p.forwardResponseMobile(w, out, resp)
 	} else {
 		n, _ = forwardResponse(w, resp)
