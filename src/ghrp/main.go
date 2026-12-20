@@ -1010,6 +1010,25 @@ func (p *proxy) noteEdgeSpeed(host, ip string, n int64, d time.Duration) {
 	p.edgeMu.Unlock()
 }
 
+// markEdgeSlow 把一条 (域,IP) 当场标成「劣化」：握手/首响应都正常，但正文传不动。
+// 蜂窝现场（2026-12-20）10KB 资源传 12.7s≈0.8KB/s，而同轮其它请求 1MB/s 以上，
+// 说明这条链路在传输阶段丢包重传——握手排名看不见它，只有吞吐样本能把它压到后面。
+func (p *proxy) markEdgeSlow(host, ip string) {
+	if host == "" || ip == "" {
+		return
+	}
+	k := edgeKey(host, ip)
+	p.edgeMu.Lock()
+	st := p.edges[k]
+	if st == nil {
+		st = &edgeState{}
+		p.edges[k] = st
+	}
+	st.bps = slowBps / 4
+	st.bpsAt = time.Now()
+	p.edgeMu.Unlock()
+}
+
 // resetEdgeSpeed 清空全部吞吐评分。链路一换（WiFi ↔ 蜂窝），吞吐的历史样本
 // 就是另一条链路的结论，必须作废重测；握手耗时（ms）保留，它与链路相关性小。
 func (p *proxy) resetEdgeSpeed() {
@@ -2119,6 +2138,10 @@ func copyRespHeaders(w http.ResponseWriter, resp *http.Response) {
 // 落在 rmnet* 上就是蜂窝。按 IP 记忆 60 秒，纯缓存、不改变判定口径。
 const (
 	bodyStallMobile = 15 * time.Second
+	// bodyStallFirst 是「首块正文」的等待上限：响应头已经回来、正文第一块却迟迟不来，
+	// 是蜂窝丢包重传的典型形态（实测 10KB 拖 12.7s）。此时一个字节都还没写给客户端，
+	// 换边缘重放代价为零，所以首块只给 3.5s，超过就换，而不是陪着等 15s。
+	bodyStallFirst = 3500 * time.Millisecond
 	bodyResumeMax   = 3
 	routeCacheTTL   = 60 * time.Second
 	// 蜂窝上「小响应体」先整段读完再回写：静态资源（githubassets 的 js/css/svg）
@@ -2199,11 +2222,74 @@ func routeIsMobile(ip string) bool {
 	return mobile
 }
 
-// forwardResponseMobile 蜂窝出口的回写：体停滞判死 + Range 续取。
-func (p *proxy) forwardResponseMobile(w http.ResponseWriter, out *http.Request, resp *http.Response) (int64, error) {
+// forwardResponseMobile 蜂窝出口的回写：首块等太久就换边重放，其余交给 copyBodyResume。
+//
+// 为什么要单独盯「首块」：蜂窝现场（2026-12-20）同一批 URL 时快时慢，慢的那条
+// 是「响应头回来了、正文第一块十几秒才到」——15s 停滞阀值刚好卡在它之后，
+// 用户看到的就是「白屏转圈，然后突然全出来」。此时我们还一个字节都没写给客户端，
+// 换边缘重放是安全且免费的；一旦等下去，这十几秒就是纯损失。
+// 正常响应首块就在一个 RTT 内到达，这一步不增加任何等待。
+func (p *proxy) forwardResponseMobile(w http.ResponseWriter, out *http.Request, resp *http.Response, ip string, replay func() (*http.Response, error)) (int64, error) {
+	host := hostOnly(out.Host)
+	var first []byte
+	if resp.ContentLength != 0 {
+		b, err := readChunk(resp.Body, bodyStallFirst)
+		if err != nil && len(b) == 0 {
+			resp.Body.Close()
+			if replay != nil {
+				log.Printf("首块 %s 在 %s 内没到（%v），换边缘重放", host, bodyStallFirst, err)
+				p.markEdgeSlow(host, ip)
+				if r2, e2 := replay(); e2 == nil {
+					if b2, e3 := readChunk(r2.Body, bodyStallFirst); len(b2) > 0 {
+						resp = r2
+						first = b2
+					} else {
+						r2.Body.Close()
+						log.Printf("换边缘首块仍未到（%s，%v）", host, e3)
+					}
+				}
+			}
+		} else {
+			first = b
+		}
+	}
 	copyRespHeaders(w, resp)
 	w.WriteHeader(resp.StatusCode)
-	return p.copyBodyResume(w, out, resp)
+	var n int64
+	if len(first) > 0 {
+		wn, _ := w.Write(first)
+		n += int64(wn)
+	}
+	m, err := p.copyBodyResumeFrom(w, out, resp, n)
+	return n + m, err
+}
+
+// readChunk 读第一块正文，连续 stall 内没有新字节即返回（不读到 EOF，只求首块）。
+func readChunk(src io.Reader, stall time.Duration) ([]byte, error) {
+	type res struct {
+		b   []byte
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		buf := make([]byte, 32*1024)
+		n, err := src.Read(buf)
+		if n > 0 {
+			b := make([]byte, n)
+			copy(b, buf[:n])
+			ch <- res{b: b}
+			return
+		}
+		ch <- res{err: err}
+	}()
+	t := time.NewTimer(stall)
+	defer t.Stop()
+	select {
+	case r := <-ch:
+		return r.b, r.err
+	case <-t.C:
+		return nil, errBodyStall
+	}
 }
 
 // copyBodyStall 边读边写，连续 stall 秒没有新字节就返回 errBodyStall（已写字节数照常返回）。
@@ -2266,7 +2352,8 @@ func resumable(resp *http.Response) bool {
 }
 
 // copyBodyResume 在蜂窝出口上回写响应体：停滞就关掉这条上游、带 Range 从已写位置续取。
-func (p *proxy) copyBodyResume(w http.ResponseWriter, out *http.Request, resp *http.Response) (int64, error) {
+// pre 是调用方已经写给客户端的字节数（首块），续取的起点必须把它算进去，否则会重复写。
+func (p *proxy) copyBodyResumeFrom(w http.ResponseWriter, out *http.Request, resp *http.Response, pre int64) (int64, error) {
 	host := hostOnly(out.Host)
 	var written int64
 	resumes := 0
@@ -2293,7 +2380,7 @@ func (p *proxy) copyBodyResume(w http.ResponseWriter, out *http.Request, resp *h
 		}
 		resumes++
 		req := out.Clone(out.Context())
-		req.Header.Set("Range", "bytes="+strconv.FormatInt(written, 10)+"-")
+		req.Header.Set("Range", "bytes="+strconv.FormatInt(pre+written, 10)+"-")
 		if et := resp.Header.Get("ETag"); et != "" {
 			req.Header.Set("If-Range", et)
 		}
@@ -2307,7 +2394,7 @@ func (p *proxy) copyBodyResume(w http.ResponseWriter, out *http.Request, resp *h
 			log.Printf("体停滞续取未获 206（%s 回 %d），停止续取（已写 %d B）", host, r2.StatusCode, written)
 			return written, err
 		}
-		log.Printf("体停滞续取 %s 第 %d 次：从 %d B 起", host, resumes, written)
+		log.Printf("体停滞续取 %s 第 %d 次：从 %d B 起", host, resumes, pre+written)
 		resp = r2
 	}
 }
@@ -2446,7 +2533,11 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mobile := ui != "" && p.isMobile()
 	var n int64
 	if mobile {
-		n, _ = p.forwardResponseMobile(w, out, resp)
+		var replay func() (*http.Response, error)
+		if replayable && r.Method == http.MethodGet {
+			replay = func() (*http.Response, error) { return p.replayOut(out, r) }
+		}
+		n, _ = p.forwardResponseMobile(w, out, resp, ui, replay)
 	} else {
 		n, _ = forwardResponse(w, resp)
 	}
