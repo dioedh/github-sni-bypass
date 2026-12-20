@@ -28,6 +28,31 @@ state_init() {
   chmod 711 "$STATE_DIR" 2>/dev/null
 }
 
+# 存储写入的唯一入口：新内容先落临时文件 → 确认非空 → 原子替换。
+# 直接 `> 目标` 会先把原文件截成 0 字节再写，这中间任何读取都拿到空内容；
+# 存储是唯一真源，顺序必须是「新的到位，旧的才让位」，宁可这次不更新，也不许出现空窗。
+# 用法：store_put <目标文件> <内容>
+#       store_put <目标文件> - < 内容
+store_put() {
+  _sp_f=$1; _sp_v=$2
+  _sp_d=${_sp_f%/*}
+  mkdir -p "$_sp_d" 2>/dev/null
+  _sp_t="$_sp_d/.${_sp_f##*/}.$$"
+  if [ "$_sp_v" = "-" ]; then
+    cat > "$_sp_t" 2>/dev/null
+  else
+    printf '%s\n' "$_sp_v" > "$_sp_t" 2>/dev/null
+  fi
+  # 只判 -s 不够：空串会写进一个换行，1 字节同样是 -s 为真，照样把原文件清成空行。
+  # 所以必须确认里面有实字符，否则视为这次没有新内容，直接放弃、原文件原样保留。
+  if [ -s "$_sp_t" ] && grep -q '[^[:space:]]' "$_sp_t" 2>/dev/null; then
+    chmod 644 "$_sp_t" 2>/dev/null
+    mv -f "$_sp_t" "$_sp_f" 2>/dev/null && return 0
+  fi
+  rm -f "$_sp_t" 2>/dev/null
+  return 1
+}
+
 # 死垃圾回收。只删「确定没用」的东西，不碰任何在用的状态：
 #   1) pb.<pid> 工作目录：进程不在了就是被强杀留下的（trap 挡不住 SIGKILL）
 state_gc() {

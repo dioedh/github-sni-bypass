@@ -1,3 +1,15 @@
+## 5 系最终预览版（build 361）：缓存与存储物理分层，存储写入改原子替换
+
+- **定性**：模块里此前被叫「缓存」的东西分两类，物理上不该混。存储 = `/data/adb/github-sni-bypass/`，root 独占、重启不丢、重装模块不丢、丢了就是真丢；缓存 = `/data/local/tmp/ghsni/`，派生可重建，被系统清掉或重测几分钟就能长回来。
+- **存储侧**（唯一真源）：`meta.cidrs`、`meta.raw.json`、`meta.src`、`meta.stamp`、`hint-all`、`dyn`、`meta.tab`、`hint.ttl`、`hint.carry`、`hint.borrow`、**新增 `ciadpi.params`**。
+- **缓存侧**（派生）：`hint`（`hint-all` 的热副本，降权 ghrp 只能读这个）、`meta.json`、`edgefail`、`scan`、`http`、`hook`。
+- **新增 `store_put`（`lib/state.sh`）**：写临时文件 → 确认含实字符 → `mv -f` 原子替换。以前 6 处直接 `> 目标`，会先把真源截成 0 字节再写，中间任何读取都拿到空内容（正是"名单空掉"的形态）。顺序统一为**新的先到位，旧的才让位**。
+- **只判非空不够**：空串会写进一个换行，1 字节同样 `-s` 为真，仍会把原文件清成空行——实测踩到，改为 `grep -q '[^[:space:]]'` 判实字符。传空 / 纯空白 / stdin 空一律 `return 1`，原文件一字不动。
+- **接入点**：`lib/ghrp.sh` 2 处（`hint-all`）、`lib/hint.sh` 3 处（`hint.ttl` / `hint.carry` / `hint.borrow`）、`lib/meta.sh` 4 处（`META_STAMP` / `META_SRC_FILE` / `META_FAIL`）、`service.sh` 的 `ciadpi -y` 落点。
+- **`ciadpi.params` 从 tmp 迁进存储**：ciadpi 以 root 起，写得进 `/data/adb`；这份是每条 IP 实测出来的分片参数，重建要逐 IP 重试，用户侧就是"每个站第一次又转半天"。设备实测现场是 **0 字节 + 旁边一个 1871 字节的 `.bak`**：上一轮以 `kill -9` 收场，`-y` 没落盘，缓存归零。
+- **防回退闸**：`tools/check.ps1` 新增第 30 项——`lib/state.sh` 必须提供 `store_put`；任何脚本出现 `> "$STATE_DIR…"` / `> "$META_…"` 截断写即 FAIL；`ciadpi -y` 必须指向 `STATE_DIR`。
+- **设备实测**：`store_put` 写新 → `rc=0` 内容替换；传空串 / stdin 空 / 纯空白 → `rc=1` 且原文件不变；无临时文件残留；四个改动脚本 `sh -n` 全过。
+
 ## 5 系最终版（build 360）：把五项验收固化为唯一判据，写进介绍与源码
 
 - **动机**：五项（规则就位 / 多域连通 / 并发泄漏 / 缓存时效 / 双向切换）覆盖了这个模块的全部核心点，是真正的交付标准。此前只活在对话里，出包时不跑、不同步就会漂。

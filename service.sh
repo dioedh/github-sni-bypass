@@ -42,9 +42,12 @@ type sysdns_gc >/dev/null 2>&1 && sysdns_gc
 #   scan           扫描结果（域 IP 耗时 时间戳）
 #   edgefail       坏边缘表（host ip 时间 存活期）
 #   hint           候选池热快照
-#   ciadpi.params  ciadpi 每条 IP 试出来的分片参数
+#   ciadpi.params  见下：这条不进 tmp，进 STATE_DIR 存储
 #   probe          探测缓存
 # 混成一个文件会出问题：任何一类的清理、格式变更都会连带毁掉其余几类。
+# ciadpi.params 例外：ciadpi 以 root 起，能把文件写在 /data/adb；这份内容是每条 IP
+# 实测出来的分片参数，重建要逐 IP 重试（用户侧就是"每个站第一次都转半天"），
+# 属于存储不属于缓存，放 tmp 会被系统清理、且停机必须 SIGTERM 才落盘，重启一次就归零。
 GHSNI_ROOT=${GHSNI_ROOT:-/data/local/tmp/ghsni}
 mkdir -p "$GHSNI_ROOT" 2>/dev/null
 # ghrp 以 uid 2000 跑，要能在这个根下建 http/ 并写 scan/edgefail/hint/probe。
@@ -65,7 +68,7 @@ if [ "${ST_ARG_AUTO:-0}" = "1" ]; then
   # 根因（v5.9.6）：不给 -y 时这份缓存只在内存里，ciadpi 每次启动都是空的，
   # 开机后头两枪就必然撞在「这条 IP 还没试过参数、静默丢包等超时」上（实测 6.4s 后 502）。
   # /data/local/tmp 跨重启保留，等于让参数缓存和我们自己的资源缓存一样活过重启。
-  ARGS="$ARGS -A ${ST_ARG_AUTO_SPEC:-t,r,s,n} -L ${ST_ARG_AUTO_MODE:-2} -T ${ST_ARG_AUTO_T:-5} -u ${ST_ARG_AUTO_CACHE:-604800} -y ${GHSNI_ROOT:-/data/local/tmp/ghsni}/ciadpi.params"
+  ARGS="$ARGS -A ${ST_ARG_AUTO_SPEC:-t,r,s,n} -L ${ST_ARG_AUTO_MODE:-2} -T ${ST_ARG_AUTO_T:-5} -u ${ST_ARG_AUTO_CACHE:-604800} -y ${STATE_DIR:-/data/adb/github-sni-bypass}/ciadpi.params"
 fi
 
 # ---- 系统证书库：选主之前先装配 ----
@@ -254,8 +257,9 @@ fi
 
 # 停掉旧实例
 #
-# 必须优雅停：ciadpi 的 -y 参数缓存只在正常退出时才写盘（实测 SIGTERM 后
-# /data/local/tmp/ghsni/ciadpi.params 立刻出现 750 字节、按 IP 一条；kill -9 则什么都不留）。
+# 必须优雅停：ciadpi 的 -y 参数表只在正常退出时才写盘（实测 SIGTERM 后
+# 参数文件立刻出现 750 字节、按 IP 一条；kill -9 则什么都不留）。
+# 落点是 STATE_DIR（存储）：开机自启、重装模块都不丢，只有 kill -9 才会丢这一轮新学的。
 # 旧实现一律 kill -9，等于每次重启都把「哪条 IP 用哪套分片参数」全丢掉，
 # 开机后头几枪又得逐条现场试参（静默丢包等超时），就是那两次 502。
 # 顺序：TERM → 等最多 3s → 仍在才 KILL。

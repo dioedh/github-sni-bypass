@@ -816,15 +816,15 @@ hint_build() {
       [ "$_hb_ttl" -gt "${TTL_MAX:-600}" ] && _hb_ttl=${TTL_MAX:-600}
       ;;
   esac
-  [ -n "$_hb_out" ] && printf '%s\n' "$_hb_ttl" > "${STATE_DIR:-/data/adb/github-sni-bypass}/hint.ttl" 2>/dev/null
+  [ -n "$_hb_out" ] && store_put "${STATE_DIR:-/data/adb/github-sni-bypass}/hint.ttl" "$_hb_ttl" 2>/dev/null
   if [ "${_hb_carry:-0}" -gt 0 ]; then
-    printf '%s\n' "$_hb_carry" > "${STATE_DIR:-/data/adb/github-sni-bypass}/hint.carry" 2>/dev/null
+    store_put "${STATE_DIR:-/data/adb/github-sni-bypass}/hint.carry" "$_hb_carry" 2>/dev/null
   else
     rm -f "${STATE_DIR:-/data/adb/github-sni-bypass}/hint.carry" 2>/dev/null
   fi
   # 借用条数落盘只为可观测：借用不改变准入判据，借来的地址同样是本轮已过证书自证的地址。
   if [ "${_hb_borrowed:-0}" -gt 0 ]; then
-    printf '%s\n' "$_hb_borrowed" > "${STATE_DIR:-/data/adb/github-sni-bypass}/hint.borrow" 2>/dev/null
+    store_put "${STATE_DIR:-/data/adb/github-sni-bypass}/hint.borrow" "$_hb_borrowed" 2>/dev/null
   else
     rm -f "${STATE_DIR:-/data/adb/github-sni-bypass}/hint.borrow" 2>/dev/null
   fi

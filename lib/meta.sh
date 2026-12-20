@@ -193,21 +193,21 @@ meta_refresh() {
       _o6=$(meta_parse6)
       [ -n "$_o6" ] && printf '%s\n' "$_o6" | meta_store6
       [ -z "$_o6" ] && { _d6=$(meta_derive6); [ -n "$_d6" ] && printf '%s\n' "$_d6" | meta_store6; }
-      date +%s > "$META_STAMP" 2>/dev/null
-      echo "$_src" > "$META_SRC_FILE" 2>/dev/null
+      store_put "$META_STAMP" "$(date +%s)" 2>/dev/null
+      store_put "$META_SRC_FILE" "$_src" 2>/dev/null
       meta_sync_public "$_src"
       rm -f "$META_FAIL" 2>/dev/null
       META_SRC=$_src
       return 0
     fi
-    [ "$_now" -gt 0 ] && echo "$_now" > "$META_FAIL" 2>/dev/null
+    [ "$_now" -gt 0 ] && store_put "$META_FAIL" "$_now" 2>/dev/null
   fi
 
   # 二、本地派生（不再有 RIPE ASN 备用源）
   if [ -n "$_dm" ]; then
     printf '%s\n' "$_dm" | meta_store
-    date +%s > "$META_STAMP" 2>/dev/null
-    echo derive > "$META_SRC_FILE" 2>/dev/null
+    store_put "$META_STAMP" "$(date +%s)" 2>/dev/null
+    store_put "$META_SRC_FILE" derive 2>/dev/null
     META_SRC=derive
     return 0
   fi

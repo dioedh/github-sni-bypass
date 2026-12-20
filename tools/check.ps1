@@ -1343,9 +1343,9 @@ if ($null -eq $selfTest) {
 $distDir2 = Join-Path $Root 'dist'
 if (Test-Path -LiteralPath $distDir2) {
     $odd2 = @(Get-ChildItem -LiteralPath $distDir2 -Filter *.zip -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notmatch '(-v\d+\.\d+\.\d+|-\d+\s*系最终版)\.zip$' })
+        Where-Object { $_.Name -notmatch '(-v\d+\.\d+\.\d+|-\d+\s*系最终(?:预览)?版)\.zip$' })
     if ($odd2.Count -gt 0) {
-        Add-Result 'FAIL' ("dist 里有认不出命名的 zip：" + (($odd2 | Select-Object -First 6 | ForEach-Object { $_.Name }) -join '、') + "；改成 <id>-v<主>.<次>.<修>.zip 或 <id>-<主> 系最终版.zip，或删掉")
+        Add-Result 'FAIL' ("dist 里有认不出命名的 zip：" + (($odd2 | Select-Object -First 6 | ForEach-Object { $_.Name }) -join '、') + "；改成 <id>-v<主>.<次>.<修>.zip 或 <id>-<主> 系最终版.zip / <id>-<主> 系最终预览版.zip，或删掉")
     }
 }
 
@@ -1709,6 +1709,46 @@ foreach ($goalIntro in @('README.txt', 'README.md')) {
         Add-Result 'OK' "$goalIntro 已写明五项终极验收"
     } else {
         Add-Result 'FAIL' "$goalIntro 没有『五项终极验收』章节：平台介绍上必须能直接看到这五条"
+    }
+}
+
+# 30) 存储写入口：存储目录只许原子写，禁止截断写把真源清空
+#     判据：lib/state.sh 必须提供 store_put；任何脚本不得用 `> 存储文件` 直接覆盖；
+#     ciadpi 的 -y 参数表必须落在 STATE_DIR（存储），不许落在 /data/local/tmp（缓存）。
+$stateSh = Join-Path $Root 'lib/state.sh'
+if (-not (Test-Path -LiteralPath $stateSh)) {
+    Add-Result 'FAIL' '缺 lib/state.sh：存储写入口 store_put 必须在这里'
+} elseif (([IO.File]::ReadAllText($stateSh, [Text.Encoding]::UTF8)) -notmatch 'store_put\s*\(\)') {
+    Add-Result 'FAIL' 'lib/state.sh 没有 store_put：存储写入必须走临时文件 + mv 原子替换'
+} else {
+    Add-Result 'OK' 'lib/state.sh 提供 store_put（临时文件 → 非空校验 → mv 原子替换）'
+}
+$truncPat = '>\s*"\$\{?STATE_DIR|>\s*"\$META_(STAMP|SRC_FILE|FAIL)"'
+$truncHits = @()
+foreach ($shFile in @(Get-ChildItem -LiteralPath $Root -Filter '*.sh' -File -ErrorAction SilentlyContinue) +
+                    @(Get-ChildItem -LiteralPath (Join-Path $Root 'lib') -Filter '*.sh' -File -ErrorAction SilentlyContinue)) {
+    $n = 0
+    foreach ($ln in [IO.File]::ReadAllLines($shFile.FullName, [Text.Encoding]::UTF8)) {
+        $n++
+        if ($ln -match $truncPat -and $ln -notmatch 'store_put') {
+            $truncHits += ("{0}:{1}" -f $shFile.Name, $n)
+        }
+    }
+}
+if ($truncHits.Count -gt 0) {
+    Add-Result 'FAIL' ('存储被截断写（先清空再写，中间读到空）：' + ($truncHits -join '、') + '；改用 store_put')
+} else {
+    Add-Result 'OK' '存储目录无截断写：全部经 store_put 原子替换'
+}
+$svcSh = Join-Path $Root 'service.sh'
+if (-not (Test-Path -LiteralPath $svcSh)) {
+    Add-Result 'FAIL' '缺 service.sh'
+} else {
+    $svcText = [IO.File]::ReadAllText($svcSh, [Text.Encoding]::UTF8)
+    if ($svcText -match '-y\s+\$\{STATE_DIR') {
+        Add-Result 'OK' 'ciadpi -y 参数表落在 STATE_DIR（存储，重启不丢）'
+    } else {
+        Add-Result 'FAIL' 'ciadpi 的 -y 参数表不在 STATE_DIR：放 tmp 会被清、重启即归零'
     }
 }
 
