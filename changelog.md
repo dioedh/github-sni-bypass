@@ -11,6 +11,11 @@
   - 常量改名去掉"Mobile/WiFi"语义：`headerFast/headerSlow`、`dialPerIPSlow`、`raceDialRetrySlow`、`edgeVerifyToSlow`、`bpsSampleMaxSlow`、`bodyStallSlow`。
   - `mobile` 字段降级为诊断：只写日志、切网清样本，不参与任何预算；`resetLinkState` 增加 `resetLinkSample()`（切网即清零档位与计数）。
   - `tools/check.local.ps1` 的 `transportFor` 判据同步改为 `p.slowLink()`。
+- **追加修复（同一版本内，装机前未验收）**：镜像回落直连被 Host/SNI 污染。
+  - **现象**：用户"用流量加载主页、仓库主页，子域还是好慢，发布二三十秒才出来"。
+  - **证据**（2026-12-20 22:53–22:54，PKR110，出口 `100.107.3.202 dev rmnet_data2`）：`ghrp.log` 成片 `镜像回 404，回落直连 host=objects… uri="/"`，紧接着 `换边缘重放失败（objects.githubusercontent.com，1 次）: tls: failed to verify certificate: x509: certificate is valid for *.githubusercontent.com, githubusercontent.com, not gh-proxy.com`；同段 `github.com` 304 请求就绪 12.368s / 13.343s。
+  - **根因**：`serveMirror` 直接在调用方的 `out` 上改写 `URL.Host/Host = station`。镜像回 404 或取回失败时返回 false，调用方拿同一个 `out` 去直连回落——Host/SNI 已是 `gh-proxy.com`，却按原域候选 IP（`20.29.134.23`）建连，证书必然不匹配，回落直连整条作废，请求只能等重放超时堆叠，前台就是 20–30s。
+  - **修法**：`serveMirror` 开头 `req := out.Clone(...)`，之后的寻址改写、3xx 跟随、RoundTrip 全部作用在副本上，调用方的 `out` 保持原域不变。
 - **静态验证**：`go vet`（linux/arm64）exit 0；`tools\check.ps1` 连跑三遍 **0 失败 0 警告**。
 - **回滚计划**：装机后若慢档/快档切换反而变慢或页面缺件，装回 `dist\github-sni-bypass-v5.9.4.zip`。
 
