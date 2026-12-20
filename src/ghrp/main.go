@@ -145,6 +145,11 @@ type proxy struct {
 	edgeMu sync.Mutex
 	edges  map[string]*edgeState
 	pref   map[string]string
+	// verified 记「该 (域,IP) 已验过首响应」的时刻（v5.8.6 返工）。
+	// 旧实现每建一条新连接都要另开一条连接做 verifyEdgeFirstResponse（预算 2s），
+	// 页面一次开 24-30 个并发请求就变成 24-30 次额外探测 + 双倍拨号，
+	// 实测 24 并发平均 4.85s、17 条超 3s。同一条边缘在 10 分钟内已验过就不再验。
+	verified map[string]time.Time
 	// edgePath 是坏边缘表的落盘位置（留空=只在内存）。失败表原先只活在进程里，
 	// 而本模块每次启停、哨兵每次重建都会重启 ghrp（实测日志里 188 次启动），
 	// 内存表随进程一起消失，同一批坏 IP 立刻又被选中：实测 20.205.243.168 一个 IP
@@ -375,7 +380,7 @@ func main() {
 	log.SetFlags(log.LstdFlags)
 
 	p := &proxy{allowed: splitList(*allow), seed: splitList(*seed), direct: splitList(*fdirect), cliHint: parseHint(*hint), hintPath: strings.TrimSpace(*hintFile), edgePath: strings.TrimSpace(*edgeFail),
-		certs: map[string]*tls.Certificate{}, resCache: map[string]resEntry{}, pref: map[string]string{}, edges: map[string]*edgeState{}}
+		certs: map[string]*tls.Certificate{}, resCache: map[string]resEntry{}, pref: map[string]string{}, edges: map[string]*edgeState{}, verified: map[string]time.Time{}}
 	// 扫描层要在降权之前建好（补扫时读状态目录是 root 权限），但扫描本身在后台线程跑。
 	p.scan = newScanIndex()
 	p.kickAt = map[string]time.Time{}
@@ -959,6 +964,21 @@ func (p *proxy) edgeDead(host, ip string) bool {
 	return time.Since(st.deadAt) < ipFailTTL
 }
 
+// edgeVerified / noteVerified：同一条 (域,IP) 的首响应验证在 latTTL 内只做一次。
+// 页面并发时每个新连接都验一遍等于把成本倍增（实测 24 并发 4.85s、17 条 >3s）。
+func (p *proxy) edgeVerified(host, ip string) bool {
+	p.edgeMu.Lock()
+	defer p.edgeMu.Unlock()
+	t, ok := p.verified[edgeKey(host, ip)]
+	return ok && time.Since(t) < latTTL
+}
+
+func (p *proxy) noteVerified(host, ip string) {
+	p.edgeMu.Lock()
+	defer p.edgeMu.Unlock()
+	p.verified[edgeKey(host, ip)] = time.Now()
+}
+
 // loadEdgeFail 启动时把落盘的坏边缘表读回内存。过期条目直接丢弃。
 // 为什么必须落盘：内存表随进程消失，而本模块启停/哨兵重建会反复重启 ghrp
 // （实测日志 188 次启动），每次重启都从零开始重新踩同一批坏边缘，
@@ -1293,7 +1313,7 @@ func (p *proxy) dialUpstream(ctx context.Context, host string) (net.Conn, string
 		log.Printf("上游 %s:443 建连（%s）", ip, host)
 		// 竞速只证明了「握得上」。这里再验一次首响应码：不合格就当场判死这条 (域,IP)，
 		// 直接进下一波竞速，不把坏边缘交给请求阶段去等 5s 超时 + 3 次重放。
-		if !p.verifyEdgeFirstResponse(ctx, host, ip, directHost) {
+		if !p.edgeVerified(host, ip) && !p.verifyEdgeFirstResponse(ctx, host, ip, directHost) {
 			if ctx.Err() == nil {
 				p.markEdgeDead(host, ip)
 				log.Printf("竞速胜出但首响应不合格（%s）：%s，已判坏边缘并继续下一波", ip, host)
@@ -1301,6 +1321,7 @@ func (p *proxy) dialUpstream(ctx context.Context, host string) (net.Conn, string
 			lastErr = errors.New("边缘首响应不合格")
 			continue
 		}
+		p.noteVerified(host, ip)
 		p.setPref(host, ip)
 		return tc, ip, nil
 	}
@@ -1731,7 +1752,7 @@ func (p *proxy) newUpstreamTransport() *http.Transport {
 		// 首响应超时：竞速只判到 TLS 握手，握得上不等于边缘在服务这个前端。
 		// 实测 185.199.108.133 对 objects.githubusercontent.com 握手 233ms，
 		// 之后一个字节都不回，前台就是 12-20s 挂死。把预算压到 5s，让它尽早进换边缘重放。
-		ResponseHeaderTimeout: 5 * time.Second,
+		ResponseHeaderTimeout: 3 * time.Second,
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 8,
 		IdleConnTimeout:     90 * time.Second,
