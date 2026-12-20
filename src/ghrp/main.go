@@ -533,7 +533,17 @@ func main() {
 	}
 	// 链路切换（WiFi↔蜂窝）：旧的选路记忆一律作废，见 watchLink 注释。
 	go p.watchLink(scanDoms, 2*time.Second)
-	srv := &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
+	// TLSConfig 这里不参与握手（握手在 handleConn 里用逐 SNI 的叶子证书自己做），
+	// 它的唯一作用是让 http.Server.Serve 注册内置 HTTP/2：Go 的 setupHTTP2_Serve 只在
+	// 「TLSConfig 非空且 NextProtos 含 h2」时才挂上 h2 handler；挂上之后，ALPN 协商到 h2 的连接
+	// 会自动走 h2，没协商到的仍是 h1，两条都能用。
+	// 为什么必须上 h2：主页首屏 99 个 githubassets 资源，h1 下浏览器对单域只有 6 路并发，
+	// 每资源实测 1.6s → 首屏 20s 以上；h2 把并发折进同一连接，首屏由最慢那条决定。
+	srv := &http.Server{
+		Handler:           p,
+		ReadHeaderTimeout: 10 * time.Second,
+		TLSConfig:         &tls.Config{NextProtos: []string{"h2", "http/1.1"}},
+	}
 	log.Printf("ghrp 启动：监听 %s + %s（双栈），允许后缀 %v，CA 到期 %s", *addr, ln6.Addr(), p.allowed, p.caCert.NotAfter.Format("2006-01-02"))
 	if err := srv.Serve(&chanListener{ch: ch, addr: ln.Addr()}); err != nil {
 		fatal("服务退出: %v", err)
@@ -595,7 +605,7 @@ func (p *proxy) handleConn(raw net.Conn, ch chan net.Conn, passthru bool) {
 		raw.Close()
 		return
 	}
-	cfg := &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}
+	cfg := &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}
 	pc := &prefixConn{Conn: raw, r: io.MultiReader(bytes.NewReader(hello), raw)}
 	tc := tls.Server(pc, cfg)
 	if err := tc.Handshake(); err != nil {
@@ -1233,14 +1243,23 @@ func (p *proxy) hintFor(host string) []string {
 	return append([]string{}, p.cliHint[host]...)
 }
 
-// mirrorAlive 报告该域这一轮是否测通了镜像通道，且测通的就是当前配置的站。
+// mirrorHitFor 报告该域这一轮是否测通了镜像通道，且测通的就是当前配置的站。
 // 站名不一致（config 换了镜像站、池里还是上一轮的旧站名）按不可用处理：
 // 宁可先回落直连一轮，也不能把请求送到一个配置上已经不存在的站。
-func (p *proxy) mirrorAlive(host, station string) bool {
+// 返回的 IP 列表是本进程代取时要 dial 的地址：ghrp 降权后做不了 DNS，站名必须由池带下来。
+// 没有 IP 也算不可用——那意味着池是 v5.9.2 时代的旧条目，代取无从建连。
+func (p *proxy) mirrorHitFor(host, station string) []string {
 	p.hintMu.RLock()
 	defer p.hintMu.RUnlock()
 	got, ok := p.mirrorOK[host]
-	return ok && got == strings.ToLower(station)
+	if !ok {
+		return nil
+	}
+	st, ips := mirrorSplit(got)
+	if st != strings.ToLower(station) || len(ips) == 0 {
+		return nil
+	}
+	return ips
 }
 
 // swapHint 用新快照整体替换内存池，并清掉解析缓存——不清的话，旧 IP 还能再被用 resTTL 那么久，
@@ -2629,15 +2648,19 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	replayable := r.Body == nil || r.ContentLength == 0
 	host := hostOnly(r.Host)
 	if m := mirrorFor(host); m != "" {
-		// 静态域改道镜像站（实现在 mirror.go 的 serveMirror：回 302，字节由镜像站直传客户端）。
-		// 走不走镜像不由配置单方面决定：只有同一份池里「这一轮实测测通了该域镜像」才放行，
-		// 没测通就落到下面的直连竞速——镜像站寿终时整模块不跟着坏，最多退回直连的旧表现，
-		// 下一轮建池测通后再自己回来。
-		if p.mirrorAlive(host, m) {
-			serveMirror(w, r, host, m)
-			return
+		// 静态域改道镜像站（实现见 mirror.go 的 serveMirror：本进程代取后原样回吐）。
+		// 不能用 302：github.com 的 CSP 只认 github.githubassets.com，跳到镜像域会被浏览器拒绝执行，
+		// 网络层全 200、页面却缺 JS/CSS（2026-12-20 现场定位）。所以资源 URL 必须留在原域。
+		// 走不走镜像不由配置单方面决定：只有同一份池里「这一轮实测测通了该域镜像、且带回了站 IP」才放行，
+		// 没测通就落到下面的直连竞速——镜像站寿终时整模块不跟着坏。
+		if ips := p.mirrorHitFor(host, m); len(ips) > 0 {
+			if p.serveMirror(w, r, host, m, ips, out) {
+				return
+			}
+			log.Printf("镜像这条路本次未成，回落直连 host=%s station=%s", host, m)
+		} else {
+			log.Printf("镜像候选本轮未测通，回落直连 host=%s station=%s", host, m)
 		}
-		log.Printf("镜像候选本轮未测通，回落直连 host=%s station=%s", host, m)
 	}
 	tr := p.transportFor(host, p.isMobile())
 

@@ -1,3 +1,28 @@
+## v5.9.4 (355)：镜像改「本进程代取」——302 跨域被 GitHub CSP 拦死，页面缺 JS/CSS
+
+- **现象**：用户"打开 GitHub 主页，这些子域还是加载不出来""有时候还会出现排序错乱"。设备 `v5.9.2 (353)` 已装镜像方案，`ghrp.log` 里 141 条 302、其中 98 条是 `github.githubassets.com`，全是正常 302 转发；`github.com` 主文档经反代 `200 / 532KB / 0.12s` 正常。
+- **证据**（2026-12-20 22:1x–22:3x，PKR110，WiFi+蜂窝双在线）：
+  - 网络层没问题：抓首页 HTML 提取 99 个 `githubassets` 资源，6 并发实测 **24/24 全 200、平均 1.73s**，20 并发 **94/200（5 个 404 只是 tile-gradient 装饰图与 favicon）**——资源都能取到。
+  - `curl -sI https://github.com/` 的 CSP：`script-src github.githubassets.com 'sha256-…'`、`style-src 'unsafe-inline' github.githubassets.com`。
+  - 302 的落点是 `https://gh-proxy.com/https://github.githubassets.com/...`，浏览器按 CSP 校验**最终 URL**，`gh-proxy.com` 不在白名单 → 脚本与样式被拒绝执行。网络层全绿、页面缺 JS/CSS，正是"加载不出来 + 排序错乱"。
+  - 直连对照：绕过镜像按 `--resolve` 直连 Fastly `185.199.111/109/108.215`，同一批资源 **6–15s/个、且频繁 000 超时**、还出现 15,511 字节截断——直连比镜像慢 5–10 倍，不能退回直连。
+  - 连接成本：设备到 `gh-proxy.com`（Cloudflare）DNS 20ms / TCP 330ms / TLS 640ms / TTFB 970ms，即每个资源一次新建连接要付 0.64s 握手。
+- **根因**：镜像的落点是另一个域，与 GitHub 的 CSP 不可能共存——**只要实现形式是 302，这条路在 github.com 上就走不通**，与镜像站好坏无关。同时 h1 下浏览器对单域只有 6 路并发，99 个资源要 26s。
+- **修法**：
+  - `src/ghrp/mirror.go`：`serveMirror` 从"回 302"改为"本进程代取后原样回吐"——资源 URL 保持在 `github.githubassets.com`，CSP 天然合规；透传 `Content-Type/Length/Encoding/Content-Range/Cache-Control/ETag/Last-Modified/Vary/Accept-Ranges`（少了这些浏览器每次刷新都要重量）；镜像回 3xx 只跟随**同站**重定向（跨站不跟、回落直连），镜像回 ≥400 也回落直连，不死磕。
+  - `src/ghrp/main.go`：`mirrorAlive` 换成 `mirrorHitFor`（同时返回站 IP 列表）；`handleConn` 的 ALPN 由 `["http/1.1"]` 改为 `["h2","http/1.1"]`，并给 `http.Server` 设 `TLSConfig`——Go 的 `setupHTTP2_Serve` 只在"TLSConfig 非空且 NextProtos 含 h2"时才注册内置 h2，挂上后协商到 h2 就走 h2、没协商到仍是 h1，两条都可用。
+  - `lib/hint.sh`：镜像条目由 `域 mirror:站;` 扩为 `域 mirror:站@ip1,ip2;`——ghrp 降权 uid2000 做不了 DNS，镜像站 IP 必须随池下发；站 IP 按站只解析一次，解析不到就不写这一行（没 IP 的镜像条目在 ghrp 侧等于不可用）。
+  - `mirror.go` 的 `mirrorTransport`：按站缓存 Transport（连接池跨请求复用，否则每个资源一次 TLS），上游也 `ForceAttemptHTTP2`，`DisableCompression` 让压缩体透传。
+- **动态验证**（设备 `192.168.1.60:5555`，设备本地直测，不经 adb 转发）：
+  - ALPN 协商实测 `h2`；主文档 `200 / 532,565B / 0.48s / HTTP/2.0`。
+  - 99 个资源全并发：**99 成功 0 失败，总 8.34s**；对照 h1 6 并发为 **26.17s**（16 并发 19.61s、32 并发 15.38s）——h2 把首屏压到 1/3。
+  - 日志出现 `镜像代取 github.githubassets.com/... via gh-proxy.com -> 200 126891 字节`，镜像回 404 时如实回落直连并留痕。
+  - 池：34 行 = 34 IP 行 + 19 镜像行（带站 IP），35 域除 `gist.github.com` 当轮瞬时解析空外全齐。
+- **回滚计划（按发布规范 §3.5）**：
+  - 触发条件：装机后主页脚本/样式反而加载失败，或日志持续 `镜像这条路本次未成，回落直连` 且页面缺件。
+  - 回滚步骤：`magisk --install-module github-sni-bypass-v5.9.3.zip` → 重启 → `verify.sh` 确认 35 域与证书正常。
+  - 恢复时间目标：10 分钟内回到可用状态。
+
 ## v5.9.3 (354)：池被「本次能解析的域」整份削掉——主页子域忽快忽慢、加载错序
 
 - **现象**：用户反馈"主页里面这些子域加载得好慢，有时候还会出现排序错乱"。设备现场 `v5.9.2 (353)`，池 `/data/adb/github-sni-bypass/hint-all` 只有 **14 行、mirror 行 0 条**，`GHRP_DOMAINS` 却配了 35 域——`github.com` 与 20 个镜像域共 21 域整块缺席。

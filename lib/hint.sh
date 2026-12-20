@@ -907,10 +907,21 @@ hint_mirror_fill() {
   _hmf_f=${STATE_DIR:-/data/adb/github-sni-bypass}/.hmf.$$
   : > "$_hmf_f" 2>/dev/null
   _hmf_n=0
+  _hmf_lastst=""
+  _hmf_lastip=""
   for _hmf_x in $(echo "${GHRP_DOMAINS:-}" | tr ',' ' '); do
     hint_skip_mirror "$_hmf_x" || continue
+    _hmf_st=$(hint_mirror_station "$_hmf_x" 2>/dev/null)
+    [ -n "$_hmf_st" ] || continue
+    # 站 IP 随池下发：ghrp 代取要按 IP dial（降权后做不了 DNS），同一站只解析一次。
+    # 解析不到就不写这一行——没有 IP 的镜像条目在 ghrp 侧等于不可用，写进去只是假活。
+    if [ "$_hmf_st" != "$_hmf_lastst" ]; then
+      _hmf_lastst=$_hmf_st
+      _hmf_lastip=$(hint_sysdns "$_hmf_st" A 2>/dev/null | awk 'NF' | head -4 | awk '{printf "%s%s", (NR>1 ? "," : ""), $1}')
+    fi
+    [ -n "$_hmf_lastip" ] || continue
     ( hint_mirror_probe "$_hmf_x" >/dev/null 2>&1 \
-        && printf '%s mirror:%s;\n' "$_hmf_x" "$(hint_mirror_station "$_hmf_x")" >> "$_hmf_f" ) &
+        && printf '%s mirror:%s@%s\n' "$_hmf_x" "$_hmf_st" "$_hmf_lastip" >> "$_hmf_f" ) &
     _hmf_n=$((_hmf_n + 1))
     [ $((_hmf_n % 6)) -eq 0 ] && wait
   done
@@ -937,7 +948,7 @@ hint_get() {
     _hg_fast=$(printf '%s\n%s\n' "$_hg_fast" "$_hg_fill" | awk -v doms="${GHRP_DOMAINS:-}" '
       BEGIN { n = split(doms, a, ",") }
       NF == 0 { next }
-      { k = $1; if ($2 ~ /^mirror:/) m[k] = $0; else o[k] = $0 }
+      { k = $1; if ($2 ~ /^mirror:/) m[k] = $0 ";"; else o[k] = $0 }
       END { for (i = 1; i <= n; i++) { k = a[i]; if (k in m) print m[k]; else if (k in o) print o[k] } }')
   fi
   if [ -n "$_hg_fast" ]; then
