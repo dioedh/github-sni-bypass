@@ -234,8 +234,13 @@ ipt_order_guard() {
   ipt_uid0_ensure >/dev/null 2>&1
   _first=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '$2=="REDIRECT"{print $1; exit}')
   [ -z "$_first" ] && return 2
+  # 字段索引：`-L -n --line-numbers` 的列是「行号 target prot opt 源 目的」，
+  # target 在 $2，$3 是协议（一直是 "6"）。旧写法拿 $3 比 target，恒不等于
+  # REDIRECT/RETURN/ACCEPT，于是链首那条本模块自己的 uid0 RETURN 每轮都被当成
+  # 「外模块跳转压在上面」，rc 恒为 1、日志每轮刷一条假警报，真插队反而被淹没。
+  # 另外表头行 `num target prot ...` 的 $1="num" 在 awk 里按数值算作 0，也要挡掉。
   _jump=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null \
-    | awk -v lim="$_first" '$1 < lim && $3 != "REDIRECT" && $3 != "RETURN" && $3 != "ACCEPT" && $3 != "" {print $1; exit}')
+    | awk -v lim="$_first" '$1 ~ /^[0-9]+$/ && $1 < lim && $2 != "REDIRECT" && $2 != "RETURN" && $2 != "ACCEPT" {print $1; exit}')
   [ -z "$_jump" ] && return 0
   return 1
 }
