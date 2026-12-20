@@ -521,6 +521,8 @@ func main() {
 	if p.hintPath != "" {
 		go p.watchHint(p.hintPath, 20*time.Second)
 	}
+	// 链路切换（WiFi↔蜂窝）：旧的选路记忆一律作废，见 watchLink 注释。
+	go p.watchLink(scanDoms, 2*time.Second)
 	srv := &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("ghrp 启动：监听 %s + %s（双栈），允许后缀 %v，CA 到期 %s", *addr, ln6.Addr(), p.allowed, p.caCert.NotAfter.Format("2006-01-02"))
 	if err := srv.Serve(&chanListener{ch: ch, addr: ln.Addr()}); err != nil {
@@ -2230,6 +2232,90 @@ func (p *proxy) setMobile(v bool) {
 	// 混在一起排会把蜂窝边缘按 WiFi 的结论排错。只在值真的变化时清，避免每请求都清。
 	if atomic.SwapInt32(&p.mobile, n) != n {
 		p.resetEdgeSpeed()
+	}
+}
+
+// watchLink 盯「本地网卡地址集合」的变化：WiFi↔蜂窝互切、换 AP、数据开关都算链路切换。
+//
+// 缺陷（v5.8.7 现场）：链路换了，记忆没换。上一张网里验活的边缘、选中的优边、解析缓存、
+// 连接池里的 TCP（源地址已经变了），全都只对旧链路成立。切换后第一批请求先撞这批死记忆，
+// 每次失败还被写进 10 分钟坏边缘表 —— 于是「切一次网要撕裂很久才上得去」。
+// 2026-12-20 19:29 切网后日志成片 `已知好 IP … i/o timeout，立即竞速重选` 就是这个。
+//
+// 口径：链路一变就把跨网记忆全部清空、按新链路重新选路，不保留任何旧结论。
+func (p *proxy) watchLink(domains []string, every time.Duration) {
+	last := linkSig()
+	for {
+		time.Sleep(every)
+		cur := linkSig()
+		if cur == last {
+			continue
+		}
+		log.Printf("链路切换：%s → %s，清空连接池与选路记忆并重新选路", last, cur)
+		last = cur
+		p.resetLinkState(domains)
+	}
+}
+
+// linkSig 是链路指纹：所有 up 且非回环网卡的「名字=地址」，排序后拼起来。
+// 直接读内核网卡表，不 spawn 进程、不依赖 netd 的内部状态。
+func linkSig() string {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	var parts []string
+	for _, in := range ifs {
+		if in.Flags&net.FlagLoopback != 0 || in.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := in.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipn, ok := a.(*net.IPNet)
+			if !ok || ipn.IP.IsLinkLocalUnicast() || ipn.IP.IsLinkLocalMulticast() {
+				continue
+			}
+			parts = append(parts, in.Name+"="+ipn.IP.String())
+		}
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ",")
+}
+
+// resetLinkState 清空一切「只在上一张网上成立」的状态。
+func (p *proxy) resetLinkState(domains []string) {
+	// 1) 连接池：源地址变了，里面空闲的 TCP 都已经是死连接
+	p.upMu.Lock()
+	for _, tr := range p.ups {
+		tr.CloseIdleConnections()
+	}
+	p.ups = map[string]*http.Transport{}
+	p.upMu.Unlock()
+	// 2) 选路记忆：边缘可用性、延迟、吞吐都是按张网测出来的
+	p.edgeMu.Lock()
+	p.edges = map[string]*edgeState{}
+	p.pref = map[string]string{}
+	p.verified = map[string]time.Time{}
+	p.edgeMu.Unlock()
+	if p.edgePath != "" {
+		os.Remove(p.edgePath) // 坏边缘表落盘也清，否则重启后旧网的记忆又回来
+	}
+	// 3) 解析缓存、补扫防抖、出口判定的 60s 记忆
+	p.resMu.Lock()
+	p.resCache = map[string]resEntry{}
+	p.resMu.Unlock()
+	p.kickMu.Lock()
+	p.kickAt = map[string]time.Time{}
+	p.kickMu.Unlock()
+	routeMu.Lock()
+	routeCache = map[string]routeHit{}
+	routeMu.Unlock()
+	// 4) 全量补扫：让每条域按新链路重新解析候选
+	for _, h := range domains {
+		p.kickScan(h)
 	}
 }
 // routeIsMobile 问内核「去往 ip 的路由落在哪个网卡」，dev rmnet* 即蜂窝。
