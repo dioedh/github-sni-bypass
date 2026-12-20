@@ -177,10 +177,21 @@ type proxy struct {
 	// 不是每个请求各选一次。
 	flyMu sync.Mutex
 	fly   map[string]*dialFlight
-	// mobile 记录「上一次真实上游连接是不是走蜂窝」（1=蜂窝）。由 GotConn 拿到的
-	// 远端 IP 经内核路由判定，请求期只读这一个原子值：蜂窝与 WiFi 要两套预算，
-	// 而出口是全局的，一条连接就能代表当前链路，不必每个请求都去问内核。
+	// mobile 只记录「上一次真实上游连接是不是走蜂窝」（1=蜂窝），用于日志与
+	// 链路切换清样本；**不再参与任何参数分档**（v5.9.5 起）。出口类型是运营商
+	// 随时会改的外部事实，按它写死预算，运营商变了模块就跟着坏；分档只看实测
+	// 速率（linkSlow / noteLinkSpeed）。
 	mobile int32
+	// linkSlow 是链路档位（1=慢档），只由实测速率决定，不看网卡类型。
+	// 为什么不再按 rmnet 分：出口类型是运营商随时会改的外部事实，按它写死参数，
+	// 运营商改成拥塞/提速后模块依旧按旧标签跑，坏得莫名其妙。判据改成「这条链路
+	// 最近几次真实传输有多快」，WiFi 与流量走同一套代码、同一套参数，快慢由样本自己
+	// 分出来（noteLinkSpeed）。缺省快档，即原本 WiFi 那一套。
+	linkSlow int32
+	// linkMu/linkStreak 是连续同向样本计数：连续 2 次低于门槛才升慢档、连续 2 次
+	// 不低于才降回快档，避免一次抖动就翻档。
+	linkMu     sync.Mutex
+	linkStreak int
 	// 扫描层（v5.4.3）：探测全在后台，请求侧只查表。移植自 FastGithub 的
 	// GithubScanService + GithubContextCollection，结构见 scanner.go。
 	scan *scanIndex
@@ -259,16 +270,17 @@ const (
 // `000 12.003s`、private-user-images `404 10.7s` 都是这笔账）。校验前移后，坏边缘在选路
 // 当场就被判死，不会再进连接池，首屏不会为它等十秒。
 	edgeVerifyTo = 2 * time.Second
-	// 蜂窝出口预算单列一套（v5.8.6 返工）。现场读数（2026-12-20 17:50 纯蜂窝）：
-	// 3s 首响应预算被大面积触发（日志满屏 timeout awaiting response headers，
-	// 紧接「换边缘重放成功」），主页 6.78s、24 并发平均 4.63s、最长 17.47s；
-	// 同一链路 WiFi 是 0.53s / 0.92s。蜂窝 RTT 高 + 分片重传，正常首字节本就要 4-6s，
-	// 被 3s 误杀后重发一遍，等于自己拖慢自己；128KB 正文传 9.1s 也会被 8s 停滞判据切断。
-	headerToWifi        = 3 * time.Second
-	headerToMobile      = 6 * time.Second
-	dialPerIPMobile     = 6 * time.Second
-	raceDialRetryMobile = 2500 * time.Millisecond
-	edgeVerifyToMobile  = 5 * time.Second
+	// 慢档预算（v5.9.5 起按实测速率分档，不再按出口类型）。为什么单独留一套：
+	// 现场读数（2026-12-20 17:50 慢链路）：3s 首响应预算被大面积触发（日志满屏
+	// timeout awaiting response headers，紧接「换边缘重放成功」），主页 6.78s、
+	// 24 并发平均 4.63s、最长 17.47s；同一链路 WiFi 是 0.53s / 0.92s。慢链路 RTT 高 +
+	// 分片重传，正常首字节本就要 4-6s，被 3s 误杀后重发一遍，等于自己拖慢自己。
+	// 快慢由 noteLinkSpeed 的实测样本判定：WiFi 与流量跑同一套代码，不认网卡类型。
+	headerFast          = 3 * time.Second
+	headerSlow          = 6 * time.Second
+	dialPerIPSlow       = 6 * time.Second
+	raceDialRetrySlow   = 2500 * time.Millisecond
+	edgeVerifyToSlow    = 5 * time.Second
 	latTTL        = 10 * time.Minute
 	resTTL        = 10 * time.Minute
 	// dialMax 是全局同时在飞的「建连 + TLS 握手」上限。旧版每域 raceN×raceWaves
@@ -1498,10 +1510,11 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 	// 现场（2026-12-20 18:19 纯蜂窝）：池子放到 8 条后，19 个并发请求各自拉 6 条竞速，
 	// 一次性要吃 100+ 个拨号令牌，而 dialMax=12——全在令牌闸排队，平均从 0.89s 涨到 4.25s，
 	// 还打出 `全部候选失败（24 个）`。现在只对排在最前的几条竞速（顺序由实测吞吐 +
-	// 握手耗时决定），蜂窝再收一档：蜂窝 RTT 高，同时能有效并发的握手更少。
+	// 握手耗时决定），慢档再收一档：慢链路 RTT 高，同时能有效并发的握手更少。
+	// 「慢档」由实测速率判定（noteLinkSpeed），不看出口是 wlan 还是 rmnet。
 	width := raceN
 	maxWaves := raceWaves
-	if p.isMobile() {
+	if p.slowLink() {
 		width = 3
 		maxWaves = 2
 	}
@@ -1518,13 +1531,13 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 	var fallbackIP string
 	for wave := 0; wave < waves; wave++ {
 		perDial := dialPerIP
-		if p.isMobile() {
-			perDial = dialPerIPMobile
+		if p.slowLink() {
+			perDial = dialPerIPSlow
 		}
 		if wave > 0 {
 			perDial = raceDialRetry
-			if p.isMobile() {
-				perDial = raceDialRetryMobile
+			if p.slowLink() {
+				perDial = raceDialRetrySlow
 			}
 		}
 		lo := wave * width
@@ -1543,11 +1556,11 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 		log.Printf("上游 %s:443 建连（%s）", ip, host)
 		// 竞速只证明了「握得上」。这里再验一次首响应码：不合格就当场判死这条 (域,IP)，
 		// 直接进下一波竞速，不把坏边缘交给请求阶段去等 5s 超时 + 3 次重放。
-		// 蜂窝例外（2026-12-20 实测）：这条链路本身 30–80% 丢包，校验要再拨一次，
+		// 慢档例外（2026-12-20 实测）：慢链路本身 30–80% 丢包，校验要再拨一次，
 		// 5s 预算经常不够，于是把 20.205.243.166 这类完全可用的边缘判成「首响应不合格」，
 		// 24 个候选一路撞空直接 502，冷启动 10–17s 就是这么来的。蜂窝上真正的请求
 		// 本身就是最准的检验：它带回真实响应，坏了还有 replayOut 换边，不必双拨。
-		if !p.isMobile() && !p.edgeVerified(host, ip) && !p.verifyEdgeFirstResponse(ctx, host, ip, directHost) {
+		if !p.slowLink() && !p.edgeVerified(host, ip) && !p.verifyEdgeFirstResponse(ctx, host, ip, directHost) {
 			// 校验只是「尽量早点发现问题」，不是放行闸门，它的失败也不能当边缘死刑：
 			// 它是另开一条连接做的，v4 还要过 ciadpi 分片，并发突发时先被自己的流量挤掉。
 			// 2026-12-20 19:13 实测：突发取消 18 个请求后，连续 6 条好边缘被判「首响应不合格」
@@ -1886,8 +1899,8 @@ func (p *proxy) verifyEdgeFirstResponse(ctx context.Context, host, ip string, di
 		return true
 	}
 	_vto := edgeVerifyTo
-	if p.isMobile() {
-		_vto = edgeVerifyToMobile
+	if p.slowLink() {
+		_vto = edgeVerifyToSlow
 	}
 	dctx, cancel := context.WithTimeout(ctx, _vto)
 	defer cancel()
@@ -2028,13 +2041,14 @@ func socks5(c net.Conn, ip, port string) error {
 // newUpstreamTransport 每个受管域各建一个（见 transportFor）。http.Transport 自身按
 // host 维护空闲连接池，但 CloseIdleConnections 是实例级的——共享一个实例时，为某个域
 // 换边缘会连带清掉其它域的空闲连接，等于让整页资源重走 TCP + TLS。
-func (p *proxy) newUpstreamTransport(mobile bool) *http.Transport {
-	// 首响应预算按出口分流：WiFi 3s、蜂窝 12s。
-	// 蜂窝下 3s 会把 4–6s 的正常响应误判成坏边缘再重发一遍，实测主页 6.78s、
-	// 24 并发平均 4.63s；WiFi 保持 3s 不变（那是快链路的正确预算）。
-	hto := headerToWifi
-	if mobile {
-		hto = headerToMobile
+func (p *proxy) newUpstreamTransport(slow bool) *http.Transport {
+	// 首响应预算按「实测档位」分，不按出口类型分：快档 3s、慢档 6s。
+	// 慢链路上 3s 会把 4–6s 的正常响应误判成坏边缘再重发一遍（实测主页 6.78s、
+	// 24 并发平均 4.63s）；而这条链路到底是快是慢由 noteLinkSpeed 的实测样本决定，
+	// 与它是 wlan 还是 rmnet 无关。
+	hto := headerFast
+	if slow {
+		hto = headerSlow
 	}
 	return &http.Transport{
 		// 根因（v5.8.6 返工）：上游必须走 HTTP/1.1，不能开 h2。
@@ -2070,19 +2084,19 @@ func (p *proxy) newUpstreamTransport(mobile bool) *http.Transport {
 
 // transportFor 取该域自己的出站 Transport（懒建）。按域分开的唯一目的是让「换边缘」
 // 只作废本域的空闲连接，不波及其它域在页面并发中已建好的连接。
-func (p *proxy) transportFor(host string, mobile bool) *http.Transport {
-	// 键里带出口：蜂窝与 WiFi 的首响应预算不同，CloseIdleConnections 又是实例级的，
+func (p *proxy) transportFor(host string, slow bool) *http.Transport {
+	// 键里带档位：快慢两档的首响应预算不同，CloseIdleConnections 又是实例级的，
 	// 两套分开才不会一边换边一边把另一套的连接清掉。
 	key := host
-	if mobile {
-		key = host + "|m"
+	if slow {
+		key = host + "|s"
 	}
 	p.upMu.Lock()
 	defer p.upMu.Unlock()
 	if tr, ok := p.ups[key]; ok {
 		return tr
 	}
-	tr := p.newUpstreamTransport(mobile)
+	tr := p.newUpstreamTransport(slow)
 	p.ups[key] = tr
 	return tr
 }
@@ -2195,20 +2209,20 @@ func copyRespHeaders(w http.ResponseWriter, resp *http.Response) {
 	}
 }
 
-// ---- v5.8.6 蜂窝出口适配 ----
+// ---- v5.8.6 慢链路适配（v5.9.5 起按实测档位触发，不按出口类型）----
 //
-// 现象（2026-12-20 手机实测，出口 100.124.218.26/rmnet_data2，32 条上游全在蜂窝）：
+// 现象（2026-12-20 手机实测，出口 100.124.218.26/rmnet_data2，32 条上游全在慢链路）：
 //   raw.githubusercontent.com/module.prop 回 502 耗 27.4s；codeload 取到一个 301 要 18.2s；
 //   avatars.githubusercontent.com 12s 超时（curl rc=28）。同一批域在 WiFi 上 0.1–0.6s 出 2xx。
-// 根因：蜂窝上运营商侧对长连接做静默丢包——响应体传到一半就再没有新字节，但 TCP 不发 RST，
+// 根因：慢链路上运营商侧对长连接做静默丢包——响应体传到一半就再没有新字节，但 TCP 不发 RST，
 //   io.Copy 的 Read 一直阻塞到浏览器自己超时，用户看到的是"整页转圈、打不开"。
-// 修法：出口为蜂窝时给响应体加"连续 8s 无新字节即判死"，并从已写字节处用 Range 续取
+// 修法：链路处于慢档时给响应体加"连续 8s 无新字节即判死"，并从已写字节处用 Range 续取
 //   （只认 206；同一响应最多续 3 次）。停滞判据与续取是同一条传输路径的两段，不是兜底。
 //
-// 出口判定不写死任何地址：拿本次连接真实的远端 IP（httptrace.GotConn）去问内核路由，
-// 落在 rmnet* 上就是蜂窝。按 IP 记忆 60 秒，纯缓存、不改变判定口径。
+// 档位判定只看实测速率（noteLinkSpeed），出口类型（rmnet / wlan）只用于诊断与切网清样本，
+// 不参与任何预算：运营商改策略后模块跟着实测走，不需要改代码。
 const (
-	bodyStallMobile = 15 * time.Second
+	bodyStallSlow = 15 * time.Second
 	// bodyStallFirst 是「首块正文」的等待上限：响应头已经回来、正文第一块却迟迟不来，
 	// 是蜂窝丢包重传的典型形态（实测 10KB 拖 12.7s）。此时一个字节都还没写给客户端，
 	// 换边缘重放代价为零，所以首块只给 3.5s，超过就换，而不是陪着等 15s。
@@ -2231,11 +2245,14 @@ const (
 	// 现场就是主页 25.7s（等头 14.4s + 传体 11.3s）。门槛必须按链路分档，且按**速率**判，
 	// 不能按绝对耗时判——慢链路本来就没有 1.5s 传完的大正文。
 	bpsSampleMax       = 1500 * time.Millisecond
-	bpsSampleMaxMobile = 20 * time.Second
+	bpsSampleMaxSlow = 20 * time.Second
+	// linkSampleMinBytes 是「够格当链路档位样本」的正文下限：favicon 这类几百字节的
+	// 响应由慢启动主导，量不出链路速率，只配当边缘样本、不配当链路样本。
+	linkSampleMinBytes = 32 << 10
 )
 
 var (
-	errBodyStall = errors.New("响应体停滞（蜂窝出口）")
+	errBodyStall = errors.New("响应体停滞（慢档链路）")
 	routeMu      sync.Mutex
 	routeCache   = map[string]routeHit{}
 )
@@ -2263,20 +2280,67 @@ func (c *upConn) get() string {
 	return c.ip
 }
 
-// isMobile 读「上一次真实上游连接是否走蜂窝」（1=蜂窝）。请求期只读原子值，不进内核；
-// 出口是全局属性，一条连接就能代表当前链路，不必每个请求都去问路由。
-func (p *proxy) isMobile() bool { return atomic.LoadInt32(&p.mobile) == 1 }
-
+// setMobile 记录出口类型，只用于日志与切网清样本；不参与任何预算分档（v5.9.5 起）。
 func (p *proxy) setMobile(v bool) {
 	var n int32
 	if v {
 		n = 1
 	}
 	// 链路一换，吞吐样本立刻作废：WiFi 下的 3MB/s 和蜂窝下的 40KB/s 不是同一条链路，
-	// 混在一起排会把蜂窝边缘按 WiFi 的结论排错。只在值真的变化时清，避免每请求都清。
+	// 混在一起排会按旧链路的结论排错。只在值真的变化时清，避免每请求都清。
 	if atomic.SwapInt32(&p.mobile, n) != n {
+		kind := "WiFi/有线"
+		if v {
+			kind = "流量（rmnet）"
+		}
+		log.Printf("出口类型变化：%s（档位仍由实测速率决定，不跟随出口类型）", kind)
 		p.resetEdgeSpeed()
 	}
+}
+
+// slowLink 读链路档位（1=慢档）。缺省快档，就是原本 WiFi 那一套参数。
+func (p *proxy) slowLink() bool { return atomic.LoadInt32(&p.linkSlow) == 1 }
+
+// noteLinkSpeed 用一次「有实质字节」的传输样本更新链路档位。
+//
+// 为什么不再按出口类型分档（v5.9.5 根因）：闸门、预算、校验该不该放宽，取决于
+// 「这条链路此刻有多快」，不取决于它是 wlan 还是 rmnet。出口类型是运营商随时会改的
+// 外部事实：按它写死两套参数，运营商改了策略（提速、换路由、限速）模块还按旧标签跑，
+// 用户看到的就是「WiFi 好好的，流量就又慢又怪」，而且改一次要改一堆常量。
+// 改成实测后，WiFi 与流量跑同一套代码、同一套参数，快慢由样本自己分出来。
+//
+// 门槛用 bpsFastEnough（256KB/s，与排序的「够快」同一口径）；连续 2 次同向才翻档。
+func (p *proxy) noteLinkSpeed(bps int64) {
+	if bps <= 0 {
+		return
+	}
+	p.linkMu.Lock()
+	defer p.linkMu.Unlock()
+	if bps >= bpsFastEnough {
+		if p.linkStreak < 0 {
+			p.linkStreak = 0
+		}
+		p.linkStreak++
+		if p.linkStreak >= 2 {
+			atomic.StoreInt32(&p.linkSlow, 0)
+		}
+		return
+	}
+	if p.linkStreak > 0 {
+		p.linkStreak = 0
+	}
+	p.linkStreak--
+	if p.linkStreak <= -2 {
+		atomic.StoreInt32(&p.linkSlow, 1)
+	}
+}
+
+// resetLinkSample 链路一换就清档位与计数：旧链路的样本不代表新链路。
+func (p *proxy) resetLinkSample() {
+	p.linkMu.Lock()
+	p.linkStreak = 0
+	p.linkMu.Unlock()
+	atomic.StoreInt32(&p.linkSlow, 0)
 }
 
 // watchLink 盯「本地网卡地址集合」的变化：WiFi↔蜂窝互切、换 AP、数据开关都算链路切换。
@@ -2357,6 +2421,8 @@ func (p *proxy) resetLinkState(domains []string) {
 	routeMu.Lock()
 	routeCache = map[string]routeHit{}
 	routeMu.Unlock()
+	// 3.5) 链路档位：旧链路快慢不代表新链路，清零后按新样本重新分档
+	p.resetLinkSample()
 	// 4) 全量补扫：让每条域按新链路重新解析候选
 	for _, h := range domains {
 		p.kickScan(h)
@@ -2384,7 +2450,8 @@ func routeIsMobile(ip string) bool {
 	return mobile
 }
 
-// forwardResponseMobile 蜂窝出口的回写：首块等太久就换边重放，其余交给 copyBodyResume。
+// forwardResponseMobile 慢档链路的回写：首块等太久就换边重放，其余交给 copyBodyResume。
+// （名字保留历史叫法；触发条件是 slowLink，与出口是 wlan 还是 rmnet 无关。）
 //
 // 为什么要单独盯「首块」：蜂窝现场（2026-12-20）同一批 URL 时快时慢，慢的那条
 // 是「响应头回来了、正文第一块十几秒才到」——15s 停滞阀值刚好卡在它之后，
@@ -2535,7 +2602,7 @@ func (p *proxy) copyBodyResumeFrom(w http.ResponseWriter, out *http.Request, res
 	resumes := 0
 	if !resumable(resp, host) || out.Method != http.MethodGet {
 		defer resp.Body.Close()
-		n, err := copyBodyStall(w, resp.Body, bodyStallMobile)
+		n, err := copyBodyStall(w, resp.Body, bodyStallSlow)
 		written += n
 		if errors.Is(err, errBodyStall) {
 			// 不能续取的响应（GitHub 应用页 HTML 等）停滞在这里：正文已经写出去一半，
@@ -2547,7 +2614,7 @@ func (p *proxy) copyBodyResumeFrom(w http.ResponseWriter, out *http.Request, res
 		return written, err
 	}
 	for {
-		n, err := copyBodyStall(w, resp.Body, bodyStallMobile)
+		n, err := copyBodyStall(w, resp.Body, bodyStallSlow)
 		written += n
 		resp.Body.Close()
 		if !errors.Is(err, errBodyStall) {
@@ -2563,7 +2630,7 @@ func (p *proxy) copyBodyResumeFrom(w http.ResponseWriter, out *http.Request, res
 		if et := resp.Header.Get("ETag"); et != "" {
 			req.Header.Set("If-Range", et)
 		}
-		r2, err2 := p.transportFor(host, p.isMobile()).RoundTrip(req)
+		r2, err2 := p.transportFor(host, p.slowLink()).RoundTrip(req)
 		if err2 != nil {
 			log.Printf("体停滞续取失败 %s: %v，掐断连接让前端重取（已写 %d B）", host, err2, written)
 			panic(http.ErrAbortHandler)
@@ -2617,7 +2684,7 @@ func (p *proxy) markBadEdge(host string) {
 func (p *proxy) replayOut(out *http.Request, r *http.Request) (*http.Response, error) {
 	host := hostOnly(r.Host)
 	p.markBadEdge(host)
-	tr := p.transportFor(host, p.isMobile())
+	tr := p.transportFor(host, p.slowLink())
 	tr.CloseIdleConnections()
 	resp, err := tr.RoundTrip(out.Clone(r.Context()))
 	if err == nil {
@@ -2662,7 +2729,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			log.Printf("镜像候选本轮未测通，回落直连 host=%s station=%s", host, m)
 		}
 	}
-	tr := p.transportFor(host, p.isMobile())
+	tr := p.transportFor(host, p.slowLink())
 
 	resp, err := tr.RoundTrip(out)
 	if err != nil {
@@ -2724,19 +2791,14 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isBadEdge(resp, r) {
 		log.Printf("上游 %s 回了可疑响应 %d（只留痕，不判死边缘）", host, resp.StatusCode)
 	}
-	// 出口判据：本次请求真实连上的上游 IP 落在 rmnet* 上就走蜂窝回写路径。
-	// 同时把结论写进全局链路状态：蜂窝与 WiFi 的首响应/拨号/暂停预算不同，
-	// 下一次请求开始选路时（dialUpstream 里读 p.isMobile()）就要用对那套预算。
-	// 缺陷记录（v5.8.6）：setMobile 一度只有定义、没有任何调用点，
-	// 结果蜂窝下一直跑 WiFi 预算（首响应 3s、拨号 3s、竞速 width=6），
-	// 表现就是「有时秒开、有时整页转圈」，且与链路质量对不上。
+	// 链路判据只用于诊断与链路切换清样本，不再参与预算分档（v5.9.5）。
 	ui := uc.get()
 	if ui != "" {
 		p.setMobile(routeIsMobile(ui))
 	}
-	mobile := ui != "" && p.isMobile()
+	slow := p.slowLink()
 	var n int64
-	if mobile {
+	if slow {
 		var replay func() (*http.Response, error)
 		if replayable && r.Method == http.MethodGet {
 			replay = func() (*http.Response, error) { return p.replayOut(out, r) }
@@ -2747,15 +2809,21 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// 正文吞吐回写：in 是本次真正传完的字节数，用它给这条 (域,IP) 打吞吐分，
 	// 下一次选路就能把「握手快但一传大文件就掉速」的边缘排到后面去。
-	// 同样只采信「干净样本」：耗时超过 bpsSampleMax 的传输可能只是被同页并发挤占，
+	// 同样只采信「干净样本」：耗时超过门槛的传输可能只是被同页并发挤占，
 	// 拿来当吞吐会把自己正在用的好边缘量成劣化，形成换边自伤。
-	// 门槛按出口分档：WiFi 1.5s（快链路的干净样本），蜂窝 20s（慢链路只有长传输才是真样本）。
+	// 门槛按档位分：快档 1.5s（快链路的干净样本），慢档 20s（慢链路只有长传输才是真样本）。
+	d := time.Since(tReady)
 	sampleMax := bpsSampleMax
-	if mobile {
-		sampleMax = bpsSampleMaxMobile
+	if slow {
+		sampleMax = bpsSampleMaxSlow
 	}
-	if d := time.Since(tReady); d < sampleMax {
+	if d < sampleMax {
 		p.noteEdgeSpeed(host, ui, n, d)
+	}
+	// 链路档位样本：只要传了实质字节就更新，不看边缘级门槛——
+	// 否则慢链路的大正文一个都进不了样本，档位永远升不上去，回到按出口类型硬编码。
+	if dms := d.Milliseconds(); n >= linkSampleMinBytes && dms >= 200 {
+		p.noteLinkSpeed(n * 1000 / dms)
 	}
 	logSlowReq(host, resp.StatusCode, t0, tReady, n)
 }

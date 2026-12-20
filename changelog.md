@@ -1,3 +1,19 @@
+## v5.9.5 (356)：参数分档改由实测速率决定，删除「按出口类型（rmnet）分档」
+
+- **现象/诉求**（2026-12-20）：用户"我们就只要把流量对齐，WiFi 的这一套能对齐就对齐""要是有哪一天他又改了，我们这个改动不就又坏了吗"。此前 `main.go` 有 8 处 `p.isMobile()`：竞速宽度（6×4 / 3×2）、单条拨号预算（3s / 6s）、首响应校验是否跳过、验首响应超时（2s / 5s）、出站首响应预算（3s / 6s）、响应体停滞与 Range 续取是否启用、吞吐采样门槛（1.5s / 20s）。全部以"本次上游连接落在 `dev rmnet*`"为开关。
+- **证据**（2026-12-20 23:5x，PKR110，USB `3B1F57E9B8L740MK` 保控制、临时切蜂窝后已恢复 `wlan0`）：
+  - 蜂窝 `ping 104.18.42.163`：10/10 收、0% 丢包、RTT 85/103/127ms；同批资源吞吐 **76–131 KB/s**，WiFi 约 **588 KB/s**，差 5–8 倍——链路快慢是客观事实，但不是"因为它是 rmnet"。
+  - 内核 `tcp_available_congestion_control = reno bbr cubic`、当前 `cubic`；`tcp_rmem = 524288 1048576 8808040`。按 RTT 103ms × 76KB/s 算 BDP 仅约 8KB，窗口远大于需求，**瓶颈是可用速率，不是窗口或拥塞算法**。
+- **根因**：分档开关用的是"出口类型"，而出口类型是运营商随时会改的外部事实（同一张卡换套餐、换基站、限速策略调整都会变），不是"这条链路此刻有多快"。把预算写死在类型上，运营商一变，模块就按旧标签跑，且改一次要动 8 处常量——这正是用户担心的"他一改我们就坏"。
+- **修法**：
+  - `proxy` 新增 `linkSlow int32` + `linkMu/linkStreak`；`noteLinkSpeed(bps)` 用**实测正文速率**分档：连续 2 次低于 `bpsFastEnough`（256KB/s，与排序"够快"同一口径）升慢档、连续 2 次不低于则降回快档；`slowLink()` 替代全部 8 处 `p.isMobile()` 分档判断。
+  - 链路样本门槛独立于边缘样本：`n >= 32KB && 耗时 >= 200ms` 即采样，不吃 `bpsSampleMax`——否则慢链路的大正文永远进不了样本，档位升不上去，等于又退回按类型硬编码。
+  - 常量改名去掉"Mobile/WiFi"语义：`headerFast/headerSlow`、`dialPerIPSlow`、`raceDialRetrySlow`、`edgeVerifyToSlow`、`bpsSampleMaxSlow`、`bodyStallSlow`。
+  - `mobile` 字段降级为诊断：只写日志、切网清样本，不参与任何预算；`resetLinkState` 增加 `resetLinkSample()`（切网即清零档位与计数）。
+  - `tools/check.local.ps1` 的 `transportFor` 判据同步改为 `p.slowLink()`。
+- **静态验证**：`go vet`（linux/arm64）exit 0；`tools\check.ps1` 连跑三遍 **0 失败 0 警告**。
+- **回滚计划**：装机后若慢档/快档切换反而变慢或页面缺件，装回 `dist\github-sni-bypass-v5.9.4.zip`。
+
 ## v5.9.4 (355)：镜像改「本进程代取」——302 跨域被 GitHub CSP 拦死，页面缺 JS/CSS
 
 - **现象**：用户"打开 GitHub 主页，这些子域还是加载不出来""有时候还会出现排序错乱"。设备 `v5.9.2 (353)` 已装镜像方案，`ghrp.log` 里 141 条 302、其中 98 条是 `github.githubassets.com`，全是正常 302 转发；`github.com` 主文档经反代 `200 / 532KB / 0.12s` 正常。
