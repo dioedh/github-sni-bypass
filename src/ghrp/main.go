@@ -117,7 +117,11 @@ type proxy struct {
 	allowed  []string
 	seed     []string
 	direct   []string
-	cliHint  map[string][]string
+	cliHint map[string][]string
+	// mirrorOK 是同一份池里的镜像候选（域→站）：只收「上一轮实测镜像通道活着」的域，
+	// serveMirror 据此决定走镜像还是回落直连。与 cliHint 同锁、同一次换池、同一份文件，
+	// 不另存一张表——镜像的死活和 IP 的死活必须同源，否则一边说该域已死、另一边还按旧的活着。
+	mirrorOK map[string]string
 	hintMu   sync.RWMutex
 	hintPath string
 	roots    *x509.CertPool
@@ -426,7 +430,7 @@ func main() {
 	}
 	log.SetFlags(log.LstdFlags)
 
-	p := &proxy{allowed: splitList(*allow), seed: splitList(*seed), direct: splitList(*fdirect), cliHint: parseHint(*hint), hintPath: strings.TrimSpace(*hintFile), edgePath: strings.TrimSpace(*edgeFail),
+	p := &proxy{allowed: splitList(*allow), seed: splitList(*seed), direct: splitList(*fdirect), cliHint: parseHint(*hint), mirrorOK: parseMirrorHint(*hint), hintPath: strings.TrimSpace(*hintFile), edgePath: strings.TrimSpace(*edgeFail),
 		certs: map[string]*tls.Certificate{}, resCache: map[string]resEntry{}, pref: map[string]string{}, edges: map[string]*edgeState{}, verified: map[string]time.Time{}}
 	// 扫描层要在降权之前建好（补扫时读状态目录是 root 权限），但扫描本身在后台线程跑。
 	p.scan = newScanIndex()
@@ -464,6 +468,9 @@ func main() {
 	}
 	if *hint != "" {
 		log.Printf("hint 载入 %d 个域名", len(p.cliHint))
+	if len(p.mirrorOK) > 0 {
+		log.Printf("镜像候选载入 %d 个域（池内实测已通，未通则回落直连）", len(p.mirrorOK))
+	}
 	}
 	p.ups = map[string]*http.Transport{}
 	// 坏边缘表要在降权之前载入：root 阶段读得到 /data/adb 与 /data/local/tmp，
@@ -1226,11 +1233,23 @@ func (p *proxy) hintFor(host string) []string {
 	return append([]string{}, p.cliHint[host]...)
 }
 
+// mirrorAlive 报告该域这一轮是否测通了镜像通道，且测通的就是当前配置的站。
+// 站名不一致（config 换了镜像站、池里还是上一轮的旧站名）按不可用处理：
+// 宁可先回落直连一轮，也不能把请求送到一个配置上已经不存在的站。
+func (p *proxy) mirrorAlive(host, station string) bool {
+	p.hintMu.RLock()
+	defer p.hintMu.RUnlock()
+	got, ok := p.mirrorOK[host]
+	return ok && got == strings.ToLower(station)
+}
+
 // swapHint 用新快照整体替换内存池，并清掉解析缓存——不清的话，旧 IP 还能再被用 resTTL 那么久，
 // 换池就变成「过十分钟才生效」。
-func (p *proxy) swapHint(m map[string][]string) {
+// 镜像候选同一次换入：池里没有某个域的镜像行，就意味着这一轮它没测通，请求当场回落直连。
+func (p *proxy) swapHint(m map[string][]string, mk map[string]string) {
 	p.hintMu.Lock()
 	p.cliHint = m
+	p.mirrorOK = mk
 	p.hintMu.Unlock()
 	p.resMu.Lock()
 	p.resCache = map[string]resEntry{}
@@ -1267,7 +1286,7 @@ func (p *proxy) watchHint(path string, every time.Duration) {
 			continue
 		}
 		last = cur
-		p.swapHint(m)
+		p.swapHint(m, parseMirrorHint(cur))
 		log.Printf("快照热重载完成：%d 个域名（未重启进程）", len(m))
 	}
 }
@@ -2610,11 +2629,15 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	replayable := r.Body == nil || r.ContentLength == 0
 	host := hostOnly(r.Host)
 	if m := mirrorFor(host); m != "" {
-		// 下载域经镜像代取（实现在 mirror.go）：客户端只面对原域，字节由本进程从镜像站取回后
-		// 原样回传。不做 302，是因为跳转把结果押在「客户端跟随跨域跳转 + 客户端自己能解析镜像
-		// 域名」两件事上，任何一环不成立，用户看到的就是「点了没反应、也没加速」。
-		serveMirror(w, r, host, m)
-		return
+		// 静态域改道镜像站（实现在 mirror.go 的 serveMirror：回 302，字节由镜像站直传客户端）。
+		// 走不走镜像不由配置单方面决定：只有同一份池里「这一轮实测测通了该域镜像」才放行，
+		// 没测通就落到下面的直连竞速——镜像站寿终时整模块不跟着坏，最多退回直连的旧表现，
+		// 下一轮建池测通后再自己回来。
+		if p.mirrorAlive(host, m) {
+			serveMirror(w, r, host, m)
+			return
+		}
+		log.Printf("镜像候选本轮未测通，回落直连 host=%s station=%s", host, m)
 	}
 	tr := p.transportFor(host, p.isMobile())
 
@@ -2739,9 +2762,12 @@ func parseHint(s string) map[string][]string {
 	add := func(host, spec string) {
 		for _, ip := range strings.Split(spec, ",") {
 			ip = strings.TrimSpace(ip)
-			if ip != "" {
-				out[host] = append(out[host], ip)
+			// 镜像候选不是地址（parseMirrorHint 收走），放进 dial 列表会让选路把它当 IP 去连，
+			// 结果是每次都在镜像站名上握手失败，整域沉底。
+			if ip == "" || mirrorToken(ip) != "" {
+				continue
 			}
+			out[host] = append(out[host], ip)
 		}
 	}
 	for _, rec := range strings.Split(s, ";") {
@@ -2756,6 +2782,45 @@ func parseHint(s string) map[string][]string {
 		}
 	}
 	return out
+}
+
+// parseMirrorHint 从同一份池里抽出镜像候选「域 mirror:站」，返回 域→站。
+//
+// 为什么和 parseHint 分开：两者虽在同一份文件里，语义完全不同——parseHint 的条目是
+// 要去 dial 的地址，镜像条目是「这一轮该域该不该改道镜像站」。混在一张表里，
+// 选路会把站名当 IP、镜像判定又拿不到站名，两边都错。
+//
+// 空池（不含镜像行）等价于「全部镜像域这一轮都没测通」：请求回落直连，不会把
+// 一个没验过的镜像站当成可用上游。
+func parseMirrorHint(s string) map[string]string {
+	out := map[string]string{}
+	cur := ""
+	for _, rec := range strings.Split(s, ";") {
+		fs := strings.Fields(rec)
+		if len(fs) == 2 {
+			cur = strings.ToLower(fs[0])
+			if st := mirrorToken(fs[1]); st != "" {
+				out[cur] = st
+			}
+			continue
+		}
+		if len(fs) == 1 && cur != "" {
+			if st := mirrorToken(fs[0]); st != "" {
+				out[cur] = st
+			}
+		}
+	}
+	return out
+}
+
+// mirrorToken 认出镜像条目并返回站名（小写）；不是镜像条目返回空。
+// 只认带 mirror: 前缀的写法：池里普通条目是 IP/域名，不加前缀无法与地址区分。
+func mirrorToken(s string) string {
+	v, ok := strings.CutPrefix(strings.TrimSpace(s), "mirror:")
+	if !ok {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(v))
 }
 
 func parseFront(s string) map[string]string {

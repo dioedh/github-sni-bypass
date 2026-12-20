@@ -457,15 +457,44 @@ hint_score() {
 # 历史留案 pool / rs-map 旧直连选路层已退役：shell 层不再读写这些文件。
 # pool/ 目录现存的带计数文件由 ghrp 二进制自身回写，仅供其内部复用，本层不读取。
 
-# hint_skip_mirror：镜像映射的下载域（RS_MIRROR 等号左边）不参与 hint。
-# 它们不走 GitHub 边缘，逐候选探活必失败，只会把启动期实测时间和「全部候选失败」
-# 噪声白耗在这两个域上。真源是 config 的 RS_MIRROR，这里不另抄清单。
+# hint_skip_mirror：镜像映射的静态域（RS_MIRROR 等号左边）不进 IP 候选面。
+# 它们不走 GitHub 边缘（ghrp 把请求改道镜像站），逐 IP 探活必失败，只会把启动期
+# 实测时间和「全部候选失败」噪声白耗在这批域上。真源是 config 的 RS_MIRROR，这里不另抄清单。
 hint_skip_mirror() {
   [ -n "${RS_MIRROR:-}" ] || return 1
   for _hsm in $RS_MIRROR; do
     [ "${_hsm%%=*}" = "$1" ] && return 0
   done
   return 1
+}
+
+# hint_mirror_station <域> → 该域配置的镜像站名（未配返回空）。
+# 站名只从 RS_MIRROR 取，脚本里不写死：换镜像站改 config 一行即可。
+hint_mirror_station() {
+  [ -n "${RS_MIRROR:-}" ] || return 0
+  for _hms in $RS_MIRROR; do
+    [ "${_hms%%=*}" = "$1" ] && { printf '%s' "${_hms#*=}"; return 0; }
+  done
+}
+
+# hint_mirror_probe <域> → 本轮该域镜像通道的耗时（秒）；不可达返回非 0。
+# 判据只有一条：镜像站对本域给出任何 HTTP 响应（非 000）就算活着——镜像站对缺路径
+# 回 404 也证明它在正常代理，不是死站；耗时只用于池内排序，不参与生死。
+# 探测预算独立于 IP 探针：单域一次 GET，不吃 HINT_HOST_PARA 的「同 host 连打」预算
+# （打的是镜像站，不是 GitHub 边缘，不会触发上游异常访问判定）。
+MIRROR_PROBE_TO=${MIRROR_PROBE_TO:-6}
+hint_mirror_probe() {
+  _hmp_s=$(hint_mirror_station "$1")
+  [ -n "$_hmp_s" ] || return 1
+  _hmp_o=$(/system/bin/curl -s -o /dev/null -m "$MIRROR_PROBE_TO" --connect-timeout 4 \
+    -w '%{http_code} %{time_total}' "https://$_hmp_s/https://$1/" 2>/dev/null)
+  case "${_hmp_o%% *}" in
+    ''|000) return 1 ;;
+  esac
+  case "${_hmp_o##* }" in
+    ''|*[!0-9.]*) return 1 ;;
+  esac
+  printf '%s' "${_hmp_o##* }"
 }
 
 # hint_build → "域名 IP;域名 IP;…" 串，覆盖 GHRP_DOMAINS 全部域。
@@ -494,8 +523,16 @@ hint_build() {
 
   hint_meta_build
   for _hb_x in $_hb_doms; do
-    # 镜像域不走 GitHub 边缘（ghrp 改写为镜像站前缀代取），探活必失败，跳过。
-    hint_skip_mirror "$_hb_x" && continue
+    # 镜像域不进 IP 候选面（ghrp 不 dial 镜像站），但必须在同一轮里测一次它活着没有：
+    # 结果写成池内一条「域 mirror:站」条目，与 IP 候选同文件、同 TTL、同 watchHint 热换。
+    # 镜像挂了这一行就消失，ghrp 当场回落直连竞速；镜像恢复，下一轮又自己写回来。
+    if hint_skip_mirror "$_hb_x"; then
+      _hb_mst=$(hint_mirror_station "$_hb_x")
+      if [ -n "$_hb_mst" ] && hint_mirror_probe "$_hb_x" >/dev/null; then
+        printf '%s mirror:%s\n' "$_hb_x" "$_hb_mst" >> "$_hb_dir/mirror"
+      fi
+      continue
+    fi
     # 资产回源域取两源并集、且候选排序不抬高自有段（见 HINT_ASSET_EDGE_DOMAINS 注释）。
     _hb_ae=0
     for _hb_ad in ${HINT_ASSET_EDGE_DOMAINS:-}; do
@@ -734,6 +771,18 @@ hint_build() {
     fi
   done
 
+  # 镜像候选与 IP 候选同池同轮：每域一行「域 mirror:站;」，由 parseMirrorHint 单独收走，
+  # parseHint 不把它当 IP。写在这里是为了让镜像条目跟着同一份 hint-all 的 TTL 与热换走，
+  # 不另开文件、不另开周期（否则就成了模块里第二套判定，运维要盯两个地方）。
+  if [ -s "$_hb_dir/mirror" ]; then
+    _hb_mout=$(awk '{ printf "%s %s;\n", $1, $2 }' "$_hb_dir/mirror")
+    if [ -z "$_hb_out" ]; then
+      _hb_out=$_hb_mout
+    else
+      _hb_out=$(printf '%s\n%s' "$_hb_out" "$_hb_mout")
+    fi
+  fi
+
   # 缓存周期跟随解析记录 TTL：取本轮见过的最小 TTL，夹在 TTL_MIN..TTL_MAX。
   # 记录里没有 TTL（自定义源不回该字段）时保留 HINT_CACHE_TTL 默认值。
   _hb_ttl=$(sort -n "$_hb_dir/ttl" 2>/dev/null | awk 'NF && $1+0>0 { print $1; exit }')
@@ -783,8 +832,24 @@ cache_ttl() {
 hint_fast() {
   _hf_out=
   for _hf_x in $(echo "${GHRP_DOMAINS:-}" | tr ',' ' '); do
-    # 镜像域在 ghrp 侧改写为镜像站前缀，系统 DNS 直出的边缘地址没有意义，跳过。
-    hint_skip_mirror "$_hf_x" && continue
+    # 镜像域不走系统 DNS 直出（ghrp 不 dial 镜像站）：fast 阶段零联网，
+    # 直接沿用上一份池里的镜像条目——活着与否是上一轮实测的结论，这一份只保证
+    # 启动瞬间池里不缺这一行（否则启动后会有一小段落回直连空壳）。
+    if hint_skip_mirror "$_hf_x"; then
+      _hf_m=$(awk -v d="$_hf_x" '$1 == d { print $2; exit }' "${STATE_DIR:-/data/adb/github-sni-bypass}/hint-all" 2>/dev/null)
+      case "${_hf_m%;}" in
+        mirror:?*)
+          _hf_m="${_hf_m%;}"
+          _hf_line="$_hf_x $_hf_m;"
+          if [ -z "$_hf_out" ]; then
+            _hf_out=$_hf_line
+          else
+            _hf_out=$(printf '%s\n%s' "$_hf_out" "$_hf_line")
+          fi
+          ;;
+      esac
+      continue
+    fi
     _hf_a=$(hint_sysdns "$_hf_x" A 2>/dev/null)
     # AAAA 与 A 同轮取：v4/v6 同池竞速，不再按族别总开关把 v6 整族挡在门外。
     # 必须用 printf 显式加换行分隔两段：hint_sysdns 的输出末尾没有换行，

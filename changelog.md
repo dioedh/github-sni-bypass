@@ -1,3 +1,20 @@
+## v5.9.2 (353)：镜像站单点化——全模块 20 个静态域一刀切 302，镜像站一死整块归零
+
+- **现象**：用户提出"能不能把镜像当一条候选去竞速，不能把所有东西直接靠路径替代掉，万一镜像站死了整个模块不就坏了"。核对代码确认担忧成立：`mirror.go` 的 `serveMirror` 无条件 `http.Redirect(302)`，没有任何健康判定；同时用户问"镜像能不能覆盖 35 个域，全面增幅"。
+- **证据**（2026-12-20 21:5x，PKR110，蜂窝）：
+  - 35 域逐个打 `https://gh-proxy.com/https://<域>/`：全部有响应（200/302/404），通道层面无一不通；但语义层面两类硬边界——`github.com` 公开页回 `302/142B`（被跳走，登录 cookie 随域丢失）、`api.github.com` 的 POST 回 `403`（写操作全废）、`codeload` 归档回 `200/4.4MB/11.6s`（镜像忽略 `Range`，整包重下，比直连 `301` 更快更省）。
+  - 直连现状逐个实测：`avatars`、`avatars0`、`camo`、`user-images`、`private-user-images`、`favicons`、`media`、`cloud`、`desktop`、`gist.githubusercontent` **全部 `200/4B/text/plain`**（与 raw 同一种空壳），不是个别域坏，是 user-content 整族瘫；`githubassets` 小文件 959B/1.6s、大文件 12–21KB/s；`codeload` `301` 正常、`render`/`viewscreen` 正常 404 页。
+- **根因**：镜像域在 `hint_build`/`hint_fast` 里被 `hint_skip_mirror` 直接 `continue`，池里没有它们的任何一行，`ghrp` 无从判断镜像站死活，只能按配置一刀切 302。镜像站寿终 = 全部镜像域当场归零，比不走镜像还糟（直连至少还回空壳）。
+- **修法**：
+  - `lib/hint.sh`：新增 `hint_mirror_station`（站名只从 `RS_MIRROR` 取，代码不写死）、`hint_mirror_probe`（单域一次 GET，任何非 `000` 响应即算活着）；`hint_build` 对镜像域不再跳过，改为在同一轮里测一次并写池内条目 `域 mirror:站;`，与 IP 候选同文件、同 TTL、同 `watchHint` 20s 热换；`hint_fast` 零联网沿用上一份池的镜像行。
+  - `src/ghrp/main.go`：新增 `parseMirrorHint`/`mirrorToken`（`mirror:` 前缀单独收走，`parseHint` 不再把它当 IP dial）；`proxy.mirrorOK` 与 `cliHint` 同锁同一次换池；`serveMirror` 调用点改为 `p.mirrorAlive(host, 站)` 才 302，否则日志 `镜像候选本轮未测通，回落直连` 并走正常直连竞速。
+  - `config.conf`：`RS_MIRROR` 从 4 域扩到 20 个**静态 GET 族**域（raw 族 4 + avatars 7 + camo/user-images/private-user-images/favicons/media/cloud/desktop/gist.githubusercontent + githubassets），**主站/API/gist 网页/codeload/uploads/子站一个不含**，理由见上证据。
+- **存活口径**：镜像候选与 IP 候选同命运——某轮测不通，该行从池里消失，请求回落直连；镜像恢复，下一轮建池自动写回。不新增独立定时器、独立状态文件（遵循 §26 不造机制、§30 不造学习表）。
+- **回滚计划（按发布规范 §3.5）**：
+  - 触发条件：升级后 10 分钟内静态域（头像/图片/raw）打不开，或日志持续出现 `镜像候选本轮未测通，回落直连` 且直连空壳。
+  - 回滚步骤：`magisk --install-module github-sni-bypass-v5.9.1.zip` → 重启 → 跑 `verify.sh` 确认 35 域恢复；或只把 `config.conf` 的 `RS_MIRROR` 缩回 raw 四域后 `service.sh` 热重载。
+  - 恢复时间目标：10 分钟内回到可用状态。
+
 ## v5.9.1 (352)：每次开机/热重启都联网重扫 35 域（约 15MB/次）——启动流程根本没看落盘快照
 
 - **现象**：用户发现"重启还会有预热"，原话："我不是说了要用以前的缓存吗？这样就我们就可以接上啊？最多最多也就是第一次装模块的时候建池，后面不应该有啊？"进一步追问模块每天耗多少流量。
