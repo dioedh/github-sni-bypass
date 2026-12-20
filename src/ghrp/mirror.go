@@ -91,10 +91,34 @@ const errNoMirrorIP = mirrorErr("镜像站这一轮没有可用 IP（池里 mirr
 // GitHub 的 assets 全部这么命名（index-plbD5oZY.js、96683-4e0d0bbb3a2d927d.js）：
 // 内容一变文件名就变，同名内容永远不会改，所以可以放心给长缓存。
 // 头像（/u/171681107?s=64）、favicon-32.png 这类不满足长度，保持镜像站原值。
+// assetExt 是构建产物的扩展名。/assets/ 下的文件全部由打包器产出，内容寻址。
+var assetExt = []string{
+	".js", ".mjs", ".css", ".woff", ".woff2", ".ttf", ".otf",
+	".svg", ".png", ".webp", ".jpg", ".gif", ".json", ".map",
+}
+
+func hasAssetExt(base string) bool {
+	lb := strings.ToLower(base)
+	for _, e := range assetExt {
+		if strings.HasSuffix(lb, e) {
+			return true
+		}
+	}
+	return false
+}
+
 func isFingerprinted(p string) bool {
 	base := p
 	if i := strings.LastIndexByte(base, '/'); i >= 0 {
 		base = base[i+1:]
+	}
+	// 判据一（不依赖命名格式）：构建产物目录 /assets/ 下的静态文件。
+	// 打包器产物一律落在 assets/，内容一变文件名就变、同名内容永不变，这是
+	// 「内容寻址」这件事本身，不是对某种命名的猜测。GitHub 换打包器、分隔符
+	// 从 '-' 变 '.', 甚至缩到 6 位哈希，这一条照样命中——而下面按文件名猜的
+	// 判据会静默失灵，且失灵时不报错，只是悄悄退回镜像站的短缓存。
+	if strings.HasPrefix(p, "/assets/") && hasAssetExt(base) {
+		return true
 	}
 	dot := strings.LastIndexByte(base, '.')
 	if dot <= 0 {
