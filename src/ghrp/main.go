@@ -2147,6 +2147,10 @@ const (
 	// 「转圈点不了」从体验里直接消掉的那一步，而不是等 15s 停滞再截断。
 	bodyBufMax   = 256 << 10
 	bodyStallBuf = 4 * time.Second
+	// bpsSampleMax 是「这次传输的耗时够不够干净」的门槛：只有整段读完在这之内，
+	// 才算没被同页并发挤占，才配当吞吐样本。超过它的只当作慢请求留痕，不参与排序，
+	// 否则并发一高，好边缘会被自己人量成劣化（自伤式降级）。
+	bpsSampleMax = 1500 * time.Millisecond
 )
 
 var (
@@ -2496,7 +2500,10 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// 这条路径本来就整段读完了正文，读的字节和耗时都是已知的：
 			// 直接当作吞吐样本回写，让「吞吐为主」的排序有料可用——
 			// 否则 8KB 以上的样本只能靠大文件攒，静态资源域永远排不出高低。
-			if !replayed {
+			// 只有「读得够快」的样本才当作吞吐：页面并发几十条请求共享同一条链路，
+			// 一条正常边缘在被同伴挤占时也会量出几十 KB/s，拿它当样本会把好边缘
+			// 自己判成劣化、触发换边重放，越换越慢（2026-12-20 实测 10.84s）。
+			if !replayed && dRead < bpsSampleMax {
 				p.noteEdgeSpeed(host, ui, int64(len(b)), dRead)
 			}
 		}
@@ -2509,7 +2516,11 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// 正文吞吐回写：in 是本次真正传完的字节数，用它给这条 (域,IP) 打吞吐分，
 	// 下一次选路就能把「握手快但一传大文件就掉速」的边缘排到后面去。
-	p.noteEdgeSpeed(host, ui, n, time.Since(tReady))
+	// 同样只采信「干净样本」：耗时超过 bpsSampleMax 的传输可能只是被同页并发挤占，
+	// 拿来当吞吐会把自己正在用的好边缘量成劣化，形成换边自伤。
+	if d := time.Since(tReady); d < bpsSampleMax {
+		p.noteEdgeSpeed(host, ui, n, d)
+	}
 	logSlowReq(host, resp.StatusCode, t0, tReady, n)
 }
 
