@@ -164,6 +164,15 @@ type proxy struct {
 	// 已建好的连接全废掉，每个请求都要重走 TCP+TLS（经 ciadpi 分片每次数百 ms 起）。
 	upMu sync.Mutex
 	ups  map[string]*http.Transport
+	// flyMu/fly 是同域单飞：同一域同时只跑一次选路（竞速），其余请求等它的结论，
+	// 然后直接用结论里的 IP 单条拨号。
+	// 根因（2026-12-20 18:23 纯蜂窝）：浏览器一页 19 个资源并发、每个域都还没有
+	// 「已知好 IP」，于是每个请求各自拉一波竞速——19 × 6 条握手全挤在 dialMax=12
+	// 的令牌闸上排队，自己的预算却被排队吃满，日志成片 `上游失败 /: context canceled`
+	// 与 `全部候选失败（24 个）`，主页直接 502。选路是「全页共用一次结论」的事，
+	// 不是每个请求各选一次。
+	flyMu sync.Mutex
+	fly   map[string]*dialFlight
 	// mobile 记录「上一次真实上游连接是不是走蜂窝」（1=蜂窝）。由 GotConn 拿到的
 	// 远端 IP 经内核路由判定，请求期只读这一个原子值：蜂窝与 WiFi 要两套预算，
 	// 而出口是全局的，一条连接就能代表当前链路，不必每个请求都去问内核。
@@ -1262,7 +1271,64 @@ func isGitHubWeb(host string) bool {
 	return host == "github.com" || strings.HasSuffix(host, ".github.com")
 }
 
+// dialFlight 是一次进行中的同域选路：followers 等 done 关闭后读 ip/err。
+type dialFlight struct {
+	done chan struct{}
+	ip   string
+	err  error
+}
+
 func (p *proxy) dialUpstream(ctx context.Context, host string) (net.Conn, string, error) {
+	p.flyMu.Lock()
+	if p.fly == nil {
+		p.fly = map[string]*dialFlight{}
+	}
+	if f, ok := p.fly[host]; ok {
+		p.flyMu.Unlock()
+		select {
+		case <-f.done:
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+		if f.ip == "" {
+			if f.err == nil {
+				return nil, "", errors.New("同域选路未得出可用边缘")
+			}
+			return nil, "", f.err
+		}
+		// 复用别的请求刚选出的那条边缘：只做一次单条拨号，不再竞速。
+		tc, err := p.upstreamTLS(ctx, f.ip, host, p.isDirectHost(host), 0)
+		if err == nil {
+			p.noteEdgeOK(host, f.ip, 0)
+			return tc, f.ip, nil
+		}
+		p.markEdgeDead(host, f.ip)
+		return nil, "", err
+	}
+	f := &dialFlight{done: make(chan struct{})}
+	p.fly[host] = f
+	p.flyMu.Unlock()
+
+	tc, ip, err := p.dialUpstreamRace(ctx, host)
+	p.flyMu.Lock()
+	f.ip, f.err = ip, err
+	delete(p.fly, host)
+	p.flyMu.Unlock()
+	close(f.done)
+	return tc, ip, err
+}
+
+// isDirectHost 报告该域是否在 -direct 清单里（这类域先直连、失败再回落 SOCKS）。
+func (p *proxy) isDirectHost(host string) bool {
+	for _, d := range p.direct {
+		if d != "" && d == host {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, string, error) {
 	ips := p.resolve(host)
 	if f := frontFor(host); f != host {
 		for _, ip := range p.resolve(f) {
