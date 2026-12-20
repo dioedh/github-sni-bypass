@@ -46,7 +46,10 @@ try {
         & $goExe vet ./...
         if ($LASTEXITCODE -ne 0) { throw "go vet 失败 (exit $LASTEXITCODE)" }
 
-        & $goExe build -trimpath -ldflags '-s -w' -o $built .
+        # -buildvcs=false：默认会把 commit 号与「工作树是否脏」嵌进二进制，导致同一份源码
+        # 在不同目录、不同提交状态下编出不同字节，「包内 bin\ghrp 是否等于仓库源码」永远核对不了。
+        # 已出过：bin\ghrp 带 vcs.modified=true、vcs.revision 停在上一个提交，无法证明它是不是当前源码。
+        & $goExe build -buildvcs=false -trimpath -ldflags '-s -w' -o $built .
         if ($LASTEXITCODE -ne 0) { throw "go build 失败 (exit $LASTEXITCODE)" }
     } finally {
         Pop-Location

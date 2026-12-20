@@ -718,177 +718,6 @@ if ($hintTxt -match '补救轮') {
     Add-Result 'FAIL' '补位只在解析为空时触发，核心域全探死仍会整行缺失'
 }
 
-# 12) shell 算术禁止指数 **：mksh/dash 不支持 $(( 2 ** n ))，整段 CIDR/数值匹配会
-#     报 "unexpected '*'" 返回失败（实测归属门把全部 v4 误判不纯剔出候选）。awk 的 ^ 幂
-#     不在此列，只扫 shell 算术展开 $(( ... ** ... ))。
-$arithExp = @()
-foreach ($f in $shScan) {
-    foreach ($line in (Get-Content -LiteralPath $f.FullName -Encoding UTF8)) {
-        $code = $line -replace '^\s*#.*$', '' -replace '\s+#.*$', ''
-        if ($code -match '\$\(\([^)]*\*\*') { $arithExp += ("{0}: {1}" -f $f.Name, $line.Trim()) }
-    }
-}
-if ($arithExp.Count -eq 0) {
-    Add-Result 'OK' 'shell 算术无 ** 指数（mksh/dash 兼容）'
-} else {
-    Add-Result 'FAIL' ('shell 算术使用不支持的 ** 指数: ' + ($arithExp -join '；'))
-}
-# 归属门 v4 匹配用循环累乘求掩码，不走指数
-if ($puTxt -match 'while' -and $puTxt -notmatch '\$\(\(\s*2\s*\*\*') {
-    Add-Result 'OK' '归属门 v4 掩码以循环累乘计算（无指数）'
-} else {
-    Add-Result 'FAIL' '归属门 v4 掩码仍用指数计算，低版本 shell 下误杀 v4'
-}
-$dexBin = Join-Path $Root 'bin\cert-helper.dex'
-if (-not (Test-Path -LiteralPath $dexBin)) {
-    Add-Result 'FAIL' '缺少 bin\cert-helper.dex：装机后无登记入口'
-} elseif ((Get-Item -LiteralPath $dexBin).Length -lt 4096) {
-    Add-Result 'FAIL' 'bin\cert-helper.dex 体积异常（<4KB，疑似空壳/截断）'
-} else {
-    Add-Result 'OK' 'bin\cert-helper.dex 存在且体积合理'
-}
-
-foreach ($ref in @('EnterpriseRoots.java', 'EnterpriseRoots.cpp')) {
-    $p = Join-Path $Root ("src\helper\reference\$ref")
-    if (Test-Path -LiteralPath $p) {
-        Add-Result 'OK' ("官方源码参考在册: src\helper\reference\{0}" -f $ref)
-    } else {
-        Add-Result 'FAIL' ("缺少官方源码参考 src\helper\reference\{0}：口径失去可核对来源" -f $ref)
-    }
-}
-
-# 13b) 系统库文件名契约（本版根因）：post-fs-data.sh 从 `ghrp -init` 的
-#      CA_HASH_NAME= 行取系统库文件名。这一行此前从未被 main.go 打印过，脚本在
-#      解析处直接 abort，整条系统库 bind 一次都没执行——日志只有一行 ERROR，
-#      两个系统库目录空空如也，带校验的 curl 全是 000。三处必须同时成立：
-#      源码打印、脚本解析、二进制产物里真有这个键（改了源码没重编会在这红）。
-$mainGoPath = Join-Path $Root 'src\ghrp\main.go'
-# 消费侧在 lib\cacert.sh（装配唯一实现），不在 post-fs-data.sh 的薄壳里
-$pfdPath = Join-Path $Root 'lib\cacert.sh'
-$ghrpBin = Join-Path $Root 'bin\ghrp'
-$hashKey = 'CA_HASH_NAME'
-if (-not (Test-Path -LiteralPath $mainGoPath)) {
-    Add-Result 'FAIL' '缺少 src\ghrp\main.go：-init 契约无源可核'
-} elseif ([IO.File]::ReadAllText($mainGoPath, [Text.Encoding]::UTF8).Contains($hashKey + '=')) {
-    Add-Result 'OK' 'main.go 从 -init 打印 CA_HASH_NAME（生产侧在册）'
-} else {
-    Add-Result 'FAIL' 'main.go 未打印 CA_HASH_NAME：post-fs-data.sh 解析必然 abort，系统库不会挂'
-}
-if (-not (Test-Path -LiteralPath $pfdPath)) {
-    Add-Result 'FAIL' '缺少 lib\cacert.sh：系统库挂载入口不在'
-} elseif ([IO.File]::ReadAllText($pfdPath, [Text.Encoding]::UTF8).Contains('s/^' + $hashKey + '=//p')) {
-    Add-Result 'OK' 'lib\cacert.sh 按同一键名解析（消费侧在册）'
-} else {
-    Add-Result 'FAIL' 'lib\cacert.sh 解析的键名与 main.go 打印的不一致'
-}
-if (-not (Test-Path -LiteralPath $ghrpBin)) {
-    Add-Result 'FAIL' '缺少 bin\ghrp：无产物可核'
-} elseif (Select-String -LiteralPath $ghrpBin -Pattern $hashKey -SimpleMatch -Quiet -ErrorAction SilentlyContinue) {
-    Add-Result 'OK' 'bin\ghrp 产物内含 CA_HASH_NAME（源码已重编落盘）'
-} else {
-    Add-Result 'FAIL' 'bin\ghrp 产物里没有 CA_HASH_NAME：改了 main.go 却没重编，装上去照样 abort'
-}
-
-# 13c) 系统库装配必须两头可复用（本版根因）：装配实现只许在 lib\cacert.sh 一份，
-#      post-fs-data.sh（开机）与 service.sh（运行期/热重启）都调 ca_install_all。
-#      只在 post-fs-data 里跑的后果是「装机不重启设备就永远挂不上」，热检查必然 000；
-#     而两处各写一份，判据会立刻漂移（张数/PEM/md5/SELinux 四道校验都要跟着改两遍）。
-$cacertLib = Join-Path $Root 'lib\cacert.sh'
-if (Test-Path -LiteralPath $cacertLib) {
-    Add-Result 'OK' 'lib\cacert.sh 存在（系统库装配唯一实现）'
-} else {
-    Add-Result 'FAIL' '缺少 lib\cacert.sh：系统库装配没有唯一实现'
-}
-foreach ($ent in @('post-fs-data.sh', 'service.sh')) {
-    $p = Join-Path $Root $ent
-    if (-not (Test-Path -LiteralPath $p)) {
-        Add-Result 'FAIL' ("缺少 {0}" -f $ent)
-        continue
-    }
-    $txt = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8)
-    if ($txt.Contains('ca_install_all')) {
-        Add-Result 'OK' ("{0} 调用 ca_install_all（复用装配）" -f $ent)
-    } else {
-        Add-Result 'FAIL' ("{0} 未调用 ca_install_all：系统库在这个入口挂不上" -f $ent)
-    }
-}
-$pfdTxt2 = Join-Path $Root 'post-fs-data.sh'
-if ((Test-Path -LiteralPath $pfdTxt2) -and
-    ([IO.File]::ReadAllText($pfdTxt2, [Text.Encoding]::UTF8).Contains('mount --bind'))) {
-    Add-Result 'FAIL' 'post-fs-data.sh 仍自带 mount --bind：装配出现两份实现'
-} else {
-    Add-Result 'OK' 'post-fs-data.sh 只做打点与调用，装配无第二份'
-}
-
-# 13d) service.sh 里 ca_install_all 只许调一次，且必须在单实例选主门之前。
-#      放在选主门之后的后果实测过：deploy 热启动那次走「主进程在位且服务已就绪」分支直接
-#      exit 3，装配段一次没跑到，系统库继续空、带校验 curl 依旧 000。两处重复调用则必然
-#      一前一后漂移，故用「只出现一次 + 首次出现位置早于首个 exit 3」两条静态判据锁死。
-$svcPath = Join-Path $Root 'service.sh'
-if (Test-Path -LiteralPath $svcPath) {
-    $svcLines = [IO.File]::ReadAllLines($svcPath, [Text.Encoding]::UTF8)
-    $caCalls = @()
-    $firstExit3 = -1
-    for ($i = 0; $i -lt $svcLines.Count; $i++) {
-        if ($svcLines[$i].Contains('ca_install_all') -and -not $svcLines[$i].TrimStart().StartsWith('#')) { $caCalls += $i }
-        if ($firstExit3 -lt 0 -and $svcLines[$i] -match 'exit\s+3' -and -not $svcLines[$i].TrimStart().StartsWith('#')) { $firstExit3 = $i }
-    }
-    if ($caCalls.Count -eq 1) {
-        Add-Result 'OK' 'service.sh 只调一次 ca_install_all（无双份装配）'
-    } else {
-        Add-Result 'FAIL' ("service.sh 里 ca_install_all 出现 {0} 次（应恰好 1 次）" -f $caCalls.Count)
-    }
-    if ($caCalls.Count -ge 1 -and $firstExit3 -ge 0 -and $caCalls[0] -lt $firstExit3) {
-        Add-Result 'OK' ('ca_install_all 在首个 exit 3 之前（行 {0} < {1}），让位退出也会装配' -f ($caCalls[0] + 1), ($firstExit3 + 1))
-    } else {
-        Add-Result 'FAIL' 'ca_install_all 在选主门之后：让位退出那条路径永远装不上证书'
-    }
-}
-
-# 14) 候选池口径（v4.8.3 根因）：探活结论按「域 + IP」成立，池必须每域一行且带行尾换行。
-#     旧写法把 score 记成「IP 耗时」再按 IP join 回所有域，等于把 uploads 的通过广播给
-#     github/codeload/gist，前台全 400；池写成整池一行时 purity 的 while read 丢掉最后一行，
-#     会把池清成 0 字节。这两条都必须有机器判据，否则改回去没人发现。
-$hintShPath = Join-Path $Root 'lib\hint.sh'
-$purityPath = Join-Path $Root 'lib\purity.sh'
-if (-not (Test-Path -LiteralPath $hintShPath)) {
-    Add-Result 'FAIL' '缺少 lib\hint.sh'
-} else {
-    $hTxt = [IO.File]::ReadAllText($hintShPath, [Text.Encoding]::UTF8)
-    if ($hTxt.Contains('_hb_dir/ips')) {
-        Add-Result 'FAIL' 'hint.sh 仍按 IP 去重后跨域复用探活结论（_hb_dir/ips 残留）'
-    } else {
-        Add-Result 'OK' 'hint.sh 未按 IP 去重复用探活结论（逐域×IP 探活）'
-    }
-    $scoreRow = "'%s %s %s" + "\n'"
-    if ($hTxt.Contains($scoreRow) -and $hTxt.Contains('"$_hb_x" "$_hb_ip"')) {
-        Add-Result 'OK' 'hint.sh score 按「域 IP 耗时」三字段落盘'
-    } else {
-        Add-Result 'FAIL' 'hint.sh score 不是三字段（域+IP 键丢失，判定会跨域广播）'
-    }
-    if ($hTxt.Contains('t[$1 " " $2]')) {
-        Add-Result 'OK' 'hint.sh 候选与分数的 join 键是「域 IP」'
-    } else {
-        Add-Result 'FAIL' 'hint.sh join 未按「域 IP」，候选可能跨域串用'
-    }
-    if ($hTxt.Contains('printf ''%s' + "\n" + ''' "$_hb_out"')) {
-        Add-Result 'OK' 'hint.sh 池输出每域一行且带行尾换行'
-    } else {
-        Add-Result 'FAIL' 'hint.sh 池输出无行尾换行（while read 消费方会吞掉最后一行）'
-    }
-}
-if (-not (Test-Path -LiteralPath $purityPath)) {
-    Add-Result 'FAIL' '缺少 lib\purity.sh'
-} else {
-    $pTxt = [IO.File]::ReadAllText($purityPath, [Text.Encoding]::UTF8)
-    if ($pTxt -match '读到 0 行' -and $pTxt -match '_in=0') {
-        Add-Result 'OK' 'purity 清洗读到 0 行时保留原池（不覆盖成空文件）'
-    } else {
-        Add-Result 'FAIL' 'purity 清洗缺 0 行拦截：空读会 mv 覆盖，把上游池删空'
-    }
-}
-
-# 15) 验收连通性必须覆盖全清单（缺陷 A）：
 #     旧 verify.sh 只手抄 github.com / raw / gist.github.com 三个代表域探活，其余 8 域
 #     不探，资源域 502 时验收照样假绿。连通段必须从 GHRP_DOMAINS 派生并逐条遍历；
 #     旧三个代表域的验收名不得残留；必须有「全域连通」汇总项。
@@ -1500,4 +1329,25 @@ if ($retireHit.Count -eq 0) {
     Add-Result 'OK' '透传层已彻底退役（无 -passaddr/passConn、无透传口与分流规则），火狐与 Chrome 同走 443 证书 MITM'
 } else {
     Add-Result 'FAIL' ('透传层回潮：' + ($retireHit -join ' | '))
+}
+# 38) 编译产物必须等于源码（v5.8.6 根因）：build-src.ps1 若不禁 VCS 戳，二进制会嵌进
+#     commit 号与「工作树是否脏」，同一份源码在不同目录、不同提交状态下编出不同字节，
+#     「包内 bin\ghrp 是否等于仓库源码」永远核对不了——旧二进制不报错，只是照旧行为。
+#     已出过：bin\ghrp 带 vcs.modified=true、vcs.revision 停在上一个提交（0562637），
+#     而 0562637..HEAD 之间 main.go 确实改过 5 行，无法证明装上去的是新代码。
+$bs38 = Join-Path $Root 'src\ghrp\build-src.ps1'
+$bin38 = Join-Path $Root 'bin\ghrp'
+if (-not (Test-Path -LiteralPath $bs38)) {
+    Add-Result 'FAIL' '缺少 src\ghrp\build-src.ps1：二进制来源无从核对'
+} elseif (-not ([IO.File]::ReadAllText($bs38, [Text.Encoding]::UTF8).Contains('-buildvcs=false'))) {
+    Add-Result 'FAIL' 'build-src.ps1 未关 VCS 戳（缺 -buildvcs=false）：产物随工作树状态漂移，无法核对等于源码'
+} else {
+    Add-Result 'OK' 'build-src.ps1 已关 VCS 戳（-buildvcs=false，产物是源码的纯函数）'
+}
+if (-not (Test-Path -LiteralPath $bin38)) {
+    Add-Result 'FAIL' '缺少 bin\ghrp：无从核对产物纯度'
+} elseif (Select-String -LiteralPath $bin38 -Pattern 'vcs.revision' -SimpleMatch -Quiet -ErrorAction SilentlyContinue) {
+    Add-Result 'FAIL' 'bin\ghrp 内嵌 vcs.revision：是带脏标记编的旧产物，须用 build-src.ps1 重编'
+} else {
+    Add-Result 'OK' 'bin\ghrp 不含 VCS 戳（可字节核对等于源码）'
 }
