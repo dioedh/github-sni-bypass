@@ -288,7 +288,7 @@ const (
 	// 快慢由 noteLinkSpeed 的实测样本判定：WiFi 与流量跑同一套代码，不认网卡类型。
 	headerFast          = 3 * time.Second
 	headerSlow          = 6 * time.Second
-	dialPerIPSlow       = 6 * time.Second
+	dialPerIPSlow       = 3 * time.Second
 	raceDialRetrySlow   = 2500 * time.Millisecond
 	edgeVerifyToSlow    = 5 * time.Second
 	latTTL        = 10 * time.Minute
@@ -1544,12 +1544,22 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 	// 一次性要吃 100+ 个拨号令牌，而 dialMax=12——全在令牌闸排队，平均从 0.89s 涨到 4.25s，
 	// 还打出 `全部候选失败（24 个）`。现在只对排在最前的几条竞速（顺序由实测吞吐 +
 	// 握手耗时决定），慢档再收一档：慢链路 RTT 高，同时能有效并发的握手更少。
-	// 「慢档」由实测速率判定（noteLinkSpeed），不看出口是 wlan 还是 rmnet。
+	// 慢档由实测速率判定（noteLinkSpeed），不看出口是 wlan 还是 rmnet。
 	width := raceN
 	maxWaves := raceWaves
 	if p.slowLink() {
 		width = 3
 		maxWaves = 2
+	}
+	// 冷启动（该域在当前链路上还没有任何一条验证通过的 IP）只打首波。
+	// 依据是 2026-12-21 00:12 开机现场：pref 已被换链路清空，首波 3 条 × 6s
+	// 全败后还要打第二波，失败再重放一轮，最后首响应校验也超时——用户看到的
+	// 就是「主页转 22 秒然后 502」。而在同一张网里，排在最前的 3 条同时不通，
+	// 基本等于这批名单整体不对，再多打两波只是把白屏从 3 秒拖到 12 秒。
+	// 所以这里立刻失败（触发该域后台补扫），浏览器自动重试时用的已是新名单。
+	// 稳态（pref 有值）仍保留多波：那时的失败往往只是某条边缘抖动，值得换一条。
+	if p.prefOf(host) == "" {
+		maxWaves = 1
 	}
 	try := ips
 	if lim := width * maxWaves; len(try) > lim {
@@ -2907,13 +2917,20 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	tr := p.transportFor(host, p.slowLink())
 
+	// coldStart：该域在当前链路上还没有任何一条验证通过的 IP（刚开机或刚换链路）。
+	// 这种情况下首轮竞速已经证明「排最前的几条都不通」，再重放一次只是把同一批
+	// 死位再试一遍，白等一轮超时。此时应该立刻失败、把补扫交给后台，浏览器重试
+	// 时用的已是新名单——比让用户盯着白屏十几秒强。
+	coldStart := p.prefOf(host) == ""
+
 	resp, err := tr.RoundTrip(out)
 	if err != nil {
-		log.Printf("上游失败 %s: %v", r.URL, err)
-		if replayable {
+		log.Printf("上游失败 %s: %v（冷启动=%v）", r.URL, err, coldStart)
+		if replayable && !coldStart {
 			resp, err = p.replayOut(out, r)
 		}
 		if err != nil {
+			p.kickScan(host)
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
