@@ -549,6 +549,14 @@ func main() {
 	}
 	go p.scanAllLoop(sctx, scanDoms)
 	go p.scanResultLoop(sctx)
+	// 名单刚从盘上读回，耗时是上一张网的实测值。立刻复测一轮，让 fastList 的排序
+	// 在开机那一刻就按当前链路算，而不是等第一个 60 秒周期。
+	// 这是「重启后直接用另一条链路」那条路的兜底：watchLink 的基线取的是启动时的
+	// 链路指纹，认不出「关机前 WiFi、开机后蜂窝」，靠这一次启动复测覆盖，无需指纹比对。
+	go func() {
+		p.scanResults(sctx)
+		log.Printf("[scan] 启动复测完成：可用 %d 条边缘的耗时已按当前链路刷新", p.scan.availCount())
+	}()
 	// 快照热重载：哨兵重写 -hintfile 后这里 20s 内原地换池，不 kill 进程、不断在途连接。
 	if p.hintPath != "" {
 		go p.watchHint(p.hintPath, 20*time.Second)
@@ -2479,22 +2487,18 @@ func (p *proxy) resetLinkState(domains []string) {
 	if p.edgePath != "" {
 		os.Remove(p.edgePath) // 坏边缘表落盘也清，否则重启后旧网的记忆又回来
 	}
-	// 2.5) 扫描表同样只在上一张网上成立，必须一起作废。
-	// 表里存的是 (域,IP) 的可用性与实测耗时，fastList 按耗时升序取前 3 交给竞速。
-	// 换网后这个顺序不代表新链路：WiFi 下最快的边缘，蜂窝上可能最慢，
-	// 请求先按旧序撞一遍，每次都要耗到超时再换边——这就是「WiFi 正常、切流量后
-	// 主页变慢、子页还要五六秒」的直接来源。清空后回落 hint 直连（系统 DNS，
-	// 两条链路都通），再由下面的 kickScan 按新链路重建，而不是拿旧结论硬顶。
-	// 注意这里只清 map、不换指针：scanResults 等后台协程可能正持有 s，换指针会让它们操作旧表。
+	// 2.5) 扫描表不清。这是最容易做错的一处，必须写清为什么：
+	// 表里存的是两样东西——「哪些 IP 通」与「谁最快」。
+	//   通不通：跨链路高度相关，GitHub 官方边缘在 WiFi 与蜂窝上都可达；
+	//           删名单只会让用户重新等一次全量扫描，而慢的原因不在这里。
+	//   谁最快：只在上一张网上成立，换网后必须重测。
+	// 所以这里只丢掉「选择缓存」（域 → 上次选中的 IP），名单与耗时保留，
+	// 由第 4 步把耗时按新链路逐条复测，fastList 的排序随之纠正。
+	// 上一轮实现在这里整表清空 + kickScan 全量扫，等于把刚验好的名单扔掉
+	// 再花几十秒重建——用户直接指出这是挤牙膏，此处修正。
 	p.scan.mu.Lock()
-	p.scan.set = map[string]*scanCtx{}
 	p.scan.cache = map[string]string{}
-	p.scan.done = map[string]time.Time{}
-	p.scan.last = map[string][]string{}
 	p.scan.mu.Unlock()
-	if p.scanPath != "" {
-		os.Remove(p.scanPath) // 落盘也清，否则重启后旧网的耗时顺序又回来了
-	}
 	// 3) 解析缓存、补扫防抖、出口判定的 60s 记忆
 	p.resMu.Lock()
 	p.resCache = map[string]resEntry{}
@@ -2507,10 +2511,22 @@ func (p *proxy) resetLinkState(domains []string) {
 	routeMu.Unlock()
 	// 3.5) 链路档位：旧链路快慢不代表新链路，清零后按新样本重新分档
 	p.resetLinkSample()
-	// 4) 全量补扫：让每条域按新链路重新解析候选
-	for _, h := range domains {
-		p.kickScan(h)
-	}
+	// 4) 目标端耗时按新链路重测。
+	// 不清名单、不做全量扫描：只对已加载的条目逐条 TLS 复测一次
+	// （上限为扫描域数 × 每域 scanKeepPerHost 条），十几秒内把耗时刷成新链路的实测值。
+	// 这一步同时覆盖两种换链路：
+	//   - 运行中切网：watchLink 检测到指纹变化后调到这里；
+	//   - 重启后直接是另一条链路：启动路径在 loadScanState 之后直接调 scanResults。
+	// 不按「链路指纹」决定清不清表，是因为开机早期 WiFi 常常还没连上，指纹会短暂
+	// 显示成蜂窝；按指纹判断会把好名单误清、把用户又推回几十秒全量扫描。
+	// 复测的代价是后台几十条 TLS，与「删名单重建」不是一个量级。
+	_ = domains
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+		defer cancel()
+		p.scanResults(ctx)
+		log.Printf("[scan] 链路切换复测完成：可用 %d 条边缘的耗时已按当前链路刷新", p.scan.availCount())
+	}()
 }
 // routeIsMobile 问内核「去往 ip 的路由落在哪个网卡」，dev rmnet* 即蜂窝。
 func routeIsMobile(ip string) bool {

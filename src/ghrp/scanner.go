@@ -166,6 +166,20 @@ func (p *proxy) scanFresh(host string) bool {
 	return len(p.scan.last[host]) > 0
 }
 
+// availCount 返回当前实测可用的 (域,IP) 条数，只用于日志观测：
+// 复测前后这个数字的变化，就是「换链路后有多少条边缘在新网上仍然可用」。
+func (s *scanIndex) availCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, c := range s.set {
+		if c.avail {
+			n++
+		}
+	}
+	return n
+}
+
 // addOrUpdate 对应 GithubContextCollection.AddOrUpdate：已有条目只更新耗时与可用性。
 func (s *scanIndex) addOrUpdate(c *scanCtx) {
 	s.mu.Lock()
