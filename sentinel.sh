@@ -342,7 +342,7 @@ ghrp_health_guard() {
   [ "$hg_rc" != "0" ] && log "ERROR ghrp 快照重载后仍未就绪（rc=$hg_rc），下一轮再试"
 }
 
-# 镜像站健康巡检（失效降级，ST_MIRROR_EVERY 秒，默认 1800）。
+# 镜像站健康巡检（失效降级，常态 ST_MIRROR_EVERY 秒，默认 300；失败后 ST_MIRROR_RETRY 秒快探）。
 # 判定权为什么在哨兵：ghrp 已降权 uid2000，没有 DNS（实测 uid2000 下 curl 直接
 # `Could not resolve host`，同一时刻 root 得 200/2.46s），自己连不了镜像站；而
 # serveMirror 回的 302 一跳之后字节不经本进程，客户端在镜像站失败它也感知不到。
@@ -352,7 +352,11 @@ mirror_health_guard() {
   [ -n "${RS_MIRROR:-}" ] || return 0
   _mh_now=$(date +%s)
   [ "${MH_NEXT:-0}" -gt "$_mh_now" ] 2>/dev/null && return 0
-  MH_NEXT=$(( _mh_now + ${ST_MIRROR_EVERY:-1800} ))
+  # 下一次探测的间隔按结果分档：成功就按常态 ST_MIRROR_EVERY 慢探；
+  # 失败就按 ST_MIRROR_RETRY 快探。这一档是必须的——常态间隔 300s 配
+  # 「连续 2 次失败才降级」，若失败后仍等 300s，镜像站真挂时要 10 分钟才降到位；
+  # 早期写的 1800s 更是要一小时，机制等于没用。
+  MH_NEXT=$(( _mh_now + ${ST_MIRROR_RETRY:-60} ))
   _mh_state=/data/local/tmp/ghsni-mirror
   _mh_fails=/data/adb/github-sni-bypass/.mirror.fails
   # RS_MIRROR 形如「域=镜像站 域=镜像站」，取第一个镜像站主机做探针
@@ -363,6 +367,7 @@ mirror_health_guard() {
     "https://${_mh_host}/${_mh_probe}" 2>/dev/null)
   case "$_mh_code" in
     200|301|302|303|307|308)
+      MH_NEXT=$(( _mh_now + ${ST_MIRROR_EVERY:-300} ))
       echo 0 > "$_mh_fails" 2>/dev/null
       if [ "$(cat "$_mh_state" 2>/dev/null)" != "ok" ]; then
         printf 'ok\n' > "$_mh_state" 2>/dev/null; chmod 0644 "$_mh_state" 2>/dev/null
