@@ -326,6 +326,10 @@ const (
 	// 按满额 10 分钟记，等于把好 IP 集体拔掉，池子越用越空、502 越修越多，形成死循环。
 	// 超时只记 60 秒：够把这一枪的坏运气挡在下一轮之外，又不至于让一条慢边缘长期出局。
 	ipFailTTLSoft = 60 * time.Second
+	// minCandFace 是「一个域的候选面至少要有多少条」。
+	// 低于它就从同族借（见 poolFor / siblingIPs）：候选面太窄时，冷启动前两波
+	// 一定全撞在那几条上，开机首个请求注定 502，而这跟 IP 好不好无关，纯粹是没得选。
+	minCandFace = 12
 	// slowBps 是「实测吞吐低到不可用」的水位（字节/秒）。低于它的边缘不算死，
 	// 只是在排序里降级到所有正常边缘之后：正常 Fastly 边缘在同一条蜂窝链路上
 	// 传 33KB 是 140–260KB/s，劣化边缘只有 19–47KB/s（2026-12-20 纯蜂窝实测）。
@@ -984,6 +988,64 @@ func (p *proxy) resolve(host string) []string {
 
 // poolFor 是候选池的唯一来源：hint 本轮实测 > 内置段族 > seed > 系统解析。
 // 只允许扫描层与冷启动引导期调用；请求路径直接用它就会退化成「现场盲试 36 条」。
+// certFamily 返回按证书覆盖划分的族名，空串表示不参与跨域借用。
+//
+// GitHub 的证书就按三片发：*.github.com（github.com 本体与 api / codeload / uploads /
+// gist / raw.github.com / central 等全在内）、*.githubusercontent.com、*.githubassets.com。
+// github.io / githubapp.com / github.dev 各自单独签发，混借只会白握手一次再被拒，
+// 所以这里不放它们进来。族名只用来「决定能不能借」，真正能不能用仍由 TLS 校验裁决。
+func certFamily(host string) string {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	switch {
+	case h == "github.com" || strings.HasSuffix(h, ".github.com"):
+		return "github.com"
+	case strings.HasSuffix(h, ".githubusercontent.com"):
+		return "githubusercontent.com"
+	case strings.HasSuffix(h, ".githubassets.com"):
+		return "githubassets.com"
+	}
+	return ""
+}
+
+// siblingIPs 从同族其它域借出实测通过的地址，按实测耗时升序，跳过对本域已判死的。
+// 只借扫描表里 avail=true 的条目——那是真的握手通过并取到 200 的地址，
+// 不是「从权威段推测出来的可能值」。
+func (p *proxy) siblingIPs(host, fam string, n int) []string {
+	if n <= 0 {
+		return nil
+	}
+	type cand struct {
+		ip string
+		ms int64
+	}
+	var list []cand
+	seen := map[string]bool{}
+	p.scan.mu.Lock()
+	for _, c := range p.scan.set {
+		if !c.avail || c.domain == host || c.ip == "" || seen[c.ip] {
+			continue
+		}
+		if certFamily(c.domain) != fam {
+			continue
+		}
+		seen[c.ip] = true
+		list = append(list, cand{c.ip, c.elaps.Milliseconds()})
+	}
+	p.scan.mu.Unlock()
+	sort.Slice(list, func(i, j int) bool { return list[i].ms < list[j].ms })
+	out := make([]string, 0, n)
+	for _, c := range list {
+		if len(out) >= n {
+			break
+		}
+		if p.edgeDead(host, c.ip) {
+			continue
+		}
+		out = append(out, c.ip)
+	}
+	return out
+}
+
 func (p *proxy) poolFor(host string) []string {
 	p.resMu.Lock()
 	if e, ok := p.resCache[host]; ok && time.Now().Before(e.exp) {
@@ -1022,6 +1084,19 @@ func (p *proxy) poolFor(host string) []string {
 	}
 	if isGitHubWeb(host) {
 		for _, ip := range p.seed {
+			add(ip)
+		}
+	}
+	// 同族借用（2026-12-21 00:29 现场）：github.com 在 hint 里只有 2 条候选
+	// （20.247.166.64 / 20.6.7.17），扫描表里 github.com 一条实测记录都没有——
+	// 因为扫描也只拿那 2 条去打，2 条不同时不通就不写表，于是候选面永远只有 2 条，
+	// 形成「越用越空」的死循环：开机首个请求必 502，第二个请求才靠补扫勉强恢复。
+	// 而同族的 api / codeload / uploads / gist 手里握着成批实测可用的 GitHub 边缘地址，
+	// 它们的证书本来就覆盖 *.github.com。所以本域候选面不足时把同族地址借过来，
+	// 由证书做最终裁判：借来一条不覆盖本域的地址，握手当场被 x509 拒掉，
+	// 按 ipFailTTL 记满额，下一次不再借——这正是「用证书做纯净 IP 筛选」的落点。
+	if fam := certFamily(host); fam != "" && len(out) < minCandFace {
+		for _, ip := range p.siblingIPs(host, fam, minCandFace-len(out)) {
 			add(ip)
 		}
 	}
