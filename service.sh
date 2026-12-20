@@ -59,7 +59,6 @@ if [ -f "$MODDIR/lib/cacert.sh" ]; then
   ca_install_all || log "WARN 系统证书库装配未完成，详见 /data/adb/github-sni-bypass/ghrp-ca.log"
   # 已经在跑的进程（Chrome、火狐、system_server）各自的挂载命名空间里可能是空壳或缺库，
   # 这一步按命名空间逐个补挂，装完包不重启也能让它们立刻拿到证书。
-  ca_heal_ns || log "WARN 有进程命名空间的证书库补挂失败，详见 ghrp-ca.log"
 fi
 
 # ---- 火狐用户库信任 ----

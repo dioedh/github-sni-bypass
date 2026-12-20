@@ -447,10 +447,6 @@ tick() {
       if type ff_pref_tick >/dev/null 2>&1; then
         ff_pref_tick
       fi
-      # 同一周期顺带补一遍跨命名空间的空壳/缺库（新起的进程可能继承到旧命名空间）
-      if type ca_heal_ns >/dev/null 2>&1; then
-        ca_heal_ns >> "$LOG" 2>&1
-      fi
     fi
   fi
 }

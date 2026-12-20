@@ -268,7 +268,7 @@ if [ -n "$_h" ]; then
   if [ "$_ns_bad" = "0" ]; then
     p "进程命名空间|OK|" "$(( $(echo $_ns_seen | wc -w | tr -d ' ') - _ns_nopath )) 个应用命名空间全部挂在现役库上（另 $_ns_nopath 个无证书库路径，不计）"
   else
-    p "进程命名空间|FAIL|" "$_ns_bad 个命名空间未见现役库（那些进程会报证书错误）；重跑 service.sh 或点模块「操作」触发 ca_heal_ns"
+    p "进程命名空间|FAIL|" "$_ns_bad 个命名空间未见现役库（那些进程会报证书错误）；本版只在 init 命名空间装配、不再运行期补挂，重启设备或重启相关应用即可"
     fail=$((fail + 1))
   fi
 fi

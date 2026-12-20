@@ -483,28 +483,28 @@ if ($puTxt -match 'while' -and $puTxt -notmatch '\$\(\(\s*2\s*\*\*') {
 }
 
 # 13.1) 跨命名空间修复（v5.9.2）：只挂好自己这层是不够的——已经在跑的 Chrome/火狐
-#       各自持有一份挂载命名空间，看不到新挂载就在前台报证书错误；而验收脚本自己是
-#       新起的进程、看得到证书，于是检查全绿。必须有 ca_heal_ns：用 nsenter 进每个
-#       命名空间、按「里面有没有 $HASH 这张」判定并补挂，开机与周期巡检两条路都要挂。
+# 13.1) 证书装配口径（本轮重定，用户要求：不许影响任何应用）：只在 init 的挂载命名空间
+#       装配一次，此后新起进程自然继承；**禁止**在运行期 nsenter 进别的进程命名空间补挂
+#       （旧 ca_heal_ns 会逐个改别人正在跑的挂载，微信掉登录就是被它波及的）。
+#       同时守住历史事故：不许直接删 $STORE（会制造 //deleted 空挂载），内容只能就地同步。
 $caTxt = [IO.File]::ReadAllText((Join-Path $Root 'lib\cacert.sh'), [Text.Encoding]::UTF8)
 $healMissing = @()
-if ($caTxt -notmatch 'ca_heal_ns\(\)') { $healMissing += 'lib/cacert.sh 缺 ca_heal_ns' }
-if ($caTxt -notmatch 'nsenter -t') { $healMissing += 'ca_heal_ns 未用 nsenter 进目标命名空间' }
-if ($caTxt -notmatch 'ns/mnt') { $healMissing += 'ca_heal_ns 未按 mnt 命名空间去重（同一空间会被重复处理）' }
+if ($caTxt -notmatch 'nsenter -t 1 -m') { $healMissing += 'lib/cacert.sh 未在 init(pid 1) 命名空间装配（只挂自己这层等于白挂）' }
+if ($caTxt -match 'ca_heal_ns') { $healMissing += 'lib/cacert.sh 仍含 ca_heal_ns（运行期改别人命名空间，禁止）' }
 if ($caTxt -match '(?m)^\s*rm -rf\s+"?\$STORE"?\s*$') { $healMissing += 'cacert.sh 又直接删 $STORE（会制造空挂载，历史事故）' }
 if ($caTxt -notmatch 'sync_store') { $healMissing += 'cacert.sh 缺 sync_store（就地同步，永不换 inode）' }
 $svcX = [IO.File]::ReadAllText((Join-Path $Root 'service.sh'), [Text.Encoding]::UTF8)
-if ($svcX -notmatch 'ca_heal_ns') { $healMissing += 'service.sh 装配后未调 ca_heal_ns' }
+if ($svcX -match 'ca_heal_ns') { $healMissing += 'service.sh 仍在调 ca_heal_ns（运行期补挂，禁止）' }
 $seX = [IO.File]::ReadAllText((Join-Path $Root 'sentinel.sh'), [Text.Encoding]::UTF8)
-if ($seX -notmatch 'ca_heal_ns') { $healMissing += 'sentinel.sh 周期巡检未调 ca_heal_ns' }
+if ($seX -match 'ca_heal_ns') { $healMissing += 'sentinel.sh 仍在调 ca_heal_ns（周期补挂，禁止）' }
 $envX = [IO.File]::ReadAllText((Join-Path $Root 'lib\env.sh'), [Text.Encoding]::UTF8)
-if ($envX -notmatch 'lib/cacert\.sh') { $healMissing += 'lib/env.sh 未载入 cacert.sh（哨兵取不到 ca_heal_ns）' }
+if ($envX -notmatch 'lib/cacert\.sh') { $healMissing += 'lib/env.sh 未载入 cacert.sh' }
 $vfX = [IO.File]::ReadAllText((Join-Path $Root 'verify.sh'), [Text.Encoding]::UTF8)
 if ($vfX -notmatch '进程命名空间') { $healMissing += 'verify.sh 未核跨命名空间（只看自己这层会假绿）' }
 if ($healMissing.Count -eq 0) {
-    Add-Result 'OK' '跨命名空间修复在役（nsenter 按命名空间补挂 + 开机/周期双入口 + 验收可判）'
+    Add-Result 'OK' '证书装配口径在役（init 命名空间一次装配、运行期零补挂、就地同步不换 inode）'
 } else {
-    Add-Result 'FAIL' ('跨命名空间修复缺件：' + ($healMissing -join '；'))
+    Add-Result 'FAIL' ('证书装配口径缺件：' + ($healMissing -join '；'))
 }
 # 13) 证书挂载判据必须与火狐官方同一套，且 dex 可重建。
 # 火狐 EnterpriseRoots 只收 alias.startsWith("user:") 的条目（见

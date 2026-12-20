@@ -148,77 +148,32 @@ install_ca() {
     # `*/deleted` 是我们上一版把源目录删掉留下的空挂载：它读出来 0 张，必须卸掉重挂。
     */ca/store*|*tmpfs*|*deleted*) umount "$_tgt" 2>/dev/null ;;
   esac
-  if ! mount --bind "$STORE" "$_tgt" 2>/dev/null; then
-    ca_log "ERROR $_tgt bind 失败，该系统库保持原样"
-    return 0
+  # 挂进 init 的挂载命名空间（pid 1），而不是脚本自己这一层。
+  # 理由（本轮用户要求：不许影响任何应用）：init 是所有进程（zygote → 每个 App）的命名空间源头，
+  # 在它那一层挂好，此后新起的进程全都自然继承「原库 + 本模块一张」，不需要任何运行期补挂；
+  # 脚本自己这一层挂的东西只有它自己和它的子进程看得见，等于白挂，还会诱导上一版去
+  # nsenter 逐个改别人正在跑的进程（微信那种掉登录就是这么被波及的）。
+  _ca_ns_ok=0
+  if command -v nsenter >/dev/null 2>&1; then
+    if nsenter -t 1 -m -- /system/bin/sh -c "mount --bind $STORE $_tgt" 2>/dev/null; then
+      _ca_ns_ok=1
+    fi
+  fi
+  if [ "$_ca_ns_ok" = "0" ]; then
+    # 兜底：post-fs-data 阶段脚本本身就在全局命名空间里，这一步与上面等价；
+    # 运行期热启动走到这里时只影响新起进程，绝不回头改已在跑的进程。
+    if ! mount --bind "$STORE" "$_tgt" 2>/dev/null; then
+      ca_log "ERROR $_tgt bind 失败，该系统库保持原样"
+      return 0
+    fi
   fi
   _num=$(ls -1 "$_tgt" 2>/dev/null | wc -l | tr -d ' ')
   if [ -n "$_num" ] && [ "$_num" -ge "$SRC_NUM" ] && [ -f "$_tgt/$HASH" ]; then
-    ca_log "$_tgt 已 bind 覆盖：$_num 张，含 $HASH"
+    ca_log "$_tgt 已 bind 覆盖：$_num 张，含 $HASH（init 命名空间=$_ca_ns_ok）"
   else
     umount "$_tgt" 2>/dev/null
     ca_log "ERROR $_tgt 覆盖后只有 $_num 张（源 $SRC_NUM），已 umount 回退"
   fi
-}
-
-# 跨挂载命名空间修复（v5.9.2）：把已经「起好了」的进程命名空间里的空壳/缺库补上。
-#
-# 为什么需要：Android 11+ 的 trust store 走 APEX，各进程各自持有一份挂载命名空间。
-# 模块在自身命名空间里挂好之后，只对**此后新起的**进程生效；已经在跑的进程（Chrome、
-# 火狐、system_server、zygote 的各个实例）看到的还是它们起来时的样子。上一版把源目录
-# 删了重建，这些进程里就留下 `.../ca/store//deleted` 的空挂载（0 张），于是全机
-# HTTPS 从一开始就没有任何根证书——这跟访问哪个站、哪个浏览器无关，是最坏的一种失败：
-# 自己的 shell 新起、拿到新挂载，看日志一路绿，用户那边每个浏览器都报证书错误。
-#
-# 修法：对每个还活着的挂载命名空间（按 mnt:inode 去重），若它眼里的
-# /apex/com.android.conscrypt/cacerts 不是现役库（空壳、缺失、或是 ROM 原库没有我们的
-# 证书），就用 nsenter 进它那层把目标卸掉、bind 现役 $STORE。只在那一层动，别处不受影响。
-#
-# 判据用「有没有 $HASH 这张」而不是「张数是否为 0」：实测有 3 个命名空间是 145 张
-# （ROM 自带、缺我们这张），按 0 张判会漏；而这类恰恰也会报证书错误。
-# 成本：先用 mountinfo 过滤，正常的命名空间只读一次文件，不起 nsenter。
-ca_heal_ns() {
-  [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
-  # 巡检入口（sentinel.sh）与装配入口（service.sh）共用本函数，HASH 可能还没算出来，
-  # 从落盘指纹兜底：这一步只是给 nsenter 内的判据用文件名，算不出来就不动。
-  if [ -z "${HASH:-}" ]; then
-    HASH=$(head -1 "$CA_DIR/hash" 2>/dev/null | tr -d ' \r\n')
-  fi
-  [ -n "${HASH:-}" ] || return 0
-  if ! command -v nsenter >/dev/null 2>&1; then
-    ca_log "WARN 系统没有 nsenter，跳过跨命名空间修复（下次重启后自然生效）"
-    return 0
-  fi
-  _hn_tgt=/apex/com.android.conscrypt/cacerts
-  _hn_self=$(readlink /proc/$$/ns/mnt 2>/dev/null)
-  _hn_seen=""; _hn_fix=0; _hn_ok=0; _hn_bad=0; _hn_badlog=""
-  for _hn_p in /proc/[0-9]*; do
-    _hn_pid=${_hn_p#/proc/}
-    _hn_ns=$(readlink "$_hn_p/ns/mnt" 2>/dev/null) || continue
-    [ -n "$_hn_ns" ] || continue
-    # 自身命名空间刚由 install_ca 处理过，跳过（也避免把自己的正当挂载卸掉）
-    [ "$_hn_ns" = "$_hn_self" ] && continue
-    case " $_hn_seen " in *" $_hn_ns "*) continue ;; esac
-    _hn_seen="$_hn_seen $_hn_ns"
-    # 快判：该命名空间里这个目标挂在现役库上，就是正常的，不起 nsenter
-    _hn_root=$(awk -v p="$_hn_tgt" '$5==p {print $4; exit}' "$_hn_p/mountinfo" 2>/dev/null)
-    case "$_hn_root" in
-      */ca/store) _hn_ok=$((_hn_ok + 1)); continue ;;
-    esac
-    # 进它那层修：先卸（空壳/ROM 原库都卸得掉），再 bind 现役库，最后回读有没有 $HASH
-    _hn_r=$(nsenter -t "$_hn_pid" -m -- /system/bin/sh -c \
-      "umount $_hn_tgt 2>/dev/null; mount --bind $STORE $_hn_tgt 2>/dev/null; \
-       if [ -f $_hn_tgt/$HASH ]; then ls -1 $_hn_tgt | wc -l | tr -d ' '; else echo 0; fi" \
-      2>/dev/null)
-    if [ -n "$_hn_r" ] && [ "$_hn_r" != "0" ]; then
-      _hn_fix=$((_hn_fix + 1))
-    else
-      _hn_bad=$((_hn_bad + 1))
-      [ "$_hn_bad" -le 6 ] && _hn_badlog="$_hn_badlog $_hn_pid"
-    fi
-  done
-  ca_log "跨命名空间修复：补挂 $_hn_fix 个，已正常 $_hn_ok 个，失败 $_hn_bad 个${_hn_badlog:+（失败 pid:$_hn_badlog）}"
-  [ "$_hn_bad" -eq 0 ]
 }
 
 # 一次完整装配。返回 0=已生效或按配置跳过，1=失败（原因已写日志）。

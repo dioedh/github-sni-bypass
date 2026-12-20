@@ -44,9 +44,10 @@ fi
 # （通知会在重启/证书变动后重新出现，且 snooze 有期限）。只定义函数，载入无副作用。
 [ -f "$MODDIR/lib/notify.sh" ] && . "$MODDIR/lib/notify.sh"
 
-# 证书库装配（含跨命名空间修复）：只定义函数与路径变量，载入无副作用。
-# service.sh 开机调用 ca_install_all + ca_heal_ns，sentinel.sh 按周期调 ca_heal_ns，
-# 两处共用一个实现，避免各写一份判据。
+# 证书库装配：只定义函数与路径变量，载入无副作用。
+# service.sh 开机调 ca_install_all；装配只在 init 命名空间做一次，
+# 此后新起的进程自然继承，**不再**在运行期去改任何已运行进程的命名空间
+# （旧版 ca_heal_ns 会逐个 nsenter 改别人的挂载，微信掉登录就是被它波及的）。
 [ -f "$MODDIR/lib/cacert.sh" ] && . "$MODDIR/lib/cacert.sh"
 
 export MODDIR
