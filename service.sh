@@ -440,5 +440,8 @@ if [ -z "$GHSNI_NO_SENTINEL" ]; then
 fi
 
 # 启动预热已在 hosts 接管处提前拉起（见上文「启动预热同样提到前面」），此处不再重复。
+# 网络预热（v5.9.6）：只跑一次、不常驻。先只读 wifi_on / mobile_data，
+# 本来就是开才重申一次 enable，网络一就绪立刻预热主页与资源。
+( sh "$MODDIR/netwarm.sh" >> "$LOG" 2>&1 & ) 2>/dev/null
 [ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _SVC_BOOT0 )) "启动全程（到 svc.end）"
 date +%s > "$RUNDIR/svc.end" 2>/dev/null
