@@ -186,8 +186,15 @@ for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
           # 资源域：有公开探针路径的，4xx 就是路径坏了，判 FAIL；
           # 没有公开路径的（签名 URL 型），404 是业务答案，但证书必须校验通过（rc=0）——
           # 错配或不受信任会以 rc=60/51 出现，旧口径的 curl -s 把它和 404 一起吞成了绿。
+          # 根路径的业务答案不止 404：user-images 这类 S3 后端对 / 直接回 403，
+          # 返回体是 S3 自己的 <Code>AccessDenied</Code>。拿到它同样证明边缘在服务、
+          # 证书校验通过（rc=0）、隧道通；只认 404 会把这种真答案判成故障。
+          # 判据收紧到「403 且返回体是 S3 的 AccessDenied」，别的 403 照旧 FAIL。
           if [ "$_p" != "/" ]; then _ok=1
-          elif [ "${_rc:-1}" = "0" ] && [ "$_code" = "404" ] && ! grep -q "Site not found" "$_body" 2>/dev/null; then _ok=0
+          elif [ "${_rc:-1}" = "0" ] && ! grep -q "Site not found" "$_body" 2>/dev/null; then
+            if [ "$_code" = "404" ]; then _ok=0
+            elif [ "$_code" = "403" ] && grep -q "<Code>AccessDenied</Code>" "$_body" 2>/dev/null; then _ok=0
+            else _ok=1; fi
           else _ok=1; fi
         ;; *) _ok=1 ;; esac ;;
     *) _ok=1 ;;
@@ -243,20 +250,23 @@ if [ "$_ca_st" = "0" ]; then p "根证书|OK|" "$_ca_msg"; else p "根证书|FAI
 #        判据：每个命名空间眼里 /apex/com.android.conscrypt/cacerts 的挂载根，必须是我们
 #        的现役库（*/ca/store）；空壳（*/ca/store//deleted）、未挂、ROM 原库都算不合格。
 if [ -n "$_h" ]; then
-  _ns_bad=0; _ns_seen=""
+  _ns_bad=0; _ns_seen=""; _ns_nopath=0
   for _p in /proc/[0-9]*; do
     _ns=$(readlink "$_p/ns/mnt" 2>/dev/null) || continue
     [ -n "$_ns" ] || continue
     case " $_ns_seen " in *" $_ns "*) continue ;; esac
     _ns_seen="$_ns_seen $_ns"
     _ns_root=$(awk -v t=/apex/com.android.conscrypt/cacerts '$5==t {print $4; exit}' "$_p/mountinfo" 2>/dev/null)
+    # 命名空间里压根没有这条挂载（mountinfo 无此路径）：厂商守护、内核线程一类
+    # 不走 Android 应用运行时，也就没有证书库可挂，不能算「没挂上现役库」。
+    if [ -z "$_ns_root" ]; then _ns_nopath=$((_ns_nopath + 1)); continue; fi
     case "$_ns_root" in
       */ca/store) continue ;;
     esac
     _ns_bad=$((_ns_bad + 1))
   done
   if [ "$_ns_bad" = "0" ]; then
-    p "进程命名空间|OK|" "$(echo $_ns_seen | wc -w | tr -d ' ') 个命名空间全部挂在现役库上"
+    p "进程命名空间|OK|" "$(( $(echo $_ns_seen | wc -w | tr -d ' ') - _ns_nopath )) 个应用命名空间全部挂在现役库上（另 $_ns_nopath 个无证书库路径，不计）"
   else
     p "进程命名空间|FAIL|" "$_ns_bad 个命名空间未见现役库（那些进程会报证书错误）；重跑 service.sh 或点模块「操作」触发 ca_heal_ns"
     fail=$((fail + 1))
