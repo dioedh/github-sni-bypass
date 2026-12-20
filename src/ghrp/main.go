@@ -201,7 +201,7 @@ var (
 	// 这两个下载域在本网络直连边缘不可用（Fastly 家族），镜像站是唯一可用上游。
 	mirrorMap = map[string]string{}
 	socksAdr string
-	upALPN   = []string{"h2", "http/1.1"}
+	upALPN   = []string{"http/1.1"}
 	leafKey  *ecdsa.PrivateKey
 	// dialSem 是全局拨号闸，容量 dialMax。拨号握手在飞数超过上限的候选排队等令牌，
 	// 排队不占单条 3s 拨号预算；请求被前台取消时立即退出等待，不留在队列里。
@@ -294,7 +294,10 @@ func main() {
 	probeHost := flag.String("probe", "", "自检：直连该域名并打印对端证书与校验结果后退出")
 	showRoots := flag.Bool("roots", false, "自检：打印可用根证书数量后退出")
 	showTable := flag.Bool("table", false, "自检：打印受管域兜底候选（段族展开结果）后退出")
-	alpn := flag.String("alpn", "h2,http/1.1", "出站 ALPN，逗号分隔")
+	// 出站 ALPN 只能报 http/1.1（v5.8.6 返工）：上游 transport 已禁用 h2，
+	// 若握手仍报 h2，服务端按 h2 应答而本进程没有 h2 实现，连接会被判协议不匹配，
+	// 整页所有子域直接 502（装机实测：24 并发全 502、平均 7.29s）。
+	alpn := flag.String("alpn", "http/1.1", "出站 ALPN，逗号分隔")
 	uidFlag := flag.Int("uid", 0, "降权到该 uid（root 拉起时生效；0 表示不降权，Windows 版语义保留）")
 	pass := flag.Bool("pass", true, "未知 SNI 直通：不在许可后缀的域名原样转发")
 	ffront := flag.String("front", "", "SNI 前置：域名=替身SNI，逗号分隔")
