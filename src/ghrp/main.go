@@ -2462,11 +2462,25 @@ func copyBodyStall(dst io.Writer, src io.Reader, stall time.Duration) (int64, er
 }
 
 // resumable 判该响应能不能按字节续取：只有 200、声明 Accept-Ranges: bytes 且长度已知时才成立。
-func resumable(resp *http.Response) bool {
+//
+// 缺陷记录（v5.8.9）：Accept-Ranges 是**上游缓存层**声明的，不代表应用前端真的支持区间取。
+// 实测（2026-12-20，纯蜂窝）：对 github.com 仓库页发 `Range: bytes=1000-`，边缘回
+// `400 Bad Request` / 1440 B 的 GitHub 自家错误页；而 `Range: bytes=999999-`（越界）反而回 200
+// 全文——说明这类 HTML 前端根本不解析区间，是缓存层在替它应答。
+// 于是「蜂窝正文停滞 → 带 Range 续取 → 边缘回 400 → 错误页字节接在正文后面」就成了
+// 「切网后仓库页/发布页报 400、主页转圈点不动」的成因：400 不是网络给的，是我们自己发的 Range 招来的。
+// 应用页（HTML）与 GitHub Web 族一律不续取，改成掐断连接让浏览器干净重取。
+func resumable(resp *http.Response, host string) bool {
 	if resp.StatusCode != http.StatusOK || resp.ContentLength <= 0 {
 		return false
 	}
-	return strings.EqualFold(resp.Header.Get("Accept-Ranges"), "bytes")
+	if !strings.EqualFold(resp.Header.Get("Accept-Ranges"), "bytes") {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))), "text/html") {
+		return false
+	}
+	return !isGitHubWeb(host) && !strings.EqualFold(host, "gist.github.com")
 }
 
 // copyBodyResume 在蜂窝出口上回写响应体：停滞就关掉这条上游、带 Range 从已写位置续取。
@@ -2475,13 +2489,16 @@ func (p *proxy) copyBodyResumeFrom(w http.ResponseWriter, out *http.Request, res
 	host := hostOnly(out.Host)
 	var written int64
 	resumes := 0
-	if !resumable(resp) || out.Method != http.MethodGet {
+	if !resumable(resp, host) || out.Method != http.MethodGet {
 		defer resp.Body.Close()
 		n, err := copyBodyStall(w, resp.Body, bodyStallMobile)
 		written += n
 		if errors.Is(err, errBodyStall) {
-			log.Printf("体停滞 %s：该响应不支持按字节续取（accept-ranges=%q len=%d），已写 %d B 后放弃",
-				host, resp.Header.Get("Accept-Ranges"), resp.ContentLength, written)
+			// 不能续取的响应（GitHub 应用页 HTML 等）停滞在这里：正文已经写出去一半，
+			// 再「安静地结束」等于把一个缺尾巴的页面交给浏览器——它既不报错也不重取，
+			// 用户看到的就是半张页、按钮点不动。掐断客户端连接，让浏览器按正常失败重取。
+			log.Printf("体停滞 %s：不可按字节续取，已写 %d B，掐断连接让前端重取", host, written)
+			panic(http.ErrAbortHandler)
 		}
 		return written, err
 	}
@@ -2493,8 +2510,8 @@ func (p *proxy) copyBodyResumeFrom(w http.ResponseWriter, out *http.Request, res
 			return written, err
 		}
 		if resumes >= bodyResumeMax {
-			log.Printf("体停滞 %s：已续取 %d 次仍无新字节，放弃（已写 %d B）", host, resumes, written)
-			return written, err
+			log.Printf("体停滞 %s：已续取 %d 次仍无新字节，掐断连接让前端重取（已写 %d B）", host, resumes, written)
+			panic(http.ErrAbortHandler)
 		}
 		resumes++
 		req := out.Clone(out.Context())
@@ -2504,13 +2521,13 @@ func (p *proxy) copyBodyResumeFrom(w http.ResponseWriter, out *http.Request, res
 		}
 		r2, err2 := p.transportFor(host, p.isMobile()).RoundTrip(req)
 		if err2 != nil {
-			log.Printf("体停滞续取失败 %s: %v（已写 %d B）", host, err2, written)
-			return written, err
+			log.Printf("体停滞续取失败 %s: %v，掐断连接让前端重取（已写 %d B）", host, err2, written)
+			panic(http.ErrAbortHandler)
 		}
 		if r2.StatusCode != http.StatusPartialContent {
 			r2.Body.Close()
-			log.Printf("体停滞续取未获 206（%s 回 %d），停止续取（已写 %d B）", host, r2.StatusCode, written)
-			return written, err
+			log.Printf("体停滞续取未获 206（%s 回 %d），掐断连接让前端重取（已写 %d B）", host, r2.StatusCode, written)
+			panic(http.ErrAbortHandler)
 		}
 		log.Printf("体停滞续取 %s 第 %d 次：从 %d B 起", host, resumes, pre+written)
 		resp = r2
@@ -2607,6 +2624,23 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	tReady := time.Now() // 响应头回齐（握手 + 等上游就绪已结束）
+
+	// GitHub 边缘偶尔对普通 GET 回自家 400 错误页（1440 B / `Bad request · GitHub`）。
+	// 现场读数（2026-12-20 纯蜂窝、切网后几十秒内）：同一 URL 第 2 次 400、第 3 次就 200，
+	// 说明请求本身没毛病，是「这条边缘不服务这个前端」——与下面 Fastly 的 Site not found 同类，
+	// 只是壳不一样。GET 无体，换条边缘重放一次是安全的；重放仍失败才原样返回。
+	if replayable && r.Method == http.MethodGet && resp.StatusCode == http.StatusBadRequest &&
+		r.Header.Get("Range") == "" {
+		log.Printf("上游 %s 回 400 错误页（非业务答案），换边缘重放一次", host)
+		resp.Body.Close()
+		resp2, err2 := p.replayOut(out, r)
+		if err2 != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		resp = resp2
+		tReady = time.Now()
+	}
 
 	// FastGithub 的可用性只由扫描线改：请求路径从不因为某个响应码把 IP 判死
 	// （它的 GithubContextCollection 只在 ScanResultAsync 里翻 Available）。

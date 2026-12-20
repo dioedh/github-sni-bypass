@@ -1,3 +1,11 @@
+## v5.8.9 (350)：蜂窝下 GitHub 应用页回 400——是我们自己发的 Range 招来的
+
+- **现象**：切到纯蜂窝后的第一批请求，`github.com` 仓库页/文件夹页/发布页稳定回 `400 / 1440 B`（GitHub 自家 `Bad request · GitHub` 错误页），主页能过但要 13s；同时 `api`/`assets`/`gist`/`raw` 全部正常。日志里查不到任何 400 记录，说明是原样透传给前台的。
+- **证据**（设备 PKR110，2026-12-20 19:39–19:47）：同一 URL 连打 `400 / 400 / 200`，几分钟后自愈；直接打头 `Range: bytes=1000-` → **400 / 1440 B**，`Range: bytes=999999-`（越界）→ 200 / 278000 B，普通 GET → 200。即 GitHub 的 HTML 前端根本不支持区间取，`Accept-Ranges: bytes` 是它前面缓存层声明的。
+- **根因**：蜂窝出口的「正文停滞 → 带 Range 从已写字节续取」（`copyBodyResumeFrom`）只按 `Accept-Ranges: bytes` 判可续取，把应用页也当成可分段对象。续取请求被边缘回 400 后，错误页字节接在已写正文后面；而 `resumable` 不可用/续取失败的分支又是「安静结束」，等于把缺尾或带错页的半张页面交给前端——前端既不报错也不重取，表现就是转圈、点不动。
+- **修法**：`resumable(resp, host)` 追加两道判据：`Content-Type` 为 `text/html` 一律不续取，GitHub Web 族（`github.com`/`*.github.com`/`gist.github.com`）一律不续取；不可续取却停滞、续取失败、续取未获 206 三种情况统一 `panic(http.ErrAbortHandler)` 掐断客户端连接，让浏览器按正常失败干净重取，不再把半截正文当完整响应交出去。
+- **顺带**：`ServeHTTP` 对「普通 GET（无 Range）+ 边缘回 400」换边重放一次——400 与 Fastly 的 `Site not found` 同类，是这条边缘不服务该前端，不是业务答案；GET 无体可安全重放。
+- **验证**：`go vet`（linux/arm64）exit 0；`tools\check.ps1` 0 失败 0 警告。
 ## v5.8.8 (349)：切换 WiFi↔蜂窝后要撕裂很久才能上——链路换了，选路记忆没换
 
 - **现象**：每次切换网络后 GitHub 很久上不去；蜂窝态经常整页打不开（用户原话：「切换成流量之后就上不去了」「每一次切换都有一种撕裂般的感觉」）。
