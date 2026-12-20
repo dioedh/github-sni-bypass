@@ -87,6 +87,37 @@ const errNoMirrorIP = mirrorErr("镜像站这一轮没有可用 IP（池里 mirr
 
 // headerPass 回吐时透传的响应头。少一个 Content-Length 浏览器就得等连接关闭才知道结束；
 // 少 Cache-Control/ETag 则每次刷新都重新取一遍（这正是 302 时代「同一 JS 被请求 3 次」的原因）。
+// isFingerprinted 判断资源路径末段是否为内容指纹（主干 + '-' + ≥8 位字母数字）。
+// GitHub 的 assets 全部这么命名（index-plbD5oZY.js、96683-4e0d0bbb3a2d927d.js）：
+// 内容一变文件名就变，同名内容永远不会改，所以可以放心给长缓存。
+// 头像（/u/171681107?s=64）、favicon-32.png 这类不满足长度，保持镜像站原值。
+func isFingerprinted(p string) bool {
+	base := p
+	if i := strings.LastIndexByte(base, '/'); i >= 0 {
+		base = base[i+1:]
+	}
+	dot := strings.LastIndexByte(base, '.')
+	if dot <= 0 {
+		return false
+	}
+	stem := base[:dot]
+	dash := strings.LastIndexByte(stem, '-')
+	if dash < 0 || dash == len(stem)-1 {
+		return false
+	}
+	h := stem[dash+1:]
+	if len(h) < 8 {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
 var headerPass = []string{
 	"Content-Type", "Content-Length", "Content-Encoding", "Content-Range",
 	"Cache-Control", "ETag", "Last-Modified", "Expires", "Vary",
@@ -164,6 +195,16 @@ func (p *proxy) serveMirror(w http.ResponseWriter, r *http.Request, host, statio
 		if v := resp.Header.Get(h); v != "" {
 			w.Header().Set(h, v)
 		}
+	}
+	// 指纹资源（文件名末段就是内容哈希）本该长缓存，但经镜像站代取后被降级成
+	// `public, max-age=60, s-maxage=60`，60 秒后浏览器必须回源再验一遍。
+	// 现场读数（2026-12-20 23:12–23:13，WiFi，PKR110）：同一个 index-plbD5oZY.js
+	// （424KB）在五分钟内被完整下载 5 次，每次 1.8–2.8s；仓库子页（文件夹/发布/
+	// Packages）点一下就要重新走一遍这些 chunk，这就是「子页一直转圈」的账面。
+	// 文件名与内容绑定、内容永不变，这里对这类资源提升为一年 + immutable，
+	// 浏览器本地命中后 0 请求、0 等待；头像等非指纹路径不动，保持镜像站原值。
+	if isFingerprinted(r.URL.Path) {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
 	w.WriteHeader(resp.StatusCode)
 	var n int64

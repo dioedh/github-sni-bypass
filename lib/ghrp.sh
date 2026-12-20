@@ -126,11 +126,28 @@ ghrp_start() {
         # GHRP_DOMAINS 是逗号分隔（config.conf 的写法），必须切分后再遍历。
         # 旧写法 `for _d in $GHRP_DOMAINS` 把整串当一个 token，只撞 1 次、必失败，
         # 日志常年是「预热完成：1 域各撞一次，失败 1」——冷启首撞惩罚防护等于空转。
+        # 并发（v5.9.5 返工）：原来是逐个串行 curl、每个 --max-time 8，35 域实测
+        # 82 秒（23:12:21 起、23:13:43 才报完成）。这段时间它和用户开机后打开 GitHub
+        # 的请求抢同一条链路，就是「开了机要挂好久才上得去」的直接来源。
+        # 现在每 6 路一批、批内 wait 收齐，最坏 6 批 × 8s = 48s，常态十几秒。
+        _w_flag=/data/local/tmp/ghsni-warm.fail
+        : > "$_w_flag" 2>/dev/null
+        _w_i=0
         for _d in $(printf '%s' "${GHRP_DOMAINS:-}" | tr ',' ' '); do
           _w_n=$((_w_n+1))
-          curl -s -o /dev/null --max-time 8 --cacert /data/adb/github-sni-bypass/ca/ca.crt --resolve "$_d:443:127.0.0.1" "https://$_d/" 2>/dev/null || _w_fail=$((_w_fail+1))
+          (
+            curl -s -o /dev/null --max-time 8 --cacert /data/adb/github-sni-bypass/ca/ca.crt --resolve "$_d:443:127.0.0.1" "https://$_d/" 2>/dev/null || echo "$_d" >> "$_w_flag"
+          ) &
+          _w_i=$((_w_i+1))
+          if [ "$_w_i" -ge 6 ]; then
+            wait
+            _w_i=0
+          fi
         done
-        pb_logf ghrp "预热完成：$_w_n 域各撞一次，失败 $_w_fail"
+        wait
+        _w_fail=$(grep -c . "$_w_flag" 2>/dev/null || echo 0)
+        rm -f "$_w_flag" 2>/dev/null
+        pb_logf ghrp "预热完成：$_w_n 域各撞一次，失败 ${_w_fail:-0}"
       ) >/dev/null 2>&1 &
     fi
     return 0
