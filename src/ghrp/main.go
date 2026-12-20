@@ -262,12 +262,13 @@ var (
 
 const (
 	dialPerIP = 3 * time.Second
-	// netWaitStep/netWaitTries：开机窗口「本机还没有网」的等待口径，约 9 秒。
+	// netWaitStep/netWaitTries：开机窗口「本机还没有网」的等待口径，约 25 秒。
+// 2026-12-21 01:27 实测：等满 9s 时网络才回来，只差一点就吐了 502，故放到 25s。
 	// 开机后 ghrp 往往先于 WiFi 关联/蜂窝附着就绪，这段时间 connect 立刻返回
 	// network is unreachable（实测 16 个候选 6ms 全灭），旧实现直接回 502，
 	// 用户开机第一眼就是坏页面。等网络就绪的代价远小于一次 502。
-	netWaitStep  = 300 * time.Millisecond
-	netWaitTries = 30
+	netWaitStep  = 500 * time.Millisecond
+	netWaitTries = 50
 	raceN     = scanGroupSize // 每波并发握手的候选条数 = 一组 4 条，组间串行推进
 	// raceWaves 只封顶，不固定：真实波次由候选条数决定（见 raceWavesFor）。
 	// 旧值固定 2 是 v5.2.8 的真缺陷：候选池铺全后资源域有 36 条（v6 12 + v4 24），
@@ -3148,8 +3149,11 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 开机窗口：本机网络还没起来（WiFi 关联 / 蜂窝附着都没完成）时，内核直接以
 	// 「network is unreachable」把 connect 打回，16 个候选在 6ms 内全灭。
 	// 这不是上游坏，是还没有网；把 502 立刻甩给用户，就是他开机第一眼看到的坏页面。
-	// 这里等它，最多 netWaitTries × netWaitStep（约 9s），网络一通就继续原请求。
-	if err != nil && out.Body == nil && isNetDown(err) {
+	// 这里等它，最多 netWaitTries × netWaitStep（约 25s），网络一通就继续原请求。
+	// 判据用 replayable（无体可重放），不能用 out.Body == nil：net/http 给无体请求装的是
+	// http.NoBody（非 nil），照 Body==nil 判就永远进不来——2026-12-21 01:26 开机实测
+	// 仍 4ms 回 502 的原因就在这里。
+	if err != nil && replayable && isNetDown(err) {
 		for _t := 0; _t < netWaitTries && isNetDown(err) && r.Context().Err() == nil; _t++ {
 			log.Printf("上游 %s 暂不可达（本机网络未就绪，%v 后重试第 %d 次）", host, netWaitStep, _t+1)
 			select {

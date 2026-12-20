@@ -18,6 +18,7 @@ MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 # 落地判据的唯一实现（rs_count_emit / rs_mounted / rs_sync）在 resolve.sh，这里作为库载入，
 # 不在哨兵里另抄一套计数——抄一份就迟早和 resolve.sh 对不上。
 [ -f "$MODDIR/resolve.sh" ] && . "$MODDIR/resolve.sh"
+# 观测钩子：只记事实（开机第几秒、网络/进程/443/hosts/缓存、新增 502 与等待次数），
 
 # LOG 由 hosts-conf.sh 定义（v2.1.7 路径集中）
 STPID=/data/adb/github-sni-bypass/st.pid
