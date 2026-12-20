@@ -94,16 +94,16 @@ func (r *rotLog) Write(p []byte) (int, error) {
 			return 0, os.ErrClosed
 		}
 	}
+	// 以文件真实大小为唯一判据，不拿内部计数当闸门。外部守卫（hosts-conf.sh 的
+	// pb_log_cap_open）会直接截断这个文件，别处也可能把它灌大，内部计数随时是错的。
+	// 只在「计数接近上限」时才 Stat，等于用一个错值去判断要不要纠正它——实测把文件
+	// 灌到 8.5MB、内部还记着 1.7 万，闸门永不触发，文件一路涨，上限形同失效。
+	// 每行一次 Stat 是微秒级，日志行本身已经要一次 write 系统调用。
+	if st, err := r.f.Stat(); err == nil {
+		r.size = st.Size()
+	}
 	if r.size+int64(len(p)) > r.max {
-		// 外部守卫（hosts-conf.sh 的 log_rotate）会在进程持有 fd 时直接截断这个
-		// 文件，r.size 因此会大于真实大小；不先对齐，就会每次写都触发清零，
-		// 日志只剩最后一行。只在接近上限时 Stat 一次，代价可忽略。
-		if st, err := r.f.Stat(); err == nil {
-			r.size = st.Size()
-		}
-		if r.size+int64(len(p)) > r.max {
-			r.rotateLocked()
-		}
+		r.rotateLocked()
 	}
 	n, err := r.f.Write(p)
 	r.size += int64(n)

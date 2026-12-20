@@ -3,7 +3,7 @@
 - **根因（三段，设备实测逐条钉死）**：① 日志由 root 在 `demote` 之前打开，所以能写满 8MB；② 写满触发内部 `rotLog` 轮转：`Close` → `Remove(.1)` → `Rename`，三步都要目录写权限，而 `/data/adb/github-sni-bypass` 是 0711、**`/data/adb` 是 0700 root**，uid2000 连穿过都做不到 → 必然失败；③ 失败分支 `r.f=nil`，此后每次 `Write` 都重试 open、都失败、返回 `os.ErrClosed`，日志永久静默。
 - **排除项（实测验伪）**：把满文件 mv 走、`touch` 一个 0 字节、`chown 2000:2000`、`chmod 600` → 请求 200 后日志仍 0 字节（与文件大小无关，是 open 失败）；再 `chcon u:object_r:shell_data_file:s0` → 仍 0 字节（不是 SELinux 文件标签，挡在 `/data/adb` 目录层）。`su -c 'touch /data/local/tmp/...' 2000` rc=0、追加写 rc=0，确认 `/data/local/tmp` 对 uid2000 可写。
 - **修 1｜落点**：`GHLOG_PATH` 收到 `lib/state.sh` 作唯一真源（默认 `/data/local/tmp/ghrp.log`）；`lib/ghrp.sh` 的创建授权与 `-log` 参数都引用它；`hosts-conf.sh` 的 `pb_log_cap_open` 删掉第二份默认值。`lib/state.sh` 里「0711 是为了让 ghrp 穿过目录写 ghrp.log」这句骗人注释同步改成真实原因。
-- **修 2｜轮转改原地清零**：`src/ghrp/main.go` 的 `rotLog.rotateLocked` 不再 `Close`/`Rename`/重开，改 `Truncate(0)`；`Write` 接近上限时先 `Stat` 对齐真实大小（外部 `pb_log_cap_open` 已经截断过时内部 size 会偏高，不对齐就会每次写都清零、日志只剩一行）。
+- **修 2｜轮转改原地清零**：`src/ghrp/main.go` 的 `rotLog.rotateLocked` 不再 `Close`/`Rename`/重开，改 `Truncate(0)`（只用现有可写 fd，不要目录权限）；`Write` 每行写前 `Stat` 一次，以文件真实大小为唯一判据——内部计数与真实大小脱钩时（外部守卫截断过、或别处把文件灌大），拿内部计数当闸门等于永不自查，上限直接失效（实测灌到 8,519,476 B 仍继续追加）。
 - **修 3｜不留渣**：`clean.sh`、`uninstall.sh` 的 `rm -rf /data/local/tmp/ghsni-*` 通配匹配不到 `ghrp.log`，各补一行 `rm -f /data/local/tmp/ghrp.log`。
 - **影响面**：`src/ghrp/main.go`、`bin/ghrp`（重编译）、`lib/state.sh`、`lib/ghrp.sh`、`hosts-conf.sh`、`clean.sh`、`uninstall.sh`、`features.md`。
 - **历史**：`-uid 2000` 自 v4.3.4（`909d2c6`）起；`-log` + `ghrp.log` 自 v5.7.1(332)（`15eec3c`）起，故 v5.7.1 至 v5.8.5 全部受影响，平台在售 v5.8.2 同样有。
