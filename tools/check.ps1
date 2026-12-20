@@ -1,5 +1,5 @@
 ﻿# 模块基线 · 打包前静态检查
-# suite: 43
+# suite: 44
 # 用法: .\tools\check.ps1 [-Root <模块目录>]
 param([string]$Root = '')
 
@@ -1264,7 +1264,25 @@ if (-not (Test-Path -LiteralPath $uni)) {
     if ($ut -match '(?m)^\s*(?!#)[^\n]*\brm\s+-rf?\s+[^\n]*(?:/data/adb/(?!modules\b)|\$(?:DATA|DATA_DIR|MOD_DATA)\b)') {
         Add-Result 'OK' 'uninstall.sh 会清理运行数据（/data/adb/ 下的模块数据目录）'
     } else {
-        Add-Result 'WARN' 'uninstall.sh 里没看到清 /data/adb/ 下模块数据的语句：确认卸载后运行数据是否残留'
+        Add-Result 'FAIL' 'uninstall.sh 没清 /data/adb/ 下模块数据目录：卸载后运行数据残留，零残留口径下不接受'
+    }
+    # 带 boot-completed.sh 时 MMT 会把它复制进 /data/adb/service.d/；卸载脚本必须按 id
+    # 回收，否则旧脚本脱离模块目录，升级和卸载都带不走，每次开机仍被拉起。
+    $hasBoot = Test-Path -LiteralPath (Join-Path $Root 'boot-completed.sh')
+    if ($hasBoot -and -not [bool]($ut -match 'service\.d')) {
+        Add-Result 'FAIL' '带 boot-completed.sh（会被复制进 service.d）但 uninstall.sh 没回收 service.d 脚本：卸载后旧脚本每次开机仍被拉起'
+    }
+    # 安装侧释放到 /data/local/tmp 的临时文件，卸载必须清；否则残留。
+    $tmpRel = @()
+    foreach ($f in $scanSh) {
+        foreach ($line in (Get-Content -LiteralPath $f.FullName -Encoding UTF8)) {
+            $code = $line -replace '^\s*#.*$', '' -replace '\s+#.*$', ''
+            if ($code -match '/data/local/tmp') { $tmpRel += $f.Name }
+        }
+    }
+    $tmpRel = @($tmpRel | Sort-Object -Unique)
+    if ($tmpRel.Count -gt 0 -and -not [bool]($ut -match '/data/local/tmp')) {
+        Add-Result 'FAIL' ('安装侧往 /data/local/tmp 释放文件（' + ($tmpRel -join '、') + '），uninstall.sh 没清：卸载后临时文件残留')
     }
 }
 
