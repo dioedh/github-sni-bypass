@@ -1,3 +1,11 @@
+## v5.8.5 (346) 返工（不升版本）：下载域恢复镜像站前缀转发（RS_MIRROR 被清空）
+- **现象**：点击 GitHub 下载链接时不再跳到镜像站，下载速度回到直取水平。
+- **证据**：设备上 `config.conf:36` 是 `RS_MIRROR=""`，ghrp 进程 `-mirror` 实参为空，`ghrp.log` 里镜像相关记录 0 条；而 `parseMirror` 只认 `域=镜像站`，空串解析结果就是空映射，`serveMirror` 永远不会被调用。
+- **根因**：`15ce135`（2026-12-20 02:07）把 `RS_MIRROR` 清成空串、改由 ghrp 竞速直取官方边缘；同一版把 `-mirror` 的语义从「统一前缀」改成「域=镜像站」逐域映射。配置留在空串，转发就整条失效。
+- **修法**：`RS_MIRROR` 按新语义写回 `release-assets.githubusercontent.com=gh-proxy.com objects.githubusercontent.com=gh-proxy.com`（`lib/ghrp.sh` 的 `tr ' ' ','` 转成 `-mirror` 要的逗号分隔）。只对这两个下载域生效，其余受管域仍直取，不把主站单点化。
+- **验证**：进程实参 `-mirror release-assets.githubusercontent.com=gh-proxy.com,objects.githubusercontent.com=gh-proxy.com`；两域请求均回 `302`，`Location` 为 `https://gh-proxy.com/https://<原域>/<原路径>?<原签名>`，签名参数一字节未改。两个镜像站 `HEAD` 均 `200`。
+- **影响面**：`config.conf` 一处；需重启 ghrp 生效（已热重载）。
+
 ## v5.8.5 (346) 返工（不升版本）：443 链序判据误把自身出站规则当外模块，每轮删插 165 条
 - **现象**：主日志半小时 23 条 `本模块 443 规则被别的模块插队（当前链首 443 指向别处），重新插回链首`，另有 7 次 `外部跳转已降到本模块规则之后`。
 - **证据**：nat OUTPUT 实际链序——第 2 行本模块 `! -d 127.0.0.0/8 --uid-owner 2000 --dport 443 -j REDIRECT --to-ports 1081`（出站进 ciadpi）、第 3 行 uid0 RETURN、第 4 行起 165 条接管规则（/28 77 条、/32 81 条、其它 7 条）。前面没有任何外模块 443 规则，链序本身是对的。
