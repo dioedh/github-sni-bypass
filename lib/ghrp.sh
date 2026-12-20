@@ -81,9 +81,19 @@ ghrp_start() {
   [ "$(printf '%s' "$_gp_z" | cut -c1)" = '-' ] && _gp_off=$(( 0 - _gp_off ))
   # -mirror：下载域改用镜像站前缀（镜像站/https://域/path）。config 空格分隔，ghrp 收逗号分隔。
   _gp_mirror=$(printf '%s' "${RS_MIRROR:-}" | tr ' ' ',')
+  # -mirrorstate：镜像站降级状态。哨兵（root，有网能解析）探活后写这个文件，内容含 off
+  # 表示镜像站不可用，ghrp 读到就把下载域改回直连官方边缘。落点必须是 /data/local/tmp：
+  # ghrp 已降权 uid2000，读 /data/adb 下的文件会 EACCES（与 hintfile 同一处实测结论）。
+  # 启动时先写 ok，避免上一轮遗留的 off 让新进程带着坏状态起来。
+  _gp_mstate="/data/local/tmp/ghsni-mirror"
+  if [ -n "$_gp_mirror" ]; then
+    printf 'ok\n' > "$_gp_mstate" 2>/dev/null
+    chmod 0644 "$_gp_mstate" 2>/dev/null
+  fi
   nohup "$MODDIR/bin/ghrp" -addr "127.0.0.1:$_gp" -ca /data/adb/github-sni-bypass/ca \
     -utcoffset "$_gp_off" \
     -mirror "$_gp_mirror" \
+    -mirrorstate "$_gp_mstate" \
     -log "$GHLOG_PATH" -uid 2000 \
     -allow "$(ghrp_allow_suffix)" \
     -domains "${GHRP_DOMAINS}" \

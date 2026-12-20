@@ -10,6 +10,10 @@ package main
 import (
 	"log"
 	"net/http"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
 )
 
 // serveMirror 把该请求转成镜像站前缀链接：GET/HEAD 用 302（客户端按原方法重放），
@@ -35,4 +39,51 @@ func serveMirror(w http.ResponseWriter, r *http.Request, host, mirror string) {
 	log.Printf("下载域前缀转发 %s -> %s code=%d", host, target, code)
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, target, code)
+}
+
+// ---------- 镜像站失效时降级回直连 ----------
+//
+// 为什么由哨兵探活、进程只读文件：
+//   1) ghrp 已降权到 uid2000，没有 DNS（实测 uid2000 下 curl 直接
+//      `Could not resolve host: gh-proxy.com`，而同一时刻 root 得 200/2.46s），
+//      进程自己发不了对镜像站的请求；
+//   2) 302 一跳之后字节不再经过本进程，客户端到镜像站失败，进程无从得知。
+// 所以判定放在 root 侧的哨兵（有网、能解析），结论写进一个状态文件，这里按内容热读。
+var mirrorOff atomic.Bool
+
+// mirrorUsable 报告镜像站当前是否可用。状态文件缺失或读不到时保持 true：
+// 默认沿用前缀转发，不因巡检缺位改变既有行为。
+func mirrorUsable() bool { return !mirrorOff.Load() }
+
+// watchMirrorState 盯状态文件的**内容**：含 off 判不可用，其余判可用。
+// 不用 mtime 判变更——uid2000 对 /data 下的文件 stat 会 EACCES
+// （watchHint 有同样的实测记录），靠 mtime 会静默失效。每 every 读一次小文件，无网络动作。
+func watchMirrorState(path string, every time.Duration) {
+	var last, lastErr string
+	for range time.Tick(every) {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			if err.Error() != lastErr {
+				lastErr = err.Error()
+				log.Printf("镜像状态读取失败 %s: %v", path, err)
+			}
+			continue
+		}
+		lastErr = ""
+		cur := strings.ToLower(strings.TrimSpace(string(b)))
+		if cur == last {
+			continue
+		}
+		last = cur
+		off := strings.Contains(cur, "off")
+		if off == mirrorOff.Load() {
+			continue
+		}
+		mirrorOff.Store(off)
+		if off {
+			log.Printf("镜像站判定不可用：下载域改回直连官方边缘，不再前缀转发")
+		} else {
+			log.Printf("镜像站恢复可用：下载域恢复前缀转发")
+		}
+	}
 }

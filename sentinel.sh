@@ -342,6 +342,46 @@ ghrp_health_guard() {
   [ "$hg_rc" != "0" ] && log "ERROR ghrp 快照重载后仍未就绪（rc=$hg_rc），下一轮再试"
 }
 
+# 镜像站健康巡检（失效降级，ST_MIRROR_EVERY 秒，默认 1800）。
+# 判定权为什么在哨兵：ghrp 已降权 uid2000，没有 DNS（实测 uid2000 下 curl 直接
+# `Could not resolve host`，同一时刻 root 得 200/2.46s），自己连不了镜像站；而
+# serveMirror 回的 302 一跳之后字节不经本进程，客户端在镜像站失败它也感知不到。
+# 动作只有一个字节级文件写入，不重启进程、不动任何人的规则；ghrp 20 秒内按内容热读。
+mirror_health_guard() {
+  [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
+  [ -n "${RS_MIRROR:-}" ] || return 0
+  _mh_now=$(date +%s)
+  [ "${MH_NEXT:-0}" -gt "$_mh_now" ] 2>/dev/null && return 0
+  MH_NEXT=$(( _mh_now + ${ST_MIRROR_EVERY:-1800} ))
+  _mh_state=/data/local/tmp/ghsni-mirror
+  _mh_fails=/data/adb/github-sni-bypass/.mirror.fails
+  # RS_MIRROR 形如「域=镜像站 域=镜像站」，取第一个镜像站主机做探针
+  _mh_host=$(printf '%s' "$RS_MIRROR" | awk '{print $1}' | sed 's/.*=//')
+  [ -n "$_mh_host" ] || return 0
+  _mh_probe=${RS_MIRROR_PROBE:-https://raw.githubusercontent.com/dioedh/github-sni-bypass/main/LICENSE}
+  _mh_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 -I \
+    "https://${_mh_host}/${_mh_probe}" 2>/dev/null)
+  case "$_mh_code" in
+    200|301|302|303|307|308)
+      echo 0 > "$_mh_fails" 2>/dev/null
+      if [ "$(cat "$_mh_state" 2>/dev/null)" != "ok" ]; then
+        printf 'ok\n' > "$_mh_state" 2>/dev/null; chmod 0644 "$_mh_state" 2>/dev/null
+        log "镜像站巡检：${_mh_host} 可用（code=$_mh_code），下载域恢复前缀转发"
+      fi
+      ;;
+    *)
+      _mh_n=$(cat "$_mh_fails" 2>/dev/null)
+      case "$_mh_n" in ''|*[!0-9]*) _mh_n=0 ;; esac
+      _mh_n=$(( _mh_n + 1 ))
+      echo "$_mh_n" > "$_mh_fails" 2>/dev/null
+      if [ "$_mh_n" -ge "${ST_MIRROR_FAILS:-2}" ] && [ "$(cat "$_mh_state" 2>/dev/null)" != "off" ]; then
+        printf 'off\n' > "$_mh_state" 2>/dev/null; chmod 0644 "$_mh_state" 2>/dev/null
+        log "镜像站巡检：${_mh_host} 连续 ${_mh_n} 次不可用（code=$_mh_code），下载域改回直连官方边缘"
+      fi
+      ;;
+  esac
+}
+
 # 候选池周期全量刷新（ST_HINT_EVERY 秒，默认 7200）。
 # 为什么需要它：池子的主路径是「当轮实测、按耗时取最快 N 条」，但重建时机过去只有
 # 「ghrp 连续陈旧」这一个被动触发点，长期不重建就一直沿用旧快照——地址劣化后要等用户
@@ -405,6 +445,10 @@ tick() {
   # 候选池周期全量刷新：按 ST_HINT_EVERY 主动重测一遍全量候选，不依赖「撞上 502」才重建
   if [ "${GHRP_ENABLE:-0}" = "1" ] && type hint_periodic_guard >/dev/null 2>&1; then
     hint_periodic_guard
+  fi
+  # 镜像站健康巡检：连续不可用就把下载域降级回直连官方边缘（写状态文件，ghrp 20s 内热读）
+  if [ "${GHRP_ENABLE:-0}" = "1" ] && type mirror_health_guard >/dev/null 2>&1; then
+    mirror_health_guard
   fi
   # v2.3.0：兜底自检（默认 60s）。只处理一种真故障——代理死了但 443 重定向还挂着，
   # 那时 GitHub 全被导向无人监听的端口、秒拒，比不通更糟。轻量：两次 iptables -S + pidof。
