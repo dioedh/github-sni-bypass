@@ -1,3 +1,30 @@
+## v5.8.6 (347)：单实例判据改目录锁，热启动不再把子壳当 peer 而全员让位
+
+- **现象**：手工 `kill` 掉 ghrp 后重跑 `service.sh`，连续三次输出 `service.sh 另有实例处于启动窗口内（60s），本次让位退出`，此后 `pidof ghrp` 为空、443 无人监听（那段时间 GitHub 整页不通），只能手工 `rm run/svc.start` 再跑才起得来。
+- **证据**：`svc_pids` 当场命中 12 个 `sh service.sh`，其中 21427 / 5010 / 7626 的 `ppid=1`、`wchan=pipe_read`、龄 124 / 149 / 80 秒——全是 service.sh fork 出来的子壳（`lib/warmup.sh`、`lib/fftrust.sh` 的历史注释已记过「每热重启就多留一个同 argv 的壳」），没有一个是真在启动的实例。
+- **根因**：单实例判据按「argv 里出现 service.sh」数 peer，再按 `svc_peer_age` 判是否在 60s 启动窗口内。子壳与父进程 argv 完全相同且长期存活，随时有壳落在窗口内 → 新实例走 `_busy=1` 分支让位 `exit 3`；而 `_svc_ready` 此时为假（ghrp 已死），让位之后没有任何人负责把它拉起来。
+- **修法**：判据换成目录锁 `run/svc.lock`（内容 `pid 秒`）：拿不到锁且持锁 pid 仍存活 → 让位；持锁 pid 已不存在 → 清残锁后接管（最多重试 3 次）；退出 trap 只删自己持有的锁。argv 归集只保留「拿锁后清残留脚本实例」一个用途。`run/svc.start` / `svc.end` 打点格式不变（`verify.sh` 忙闲判据继续按原口径读）。`service.sh --stop` 连带清锁。零引用的 `svc_peer_age` 删除。
+- **验证**：`tools\check.ps1` 0 失败 0 警告；设备侧 `sh -n` 通过；装机后连跑两次 `service.sh`，第二次走「锁持有者仍在运行」让位、服务不受影响。
+- **影响面**：`service.sh`、`lib/proc.sh`；不改业务路径与规则。
+
+## v5.8.6 (347)：哨兵巡检漏判 ghrp，反代死了没人拉
+
+- **现象**：`kill` ghrp 后 12 秒仍无新进程，443 无人监听；只有 ciadpi 缺失时哨兵才会动。
+- **证据**：`sentinel.sh:145` 旧判据是 `[ -z "$(pidof ciadpi)" ] || ! rules_ok || return 0`；`ghrp_health_guard` 开头 `[ -n "$(pidof ghrp)" ] || return 0`——两处都把「ghrp 不存在」当成无需处理。
+- **根因**：进程存活巡检只覆盖 ciadpi 与 443 规则，反代 ghrp 不在判据内；而 ghrp 正是 443 的唯一监听者，它死了报文会被 REDIRECT 到一个没人监听的端口，表现为整页打不开。
+- **修法**：`revive_guard` 的 `_rv_need` 增加 `GHRP_ENABLE=1 且 pidof ghrp 为空`；`ghrp_health_guard` 的早退补注释写明「进程缺失由 revive_guard 统一判」，避免两处同时拉撞单实例锁。
+- **验证**：装机后 `kill ghrp`，一个巡检分片（≤60s）内被拉起，日志出现带 `ciadpi=/ghrp=` 实参的巡检行。
+- **影响面**：`sentinel.sh` 一处判据。
+
+## v5.8.6 (347)：蜂窝出口加响应体停滞判死 + Range 续取（WiFi 路径不动）
+
+- **现象**：手机走流量（出口 `rmnet_data2`，32 条上游全在蜂窝）时，`raw.githubusercontent.com/module.prop` 回 502 耗 27.4s、`codeload` 取一个 301 要 18.2s、`avatars.githubusercontent.com` 12s 超时（curl `rc=28`）；同一批域在 WiFi 上 0.1–0.6s 出 2xx。
+- **证据**：流量出口下 `verify.sh` 51 OK / 1 FAIL（头像域超时）；同一时刻 `ss` 显示 16,314 条 TIME-WAIT、1,694 条 ESTAB 堆在蜂窝口，`ghrp.log` 有 `慢请求 codeload … 传体=1.175s` 与多段 `边缘首响应不合格`。
+- **根因**：蜂窝侧对长连接静默丢包——响应体传到一半就再没有新字节，但 TCP 不发 RST，`io.Copy` 的 `Read` 一直阻塞到浏览器自己超时，前台表现为「整页转圈」。
+- **修法**：`forwardResponse` 保持原签名与原 `io.Copy` 语义（WiFi/有线一行不动）；新增 `forwardResponseMobile`：用 `httptrace.GotConn` 取本次真实上游 IP，问内核路由（`ip route get <ip>`，落在 `dev rmnet*` 即蜂窝），连续 8s 无新字节判死，带 `Range: bytes=<已写>-`（有 ETag 再带 `If-Range`）续取，只认 206，同一响应最多续 3 次。出口判定按 IP 缓存 60s，纯缓存不改判定。响应头回写抽成 `copyRespHeaders` 一份共用。
+- **验证**：`go vet` + arm64 交叉编译通过；`tools\check.ps1` 0 失败（含「Go 侧无 IP 字面量」「慢请求分段打点」两条判据）。
+- **影响面**：`src/ghrp/main.go`、`bin/ghrp`；仅蜂窝出口启用，需整包安装生效。
+
 ## v5.8.5 (346) 返工（不升版本）：链序巡检字段错位，每轮误报「外部跳转压在本模块规则之上」
 
 - **现象**：主日志每轮固定刷 `优先级：有外部跳转压在本模块规则之上（不动别人的规则，只报）`，而 nat OUTPUT 前两行就是本模块自己的 `uid0 RETURN` 与 `uid2000 → 1081 REDIRECT`，前面没有任何外模块跳转。

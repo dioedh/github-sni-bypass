@@ -119,6 +119,9 @@ if [ "${1:-}" = "--stop" ]; then
   # 停机即清热文件：/data/local/tmp 是 shell_data_file，残留下来任何应用都能读到这份上游快照。
   # 清理放在停机入口，而不是等卸载，是为了「停了就不该留」——卸载也会走这里一次。
   rm -f /data/local/tmp/ghsni-hint 2>/dev/null
+  # 停机要连单实例锁一起收：锁留给下一个实例当残锁处理会多一次清理往返
+  rm -f "$RUNDIR/svc.lock/owner" 2>/dev/null
+  rmdir "$RUNDIR/svc.lock" 2>/dev/null
   log "service.sh --stop：已按归属判据停 $(printf '%s' "$_pids" | wc -w) 个实例（调用方 pid=$$）"
   exit 0
 fi
@@ -129,36 +132,69 @@ fi
 #   1) 有 peer 还在启动窗口内（< SVC_BUSY_MAX 秒）：别打断正在启动的主进程，让位 exit 3；
 #   2) 窗口外但服务真就绪（ciadpi/ghrp 在、443 规则在）：健康主进程在位，让位 exit 3；
 #   3) 窗口外且服务未就绪：peer 是卡死/孤儿，清掉再接管。
-SVC_BUSY_MAX=${SVC_BUSY_MAX:-60}
 _svc_ready() {
   [ -n "$(pidof ciadpi 2>/dev/null)" ] || return 1
   [ "${GHRP_ENABLE:-1}" = "0" ] && return 0
   [ -n "$(pidof ghrp 2>/dev/null)" ] || return 1
   [ "$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "--to-ports $COVERPORT")" -gt 0 ]
 }
-_busy=0
+
+# v5.8.6 单实例判据重写：目录锁，只认「真持锁的那一个启动实例」。
+# 根因（现场实测 2026-12-20）：旧判据把「argv 里出现 service.sh 的进程」当 peer，而 service.sh
+# fork 出的子壳（lib/warmup.sh、lib/fftrust.sh 的历史注释都记着这段）argv 与父进程完全相同、
+# 会长期存活（实测 PPID=1、wchan=pipe_read，存活 80/124/149 秒），于是一次热启动就多留几个壳，
+# 新起的实例把它们当「启动窗口内的 peer」→ 让位 exit 3；同时 _svc_ready 此时为假（ghrp 已死），
+# 结果谁也没把 ghrp 拉起来，443 无人监听（实测 GitHub 整页不通，只能手工删打点才恢复）。
+# 锁的内容是「pid 秒」：持锁者只删自己那份，退出即释放；持锁者已死则清残锁后接管。
+LOCKD=$RUNDIR/svc.lock
+lock_owner="$LOCKD/owner"
+_svc_lock_take() {
+  mkdir "$LOCKD" 2>/dev/null || return 1
+  echo "$$ $(date +%s)" > "$lock_owner" 2>/dev/null
+  return 0
+}
+_svc_lock_release() {
+  _lo=$(cut -d' ' -f1 "$lock_owner" 2>/dev/null)
+  [ "$_lo" = "$$" ] || return 0
+  rm -f "$lock_owner" 2>/dev/null
+  rmdir "$LOCKD" 2>/dev/null
+  return 0
+}
+trap '_svc_lock_release' EXIT INT TERM
+
+# 服务已就绪时先让位，不去动锁（哨兵重拉、动作面板触发都会走到这里）
+if [ -n "$_pids" ] && _svc_ready; then
+  log "service.sh 主进程在位且服务已就绪，本次退出（pid=$$）"
+  exit 3
+fi
+
+_lock_try=0
+while :; do
+  if _svc_lock_take; then break; fi
+  _owner_s=$(cat "$lock_owner" 2>/dev/null)
+  _op=${_owner_s%% *}; _ots=${_owner_s##* }
+  case "${_op:-}" in ''|*[!0-9]*) _op=0 ;; esac
+  case "${_ots:-}" in ''|*[!0-9]*) _ots=0 ;; esac
+  if [ "$_op" != "0" ] && [ "$_op" != "$$" ] && [ -d "/proc/$_op" ]; then
+    log "选主：锁持有者 pid=$_op 仍在运行，本次让位退出（pid=$$）"
+    exit 3
+  fi
+  log "选主：锁持有者 pid=${_op:-?} 已不存在，清理残锁后接管（pid=$$）"
+  rm -f "$lock_owner" 2>/dev/null
+  rmdir "$LOCKD" 2>/dev/null
+  _lock_try=$((_lock_try + 1))
+  if [ "$_lock_try" -ge 3 ]; then
+    log "ERROR 选主：残锁连续 3 次清理失败（$LOCKD），检查权限"
+    exit 1
+  fi
+done
+
+# 拿到锁之后仍要清掉带本模块 argv 的残留脚本实例：它们不持锁，但会并发改规则。
 for _p in $_pids; do
   [ "$_p" = "$_me" ] && continue
   [ -d "/proc/$_p" ] || continue
-  _age=$(svc_peer_age "$_p" 2>/dev/null)
-  case "${_age:-}" in ''|*[!0-9]*) _age=99999 ;; esac
-  [ "$_age" -lt "$SVC_BUSY_MAX" ] && _busy=1
+  kill -9 "$_p" 2>/dev/null
 done
-if [ -n "$_pids" ]; then
-  if [ "$_busy" = "1" ]; then
-    log "service.sh 另有实例处于启动窗口内（${SVC_BUSY_MAX}s），本次让位退出（pid=$$）"
-    exit 3
-  fi
-  if _svc_ready; then
-    log "service.sh 主进程在位且服务已就绪，本次退出（pid=$$）"
-    exit 3
-  fi
-  log "在场 peer 已超出启动窗口但服务未就绪，判定为卡死/残留，接管清理（pid=$$）"
-  for _p in $_pids; do
-    [ "$_p" = "$_me" ] && continue
-    kill -9 "$_p" 2>/dev/null
-  done
-fi
 
 # ---- 分层耗时观测的起点（只读时间，不改变任何分支）----
 # probe.sh 只定义函数，先载入才能用 pb_now_ms / stg

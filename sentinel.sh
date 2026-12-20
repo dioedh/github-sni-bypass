@@ -139,10 +139,18 @@ rst_streak=0
 REVIVE_COOL=${ST_REVIVE_COOLDOWN:-120}
 revive_at=0
 revive_guard() {
-  [ -z "$(pidof ciadpi)" ] || ! rules_ok || return 0
+  # v5.8.6 判据补齐 ghrp：旧判据只认 ciadpi 与 443 规则，ghrp 单独死掉时
+  # revive_guard 一直 return 0，ghrp_health_guard 又在 pidof ghrp 为空时早退，
+  # 两处都当「没我事」，于是 443 无人监听、前台整页不通（实测 kill 掉 ghrp 后
+  # 12 秒内无人接管，直到手工删打点重跑 service.sh 才恢复）。
+  _rv_need=0
+  [ -z "$(pidof ciadpi)" ] && _rv_need=1
+  rules_ok || _rv_need=1
+  [ "${GHRP_ENABLE:-1}" = "1" ] && [ -z "$(pidof ghrp)" ] && _rv_need=1
+  [ "$_rv_need" = "1" ] || return 0
   now=$(date +%s)
   [ "$now" -lt "${revive_at:-0}" ] 2>/dev/null && return 0
-  log "巡检：代理进程或重定向规则缺失，重拉 service.sh"
+  log "巡检：代理/反代进程或重定向规则缺失（ciadpi=$(pidof ciadpi | awk '{print $1}') ghrp=$(pidof ghrp | awk '{print $1}')），重拉 service.sh"
   GHSNI_NO_SENTINEL=1 sh "$MODDIR/service.sh" >> "$LOG" 2>&1
   rc=$?
   [ "$rc" = "3" ] && log "重拉被选主判据挡住（另一个 service.sh 正在跑）"
@@ -258,6 +266,8 @@ hosts_guard() {
 
 ghrp_health_guard() {
   [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
+  # ghrp 不在时这里不负责拉起：进程缺失由 revive_guard 统一判（v5.8.6 起它把 ghrp 纳入判据），
+  # 两处都拉会撞单实例锁、互相打断启动。
   [ -n "$(pidof ghrp)" ] || return 0
   now_hg=$(date +%s)
   # 刷新热重启节流：两次之间至少隔 ST_GHRP_RETRY_EVERY，防进程起不来时循环重启

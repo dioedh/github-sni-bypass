@@ -27,7 +27,9 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -1835,15 +1837,203 @@ func isNotFoundEdgePage(resp *http.Response) bool {
 }
 
 // forwardResponse 把上游响应原样回写给前台：复制响应头、状态码并转发 body，返回已写字节数与错误。
+// 非蜂窝出口走这里（原 io.Copy 语义，WiFi/有线的既有行为一点都不动）。
 func forwardResponse(w http.ResponseWriter, resp *http.Response) (int64, error) {
 	defer resp.Body.Close()
+	copyRespHeaders(w, resp)
+	w.WriteHeader(resp.StatusCode)
+	return io.Copy(w, resp.Body)
+}
+
+// copyRespHeaders 回写上游响应头；两条出口路径共用这一份，避免各写一遍。
+func copyRespHeaders(w http.ResponseWriter, resp *http.Response) {
 	for k, v := range resp.Header {
 		for _, x := range v {
 			w.Header().Add(k, x)
 		}
 	}
+}
+
+// ---- v5.8.6 蜂窝出口适配 ----
+//
+// 现象（2026-12-20 手机实测，出口 100.124.218.26/rmnet_data2，32 条上游全在蜂窝）：
+//   raw.githubusercontent.com/module.prop 回 502 耗 27.4s；codeload 取到一个 301 要 18.2s；
+//   avatars.githubusercontent.com 12s 超时（curl rc=28）。同一批域在 WiFi 上 0.1–0.6s 出 2xx。
+// 根因：蜂窝上运营商侧对长连接做静默丢包——响应体传到一半就再没有新字节，但 TCP 不发 RST，
+//   io.Copy 的 Read 一直阻塞到浏览器自己超时，用户看到的是"整页转圈、打不开"。
+// 修法：出口为蜂窝时给响应体加"连续 8s 无新字节即判死"，并从已写字节处用 Range 续取
+//   （只认 206；同一响应最多续 3 次）。停滞判据与续取是同一条传输路径的两段，不是兜底。
+//
+// 出口判定不写死任何地址：拿本次连接真实的远端 IP（httptrace.GotConn）去问内核路由，
+// 落在 rmnet* 上就是蜂窝。按 IP 记忆 60 秒，纯缓存、不改变判定口径。
+const (
+	bodyStallMobile = 8 * time.Second
+	bodyResumeMax   = 3
+	routeCacheTTL   = 60 * time.Second
+)
+
+var (
+	errBodyStall = errors.New("响应体停滞（蜂窝出口）")
+	routeMu      sync.Mutex
+	routeCache   = map[string]routeHit{}
+)
+
+type routeHit struct {
+	mobile bool
+	at     time.Time
+}
+
+// upConn 记录本次请求真正连上的上游 IP：transport 在别的 goroutine 里拨号，必须加锁。
+type upConn struct {
+	mu sync.Mutex
+	ip string
+}
+
+func (c *upConn) set(ip string) {
+	c.mu.Lock()
+	c.ip = ip
+	c.mu.Unlock()
+}
+
+func (c *upConn) get() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ip
+}
+
+// routeIsMobile 问内核「去往 ip 的路由落在哪个网卡」，dev rmnet* 即蜂窝。
+func routeIsMobile(ip string) bool {
+	routeMu.Lock()
+	if h, ok := routeCache[ip]; ok && time.Since(h.at) < routeCacheTTL {
+		routeMu.Unlock()
+		return h.mobile
+	}
+	routeMu.Unlock()
+
+	bin := "ip"
+	if _, err := os.Stat("/system/bin/ip"); err == nil {
+		bin = "/system/bin/ip"
+	}
+	out, err := exec.Command(bin, "route", "get", ip).Output()
+	mobile := err == nil && strings.Contains(string(out), " dev rmnet")
+
+	routeMu.Lock()
+	routeCache[ip] = routeHit{mobile: mobile, at: time.Now()}
+	routeMu.Unlock()
+	return mobile
+}
+
+// forwardResponseMobile 蜂窝出口的回写：体停滞判死 + Range 续取。
+func (p *proxy) forwardResponseMobile(w http.ResponseWriter, out *http.Request, resp *http.Response) (int64, error) {
+	copyRespHeaders(w, resp)
 	w.WriteHeader(resp.StatusCode)
-	return io.Copy(w, resp.Body)
+	return p.copyBodyResume(w, out, resp)
+}
+
+// copyBodyStall 边读边写，连续 stall 秒没有新字节就返回 errBodyStall（已写字节数照常返回）。
+func copyBodyStall(dst io.Writer, src io.Reader, stall time.Duration) (int64, error) {
+	type chunk struct {
+		b   []byte
+		err error
+	}
+	ch := make(chan chunk, 4)
+	go func() {
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := src.Read(buf)
+			if n > 0 {
+				b := make([]byte, n)
+				copy(b, buf[:n])
+				ch <- chunk{b: b}
+			}
+			if err != nil {
+				ch <- chunk{err: err}
+				return
+			}
+		}
+	}()
+	var written int64
+	timer := time.NewTimer(stall)
+	defer timer.Stop()
+	for {
+		select {
+		case c := <-ch:
+			if len(c.b) > 0 {
+				n, werr := dst.Write(c.b)
+				written += int64(n)
+				if werr != nil {
+					return written, werr
+				}
+			}
+			if c.err != nil {
+				return written, c.err
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(stall)
+		case <-timer.C:
+			return written, errBodyStall
+		}
+	}
+}
+
+// resumable 判该响应能不能按字节续取：只有 200、声明 Accept-Ranges: bytes 且长度已知时才成立。
+func resumable(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusOK || resp.ContentLength <= 0 {
+		return false
+	}
+	return strings.EqualFold(resp.Header.Get("Accept-Ranges"), "bytes")
+}
+
+// copyBodyResume 在蜂窝出口上回写响应体：停滞就关掉这条上游、带 Range 从已写位置续取。
+func (p *proxy) copyBodyResume(w http.ResponseWriter, out *http.Request, resp *http.Response) (int64, error) {
+	host := hostOnly(out.Host)
+	var written int64
+	resumes := 0
+	if !resumable(resp) || out.Method != http.MethodGet {
+		defer resp.Body.Close()
+		n, err := copyBodyStall(w, resp.Body, bodyStallMobile)
+		written += n
+		if errors.Is(err, errBodyStall) {
+			log.Printf("体停滞 %s：该响应不支持按字节续取（accept-ranges=%q len=%d），已写 %d B 后放弃",
+				host, resp.Header.Get("Accept-Ranges"), resp.ContentLength, written)
+		}
+		return written, err
+	}
+	for {
+		n, err := copyBodyStall(w, resp.Body, bodyStallMobile)
+		written += n
+		resp.Body.Close()
+		if !errors.Is(err, errBodyStall) {
+			return written, err
+		}
+		if resumes >= bodyResumeMax {
+			log.Printf("体停滞 %s：已续取 %d 次仍无新字节，放弃（已写 %d B）", host, resumes, written)
+			return written, err
+		}
+		resumes++
+		req := out.Clone(out.Context())
+		req.Header.Set("Range", "bytes="+strconv.FormatInt(written, 10)+"-")
+		if et := resp.Header.Get("ETag"); et != "" {
+			req.Header.Set("If-Range", et)
+		}
+		r2, err2 := p.transportFor(host).RoundTrip(req)
+		if err2 != nil {
+			log.Printf("体停滞续取失败 %s: %v（已写 %d B）", host, err2, written)
+			return written, err
+		}
+		if r2.StatusCode != http.StatusPartialContent {
+			r2.Body.Close()
+			log.Printf("体停滞续取未获 206（%s 回 %d），停止续取（已写 %d B）", host, r2.StatusCode, written)
+			return written, err
+		}
+		log.Printf("体停滞续取 %s 第 %d 次：从 %d B 起", host, resumes, written)
+		resp = r2
+	}
 }
 
 // slowReq 是慢请求打点门槛：低于它的请求不进日志，避免被正常流量刷屏。
@@ -1902,6 +2092,16 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out.RequestURI = ""
 	out.URL.Scheme = "https"
 	out.URL.Host = r.Host
+	// 记下本次真正连上的上游 IP：蜂窝出口判据要拿它问内核路由（不写死任何地址）。
+	// 放在 Clone 之后、RoundTrip 之前，replayOut 的 Clone 会继承同一个 ctx trace。
+	var uc upConn
+	out = out.WithContext(httptrace.WithClientTrace(out.Context(), &httptrace.ClientTrace{
+		GotConn: func(ci httptrace.GotConnInfo) {
+			if a, ok := ci.Conn.RemoteAddr().(*net.TCPAddr); ok {
+				uc.set(a.IP.String())
+			}
+		},
+	}))
 	// 有体请求（POST 等）无法安全重放，原样返回首跳结果，不能重复提交。
 	replayable := r.Body == nil || r.ContentLength == 0
 	host := hostOnly(r.Host)
@@ -1957,7 +2157,13 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isBadEdge(resp, r) {
 		log.Printf("上游 %s 回了可疑响应 %d（只留痕，不判死边缘）", host, resp.StatusCode)
 	}
-	n, _ := forwardResponse(w, resp)
+	// 出口判据：本次请求真实连上的上游 IP 落在 rmnet* 上就走蜂窝回写路径。
+	var n int64
+	if ui := uc.get(); ui != "" && routeIsMobile(ui) {
+		n, _ = p.forwardResponseMobile(w, out, resp)
+	} else {
+		n, _ = forwardResponse(w, resp)
+	}
 	logSlowReq(host, resp.StatusCode, t0, tReady, n)
 }
 

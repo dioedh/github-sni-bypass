@@ -116,14 +116,3 @@ svc_pids() { # $1=模块目录
   done
 }
 
-svc_peer_age() { # $1=pid → 输出存活秒数；进程不存在/取不到输出空
-  [ -r "/proc/$1/stat" ] || return 0
-  # stat 第 22 字段是 starttime（jiffies），/proc/uptime 第 1 字段是秒
-  _st=$(awk '{print $22}' "/proc/$1/stat" 2>/dev/null)
-  _up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
-  case "${_st:-}" in ''|*[!0-9]*) return 0 ;; esac
-  [ -n "${_up:-}" ] || return 0
-  _hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
-  case "${_hz:-}" in ''|*[!0-9]*) _hz=100 ;; esac
-  awk -v st="$_st" -v up="$_up" -v hz="$_hz" 'BEGIN { printf "%d", int(up - st/hz) }'
-}
