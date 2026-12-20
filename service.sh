@@ -266,7 +266,15 @@ echo proxy > /data/adb/github-sni-bypass/fb 2>/dev/null
 
 # 反代要在 ciadpi 之后起：它自己的出站也走 ciadpi 的分片链路。
 _t_gh=$(_svc_now)
-ghrp_start
+# 根因（v5.8.6）：ghrp 是 443 的唯一监听者，它没起来时重定向规则若留在原地，
+# 报文会被 REDIRECT 到一个无人监听的端口，表现为「整页打不开」而不是「直连不通」。
+# 旧写法这里只调 ghrp_start、不看返回值，失败时规则继续留着 —— 现场实测就是黑洞。
+# 现在失败即摘掉 443 接管（与 ciadpi 起不来时同一口径），并让 service.sh 以非零退出。
+if ! ghrp_start; then
+  log "ERROR 反代未起来：摘掉 443 接管，避免报文被重定向到无人监听的端口"
+  [ -f "$MODDIR/fallback.sh" ] && sh "$MODDIR/fallback.sh" drop >/dev/null 2>&1
+  exit 1
+fi
 [ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _t_gh )) "反代启动"
 
 # 系统证书库已在选主门之前装配（见文件上部「选主之前先装配」），此处不再重复调用。
