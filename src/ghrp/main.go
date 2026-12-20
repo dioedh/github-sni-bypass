@@ -3165,9 +3165,26 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		log.Printf("上游失败 %s: %v（冷启动=%v）", r.URL, err, coldStart)
+		// 冷启动的最后一里：网络刚回来、扫描还没验出任何 IP 时，首枪常以
+		// 「timeout awaiting response headers」收场（2026-12-21 01:30:29 现场：
+		// 等待结束后第一枪 14.3s 仍是 502，紧接着下一枪 0.79s 就 200）。
+		// 这不是上游坏，是名单还没验出来；按 1.5s 间隔再放两枪，别再吐给用户一个坏页面。
+		if replayable && coldStart {
+			for _k := 0; _k < 2 && err != nil; _k++ {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(1500 * time.Millisecond):
+				}
+				resp, err = p.replayOut(out, r)
+			}
+			if err == nil {
+				goto coldOK
+			}
+		}
 		if replayable && !coldStart {
 			resp, err = p.replayOut(out, r)
 		}
+		coldOK:
 		if err != nil {
 			p.kickScan(host)
 			w.WriteHeader(http.StatusBadGateway)
