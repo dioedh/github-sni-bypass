@@ -1470,6 +1470,9 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 	if waves > maxWaves {
 		waves = maxWaves
 	}
+	// 首响应校验不合格时留一条已握好的连接做兜底，见下面校验分支的注释。
+	var fallback net.Conn
+	var fallbackIP string
 	for wave := 0; wave < waves; wave++ {
 		perDial := dialPerIP
 		if p.isMobile() {
@@ -1502,15 +1505,24 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 		// 24 个候选一路撞空直接 502，冷启动 10–17s 就是这么来的。蜂窝上真正的请求
 		// 本身就是最准的检验：它带回真实响应，坏了还有 replayOut 换边，不必双拨。
 		if !p.isMobile() && !p.edgeVerified(host, ip) && !p.verifyEdgeFirstResponse(ctx, host, ip, directHost) {
-			if ctx.Err() == nil {
-				p.markEdgeDead(host, ip)
-				log.Printf("竞速胜出但首响应不合格（%s）：%s，已判坏边缘并继续下一波", ip, host)
+			// 校验只是「尽量早点发现问题」，不是放行闸门，它的失败也不能当边缘死刑：
+			// 它是另开一条连接做的，v4 还要过 ciadpi 分片，并发突发时先被自己的流量挤掉。
+			// 2026-12-20 19:13 实测：突发取消 18 个请求后，连续 6 条好边缘被判「首响应不合格」
+			// 写进坏表，4 波 24 个候选一路撞空 —— 主页 5.09s、仓库页 502；空闲 6s 后
+			// 同一批边缘 0.28s/0.56s 全 200。所以这里只换下一条、不进坏表；
+			// 全波次都不合格时，把最后一条已握好的连接交给真实请求判（isBadEdge 与换边重放兜住真坏）。
+			if fallback != nil {
+				fallback.Close()
 			}
+			fallback, fallbackIP = tc, ip
 			lastErr = errors.New("边缘首响应不合格")
 			continue
 		}
 		p.noteVerified(host, ip)
 		p.setPref(host, ip)
+		if fallback != nil {
+			fallback.Close()
+		}
 		return tc, ip, nil
 	}
 	if ctx.Err() != nil {
@@ -1519,10 +1531,20 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 		// 该域候选面清空重来，页面并发时越刷越慢——现场日志成片 `上游失败 /: context canceled`
 		// 紧跟 `上游 <域> 全部候选失败（N 个），已丢弃解析缓存`（2026-12-20 19:08）。
 		// 坏边缘表那边同理，已由 raceUpstream 用 ctx.Err() 守住。
+		if fallback != nil {
+			fallback.Close()
+		}
 		if lastErr == nil {
 			lastErr = ctx.Err()
 		}
 		return nil, "", lastErr
+	}
+	if fallback != nil {
+		// 全波次都没通过首响应校验，但每一条都是真握手成功的。与其在这里发 502，
+		// 不如把最后一条交给请求期：真实请求带回真实响应，isBadEdge 会识别空壳并换边重放。
+		log.Printf("上游 %s 全波次首响应校验未过，改用最后一条已握手连接（%s）交给请求期判定", host, fallbackIP)
+		p.setPref(host, fallbackIP)
+		return fallback, fallbackIP, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("上游无可用 IP")
