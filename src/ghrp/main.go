@@ -35,6 +35,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -163,6 +164,10 @@ type proxy struct {
 	// 已建好的连接全废掉，每个请求都要重走 TCP+TLS（经 ciadpi 分片每次数百 ms 起）。
 	upMu sync.Mutex
 	ups  map[string]*http.Transport
+	// mobile 记录「上一次真实上游连接是不是走蜂窝」（1=蜂窝）。由 GotConn 拿到的
+	// 远端 IP 经内核路由判定，请求期只读这一个原子值：蜂窝与 WiFi 要两套预算，
+	// 而出口是全局的，一条连接就能代表当前链路，不必每个请求都去问内核。
+	mobile int32
 	// 扫描层（v5.4.3）：探测全在后台，请求侧只查表。移植自 FastGithub 的
 	// GithubScanService + GithubContextCollection，结构见 scanner.go。
 	scan *scanIndex
@@ -234,7 +239,17 @@ const (
 // 才判坏边缘、再换边缘重放最多 3 次，前台就是 12.0s 挂死（验收里 githubapp/dev 恒
 // `000 12.003s`、private-user-images `404 10.7s` 都是这笔账）。校验前移后，坏边缘在选路
 // 当场就被判死，不会再进连接池，首屏不会为它等十秒。
-edgeVerifyTo = 2 * time.Second
+	edgeVerifyTo = 2 * time.Second
+	// 蜂窝出口预算单列一套（v5.8.6 返工）。现场读数（2026-12-20 17:50 纯蜂窝）：
+	// 3s 首响应预算被大面积触发（日志满屏 timeout awaiting response headers，
+	// 紧接「换边缘重放成功」），主页 6.78s、24 并发平均 4.63s、最长 17.47s；
+	// 同一链路 WiFi 是 0.53s / 0.92s。蜂窝 RTT 高 + 分片重传，正常首字节本就要 4-6s，
+	// 被 3s 误杀后重发一遍，等于自己拖慢自己；128KB 正文传 9.1s 也会被 8s 停滞判据切断。
+	headerToWifi        = 3 * time.Second
+	headerToMobile      = 12 * time.Second
+	dialPerIPMobile     = 6 * time.Second
+	raceDialRetryMobile = 2500 * time.Millisecond
+	edgeVerifyToMobile  = 5 * time.Second
 	latTTL        = 10 * time.Minute
 	resTTL        = 10 * time.Minute
 	// dialMax 是全局同时在飞的「建连 + TLS 握手」上限。旧版每域 raceN×raceWaves
@@ -1596,7 +1611,11 @@ func (p *proxy) verifyEdgeFirstResponse(ctx context.Context, host, ip string, di
 	if isAssetHost(host) {
 		return true
 	}
-	dctx, cancel := context.WithTimeout(ctx, edgeVerifyTo)
+	_vto := edgeVerifyTo
+	if p.isMobile() {
+		_vto = edgeVerifyToMobile
+	}
+	dctx, cancel := context.WithTimeout(ctx, _vto)
 	defer cancel()
 	var raw net.Conn
 	var err error
@@ -1621,7 +1640,7 @@ func (p *proxy) verifyEdgeFirstResponse(ctx context.Context, host, ip string, di
 	if herr := tc.HandshakeContext(dctx); herr != nil {
 		return false
 	}
-	_ = tc.SetDeadline(time.Now().Add(edgeVerifyTo))
+	_ = tc.SetDeadline(time.Now().Add(_vto))
 	req := "GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: ghrp-verify\r\nAccept: */*\r\nConnection: close\r\n\r\n"
 	if _, werr := io.WriteString(tc, req); werr != nil {
 		return false
@@ -1735,7 +1754,14 @@ func socks5(c net.Conn, ip, port string) error {
 // newUpstreamTransport 每个受管域各建一个（见 transportFor）。http.Transport 自身按
 // host 维护空闲连接池，但 CloseIdleConnections 是实例级的——共享一个实例时，为某个域
 // 换边缘会连带清掉其它域的空闲连接，等于让整页资源重走 TCP + TLS。
-func (p *proxy) newUpstreamTransport() *http.Transport {
+func (p *proxy) newUpstreamTransport(mobile bool) *http.Transport {
+	// 首响应预算按出口分流：WiFi 3s、蜂窝 12s。
+	// 蜂窝下 3s 会把 4–6s 的正常响应误判成坏边缘再重发一遍，实测主页 6.78s、
+	// 24 并发平均 4.63s；WiFi 保持 3s 不变（那是快链路的正确预算）。
+	hto := headerToWifi
+	if mobile {
+		hto = headerToMobile
+	}
 	return &http.Transport{
 		// 根因（v5.8.6 返工）：上游必须走 HTTP/1.1，不能开 h2。
 		// h2 把一条连接上的所有并发流复用在一起，仓库主页一次开 30 多个子域请求，
@@ -1752,7 +1778,7 @@ func (p *proxy) newUpstreamTransport() *http.Transport {
 		// 首响应超时：竞速只判到 TLS 握手，握得上不等于边缘在服务这个前端。
 		// 实测 185.199.108.133 对 objects.githubusercontent.com 握手 233ms，
 		// 之后一个字节都不回，前台就是 12-20s 挂死。把预算压到 5s，让它尽早进换边缘重放。
-		ResponseHeaderTimeout: 3 * time.Second,
+		ResponseHeaderTimeout: hto,
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 8,
 		IdleConnTimeout:     90 * time.Second,
@@ -1770,14 +1796,20 @@ func (p *proxy) newUpstreamTransport() *http.Transport {
 
 // transportFor 取该域自己的出站 Transport（懒建）。按域分开的唯一目的是让「换边缘」
 // 只作废本域的空闲连接，不波及其它域在页面并发中已建好的连接。
-func (p *proxy) transportFor(host string) *http.Transport {
+func (p *proxy) transportFor(host string, mobile bool) *http.Transport {
+	// 键里带出口：蜂窝与 WiFi 的首响应预算不同，CloseIdleConnections 又是实例级的，
+	// 两套分开才不会一边换边一边把另一套的连接清掉。
+	key := host
+	if mobile {
+		key = host + "|m"
+	}
 	p.upMu.Lock()
 	defer p.upMu.Unlock()
-	if tr, ok := p.ups[host]; ok {
+	if tr, ok := p.ups[key]; ok {
 		return tr
 	}
-	tr := p.newUpstreamTransport()
-	p.ups[host] = tr
+	tr := p.newUpstreamTransport(mobile)
+	p.ups[key] = tr
 	return tr
 }
 
@@ -1902,7 +1934,7 @@ func copyRespHeaders(w http.ResponseWriter, resp *http.Response) {
 // 出口判定不写死任何地址：拿本次连接真实的远端 IP（httptrace.GotConn）去问内核路由，
 // 落在 rmnet* 上就是蜂窝。按 IP 记忆 60 秒，纯缓存、不改变判定口径。
 const (
-	bodyStallMobile = 8 * time.Second
+	bodyStallMobile = 15 * time.Second
 	bodyResumeMax   = 3
 	routeCacheTTL   = 60 * time.Second
 )
@@ -1936,6 +1968,17 @@ func (c *upConn) get() string {
 	return c.ip
 }
 
+// isMobile 读「上一次真实上游连接是否走蜂窝」（1=蜂窝）。请求期只读原子值，不进内核；
+// 出口是全局属性，一条连接就能代表当前链路，不必每个请求都去问路由。
+func (p *proxy) isMobile() bool { return atomic.LoadInt32(&p.mobile) == 1 }
+
+func (p *proxy) setMobile(v bool) {
+	var n int32
+	if v {
+		n = 1
+	}
+	atomic.StoreInt32(&p.mobile, n)
+}
 // routeIsMobile 问内核「去往 ip 的路由落在哪个网卡」，dev rmnet* 即蜂窝。
 func routeIsMobile(ip string) bool {
 	routeMu.Lock()
@@ -2056,7 +2099,7 @@ func (p *proxy) copyBodyResume(w http.ResponseWriter, out *http.Request, resp *h
 		if et := resp.Header.Get("ETag"); et != "" {
 			req.Header.Set("If-Range", et)
 		}
-		r2, err2 := p.transportFor(host).RoundTrip(req)
+		r2, err2 := p.transportFor(host, p.isMobile()).RoundTrip(req)
 		if err2 != nil {
 			log.Printf("体停滞续取失败 %s: %v（已写 %d B）", host, err2, written)
 			return written, err
@@ -2110,7 +2153,7 @@ func (p *proxy) markBadEdge(host string) {
 func (p *proxy) replayOut(out *http.Request, r *http.Request) (*http.Response, error) {
 	host := hostOnly(r.Host)
 	p.markBadEdge(host)
-	tr := p.transportFor(host)
+	tr := p.transportFor(host, p.isMobile())
 	tr.CloseIdleConnections()
 	resp, err := tr.RoundTrip(out.Clone(r.Context()))
 	if err == nil {
@@ -2147,7 +2190,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		serveMirror(w, r, host, m)
 		return
 	}
-	tr := p.transportFor(host)
+	tr := p.transportFor(host, p.isMobile())
 
 	resp, err := tr.RoundTrip(out)
 	if err != nil {

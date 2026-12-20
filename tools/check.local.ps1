@@ -1150,10 +1150,10 @@ if ($g24 -match 'func \(p \*proxy\) transportFor' -and $g24 -match 'ups\s+map\[s
 #     重放里清池仍然必须作用在本域 tr 上：判据改成「清池 ≥1 处」且「replayOut 内按域取 tr」。
 $closeOnTr = ([regex]::Matches($g24, 'tr\.CloseIdleConnections\(\)')).Count
 $replayFn = [regex]::Match($g24, 'func \(p \*proxy\) replayOut[\s\S]*?\n}')
-if ($closeOnTr -ge 1 -and $replayFn.Success -and $replayFn.Value -match 'transportFor\(host\)') {
-    Add-Result 'OK' ("换边缘重放只清本域连接（tr.CloseIdleConnections x{0}，replayOut 内 transportFor(host)）" -f $closeOnTr)
+if ($closeOnTr -ge 1 -and $replayFn.Success -and $replayFn.Value -match 'transportFor\(host(?:,\s*p\.isMobile\(\))?\)') {
+    Add-Result 'OK' ("换边缘重放只清本域连接（tr.CloseIdleConnections x{0}，replayOut 内 transportFor(host[, p.isMobile()])）" -f $closeOnTr)
 } else {
-    Add-Result 'FAIL' ('换边缘重放未作用在本域 tr 上（命中 {0} 处，且需 replayOut 内 transportFor(host)）' -f $closeOnTr)
+    Add-Result 'FAIL' ('换边缘重放未作用在本域 tr 上（命中 {0} 处，且需 replayOut 内 transportFor(host[, p.isMobile()])）' -f $closeOnTr)
 }
 
 # 25) 坏边缘表必须跨进程生命周期（缺陷 #141，v5.2.2 修复）：
