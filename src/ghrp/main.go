@@ -1366,20 +1366,45 @@ func (p *proxy) dialUpstream(ctx context.Context, host string) (net.Conn, string
 	// 首波给足 dialPerIP，后续波收紧到 raceDialRetry——首波已经证明「慢的都不可用」，
 	// 再让每条占满 3s 只会把整域拖到十几秒。
 	waves := raceWavesFor(len(ips))
+	// 竞速面必须收窄（v5.8.6 返工第四段）：池子宽是为了「有得选」，不是为了「一次全打」。
+	// 现场（2026-12-20 18:19 纯蜂窝）：池子放到 8 条后，19 个并发请求各自拉 6 条竞速，
+	// 一次性要吃 100+ 个拨号令牌，而 dialMax=12——全在令牌闸排队，平均从 0.89s 涨到 4.25s，
+	// 还打出 `全部候选失败（24 个）`。现在只对排在最前的几条竞速（顺序由实测吞吐 +
+	// 握手耗时决定），蜂窝再收一档：蜂窝 RTT 高，同时能有效并发的握手更少。
+	width := raceN
+	maxWaves := raceWaves
+	if p.isMobile() {
+		width = 3
+		maxWaves = 2
+	}
+	try := ips
+	if lim := width * maxWaves; len(try) > lim {
+		try = try[:lim]
+	}
+	waves = (len(try) + width - 1) / width
+	if waves > maxWaves {
+		waves = maxWaves
+	}
 	for wave := 0; wave < waves; wave++ {
 		perDial := dialPerIP
+		if p.isMobile() {
+			perDial = dialPerIPMobile
+		}
 		if wave > 0 {
 			perDial = raceDialRetry
+			if p.isMobile() {
+				perDial = raceDialRetryMobile
+			}
 		}
-		lo := wave * raceN
-		if lo >= len(ips) {
+		lo := wave * width
+		if lo >= len(try) {
 			break
 		}
-		hi := lo + raceN
-		if hi > len(ips) {
-			hi = len(ips)
+		hi := lo + width
+		if hi > len(try) {
+			hi = len(try)
 		}
-		tc, ip, err := p.raceUpstream(ctx, ips[lo:hi], host, directHost, perDial)
+		tc, ip, err := p.raceUpstream(ctx, try[lo:hi], host, directHost, perDial)
 		if err != nil {
 			lastErr = err
 			continue
