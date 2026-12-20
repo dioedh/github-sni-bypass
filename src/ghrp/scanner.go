@@ -39,7 +39,16 @@ const (
 	scanAllEvery     = 2 * time.Hour   // ScanAllInterval
 	scanResultEvery  = 1 * time.Minute // ScanResultInterval
 	scanPara         = 16              // 并发上限（对应 ConcurrentMiddleware）
-	scanKeepPerHost  = 4               // 每域最多留 4 条可用边缘
+	// scanKeepPerHost 是每域保留的可用边缘总数，取「候选面全部」：
+	// 测过能用的地址一条都不丢，按实测耗时每 4 条切一组，组数不设上限
+	// （上限只由 scanCandPerHost 候选面自然决定）；最后一组不满 4 条也保留。
+	// 竞速时组内 4 条并发、组间串行：第 1 组全失败换第 2 组，再败换第 3 组……
+	// 这样换链路或边缘劣化时永远是「换到下一组实测过的地址」，
+	// 而不是回落到未实测的池子盲试。注意这不等于「一次全打」，见 raceN / raceWaves。
+	scanKeepPerHost  = scanCandPerHost // 每域保留 = 每域试过的候选上限（全部可用都留）
+	// scanGroupSize 是分组粒度：一组 4 条并发握手，全败才换下一组。
+	// 组内并发、组间串行，这是「不一次全打」与「有备份可换」的折中。
+	scanGroupSize    = 4
 	scanCandPerHost  = 16               // 每域每轮最多试 16 条候选（v6 单点在前，够覆盖活位，又不把后台拖成十几分钟）
 	// scanStateTTL 是落盘扫描结果的有效期。重启不等于换网，名单必须直接复用；
 	// 只有超过这个时长的旧结论才扔掉重扫。24 小时足够跨过任何一次手机重启，
@@ -178,6 +187,36 @@ func (s *scanIndex) availCount() int {
 	return n
 }
 
+// topPerDomain 按域取「实测耗时最短的 n 条」。
+// scanResults 用它把每分钟复测面限定在当前生效的第 1 组：保留面是全部可用地址
+// （最多 scanKeepPerHost 条、若干组），但每域每分钟把它们全测一遍会让慢链路下的
+// 后台流量翻好几倍；第 2 组及以后的备份，可用性已在扫描时验过，
+// 耗时等真正降级到它们时再由请求侧实测刷新。
+func (s *scanIndex) topPerDomain(n int) []*scanCtx {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	byDom := map[string][]*scanCtx{}
+	for _, c := range s.set {
+		if !c.avail {
+			continue
+		}
+		byDom[c.domain] = append(byDom[c.domain], c)
+	}
+	var out []*scanCtx
+	for _, list := range byDom {
+		for i := 1; i < len(list); i++ {
+			for j := i; j > 0 && list[j].elaps < list[j-1].elaps; j-- {
+				list[j], list[j-1] = list[j-1], list[j]
+			}
+		}
+		if len(list) > n {
+			list = list[:n]
+		}
+		out = append(out, list...)
+	}
+	return out
+}
+
 // addOrUpdate 对应 GithubContextCollection.AddOrUpdate：已有条目只更新耗时与可用性。
 func (s *scanIndex) addOrUpdate(c *scanCtx) {
 	s.mu.Lock()
@@ -209,18 +248,6 @@ func (s *scanIndex) rememberGood(domain, ip string) {
 		list = list[len(list)-scanKeepPerHost:]
 	}
 	s.last[domain] = list
-}
-
-// toArray 对应 GithubContextCollection.ToArray，供结果复扫用。
-func (s *scanIndex) toArray() []*scanCtx {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]*scanCtx, 0, len(s.set))
-	for _, c := range s.set {
-		cp := *c
-		out = append(out, &cp)
-	}
-	return out
 }
 
 // findFastAddress 照抄 GithubContextCollection.FindFastAddress 的选优规则：
@@ -641,7 +668,7 @@ func (p *proxy) scanOrder(ips []string) []string {
 func (p *proxy) scanResults(ctx context.Context) {
 	sem := make(chan struct{}, scanPara)
 	var wg sync.WaitGroup
-	for _, c := range p.scan.toArray() {
+	for _, c := range p.scan.topPerDomain(scanGroupSize) {
 		if !c.avail {
 			continue
 		}

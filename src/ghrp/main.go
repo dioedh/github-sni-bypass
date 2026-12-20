@@ -255,13 +255,15 @@ var (
 
 const (
 	dialPerIP = 3 * time.Second
-	raceN     = 6 // 每波并发握手的候选条数
+	raceN     = scanGroupSize // 每波并发握手的候选条数 = 一组 4 条，组间串行推进
 	// raceWaves 只封顶，不固定：真实波次由候选条数决定（见 raceWavesFor）。
 	// 旧值固定 2 是 v5.2.8 的真缺陷：候选池铺全后资源域有 36 条（v6 12 + v4 24），
 	// 固定 2 波只试到 8 条，活位若排在后面就永远试不到，整域被判「全部候选失败」，
 	// 现场就是 release-assets 6.5s 才失败、avatars 12s 超时。现在按候选数派生波次，
 	// 让活位一定落在某波里。
-	raceWaves = 4
+	// raceWaves 是组数上限，由候选面推导而不是预设：候选面 16 条、组粒度 4 条，
+	// 最多 4 组；实际用几组取决于该域真正可用的条数，不足 4 条的尾组照常参与。
+	raceWaves = scanCandPerHost / scanGroupSize
 	// raceDialRetry 是第 2 波及以后的单条拨号预算。首波用 dialPerIP（3s）给足余量，
 	// 后续波已经是在「首波全败」之后赌，正常边缘 200-400ms 就出结果，没必要每条占满 3s：
 	// 收紧到 1.2s 才能让 36 条候选在浏览器耐心内走完。
@@ -908,7 +910,11 @@ func (p *proxy) resolve(host string) []string {
 	// ①「越早判死越沉底」的排序无从生效；②池子越用越小（现场日志 `全部候选失败（1 个）`）；
 	// ③地址后来恢复了也没有机会被重测回前排。垫后的地址只会在前排全失败时被试到，
 	// 总数封顶到一轮竞速能试完的量（raceN × raceWaves），不会退化成「现场盲试全族」。
-	live := p.scan.fastList(host, 3)
+	// 前排给全部实测可用的边缘（最多 scanKeepPerHost 条 = 3 组 × 4 条），
+	// 竞速按 4 条一组串行推进：第 1 组全败换第 2 组，再败换第 3 组。
+	// 旧实现只取 3 条，后面全是未实测的池子候选，一旦这 3 条在当刻全慢，
+	// 就只能盲试池子——这正是「组」形同虚设的原因。
+	live := p.scan.fastList(host, scanKeepPerHost)
 	pool := p.poolFor(host)
 	seen := make(map[string]bool, len(live)+len(pool))
 	out := make([]string, 0, len(live)+len(pool))
