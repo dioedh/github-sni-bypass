@@ -785,13 +785,20 @@ func parseSNI(b []byte) (string, bool) {
 // 任何拿到它的人都能签出「看起来是 GitHub」的证书；而实测里它确实在 store 的
 // 146 张中占了一席（ca.crt 与 store/1d4dddea.0 的 sha256 完全相同）。于是上游
 // 校验等于对伪造证书敞开，现场表现就是用户说的「页面显示 OK / 整页崩掉」。
-// 判据用 DER 字节比对，不看文件名——文件名是 subject_hash_old，随系统实现变。
+//
+// 实现上只跳过「文件名等于模块 CA 那个 hash」的这一个文件，其余证书仍走
+// AppendCertsFromPEM 原路径——上一版把循环改写成逐块 PEM 解析，结果把系统根
+// 一起读丢了，上游立刻报 unknown authority、整池判死（现场 00:20 全 502）。
+// 能少动就少动：这里要的只是「少信任一张」，不是「自己重写证书加载」。
 func loadRoots(storeDir string) *x509.CertPool {
 	pool, _ := x509.SystemCertPool()
 	if pool == nil {
 		pool = x509.NewCertPool()
 	}
-	self := readSelfCA(filepath.Dir(storeDir))
+	self := ""
+	if b, err := os.ReadFile(filepath.Join(filepath.Dir(storeDir), "hash")); err == nil {
+		self = strings.TrimSpace(string(b))
+	}
 	ents, err := os.ReadDir(storeDir)
 	if err != nil {
 		return pool
@@ -800,60 +807,24 @@ func loadRoots(storeDir string) *x509.CertPool {
 		if e.IsDir() {
 			continue
 		}
+		// hash 文件里存的是 subject_hash_old（如 1d4dddea），store 里的文件名是
+		// 「该 hash + .0」。两边都去掉 .0 再比，避免两个来源的写法差异漏判。
+		if self != "" && strings.TrimSuffix(e.Name(), ".0") == strings.TrimSuffix(self, ".0") {
+			continue
+		}
 		b, rerr := os.ReadFile(filepath.Join(storeDir, e.Name()))
 		if rerr != nil {
 			continue
 		}
-		appendRootPool(pool, b, self)
+		// Android 的 cacerts 是 PEM（带 "# Issuer:" 注释头）；个别环境给 DER，两条都收。
+		if pool.AppendCertsFromPEM(b) {
+			continue
+		}
+		if c, perr := x509.ParseCertificate(b); perr == nil {
+			pool.AddCert(c)
+		}
 	}
 	return pool
-}
-
-// readSelfCA 读模块自己的 CA（store 的同级 ca.crt）；读不到返回 nil。
-func readSelfCA(caDir string) *x509.Certificate {
-	b, err := os.ReadFile(filepath.Join(caDir, "ca.crt"))
-	if err != nil {
-		return nil
-	}
-	if blk, _ := pem.Decode(b); blk != nil {
-		b = blk.Bytes
-	}
-	if c, err := x509.ParseCertificate(b); err == nil {
-		return c
-	}
-	return nil
-}
-
-// appendRootPool 把一份证书文件（可能多块 PEM，也可能是 DER）加进根池，
-// 跳过与 skip 相同的那一张。返回是否加进去过，仅用于诊断。
-func appendRootPool(pool *x509.CertPool, b []byte, skip *x509.Certificate) bool {
-	same := func(c *x509.Certificate) bool { return skip != nil && bytes.Equal(c.Raw, skip.Raw) }
-	added := false
-	rest := b
-	for {
-		blk, r := pem.Decode(rest)
-		if blk == nil {
-			break
-		}
-		rest = r
-		if blk.Type != "CERTIFICATE" {
-			continue
-		}
-		c, err := x509.ParseCertificate(blk.Bytes)
-		if err != nil || same(c) {
-			continue
-		}
-		pool.AddCert(c)
-		added = true
-	}
-	if added {
-		return true
-	}
-	if c, err := x509.ParseCertificate(b); err == nil && !same(c) {
-		pool.AddCert(c)
-		return true
-	}
-	return false
 }
 
 // certHashName 返回 Android 系统证书库认的文件名（<subject_hash_old>.0）。
