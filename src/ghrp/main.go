@@ -224,7 +224,8 @@ type proxy struct {
 type edgeState struct {
 	ms     int64     // 最近一次握手成功耗时（毫秒），0 表示没有可用实测
 	exp    time.Time // ms 的有效期，过期即作废重新测
-	deadAt time.Time // 判死时刻，零值表示未判死
+	deadAt time.Time     // 判死时刻，零值表示未判死
+	ttl    time.Duration // 本次判死的记忆时长；0 表示用默认 ipFailTTL
 	// bps 是这条 (域,IP) 实测的正文吞吐（字节/秒，EWMA），bpsAt 是本次更新时刻。
 	// 为什么握手耗时不够用：蜂窝现场 v6 边缘握手 127ms 比 v4 的 85ms 只差一点，
 	// 但传 128KB 正文要 20s（实测 19–140KB/s），而排序只看握手就会把它排到最前，
@@ -316,7 +317,15 @@ const (
 	// 20.205.243.168 对 github.com / codeload 恒回 400（TCP 只要 205ms），60 秒一到它
 	// 又凭速度回到首波，于是每次开主站都先吃一次 Bad Request。抬到 10 分钟，让它在
 	// 下一轮快照重建（哨兵 120s 一轮）之前都进不了候选。
-	ipFailTTL  = 10 * time.Minute
+	ipFailTTL = 10 * time.Minute
+	// ipFailTTLSoft 是「这一枪没答」的记忆时长，只用于建连/首字节超时这类「不能证明
+	// 这条边缘坏、只说明此刻没赶上」的失败。
+	// 为什么必须分开（2026-12-21 00:22 蜂窝现场）：一轮 502 在 4 分钟内往失败表里
+	// 写了 99 条 github 域记录，而这些 IP 里 20.205.243.166 / 140.82.112.3 / 20.27.177.113
+	// 用 80 端口当场实测全部 301、0.18~1.5s——它们没坏，只是在 443 上那一枪超时了。
+	// 按满额 10 分钟记，等于把好 IP 集体拔掉，池子越用越空、502 越修越多，形成死循环。
+	// 超时只记 60 秒：够把这一枪的坏运气挡在下一轮之外，又不至于让一条慢边缘长期出局。
+	ipFailTTLSoft = 60 * time.Second
 	// slowBps 是「实测吞吐低到不可用」的水位（字节/秒）。低于它的边缘不算死，
 	// 只是在排序里降级到所有正常边缘之后：正常 Fastly 边缘在同一条蜂窝链路上
 	// 传 33KB 是 140–260KB/s，劣化边缘只有 19–47KB/s（2026-12-20 纯蜂窝实测）。
@@ -1135,10 +1144,13 @@ func (p *proxy) resetEdgeSpeed() {
 	p.edgeMu.Unlock()
 }
 
-// markEdgeDead 判死一条 (域,IP)，并落盘记住是哪个域用坏的。
-func (p *proxy) markEdgeDead(host, ip string) {
+// markEdgeDead 判死一条 (域,IP)，并落盘记住是哪个域用坏的。ttl<=0 用默认 ipFailTTL。
+func (p *proxy) markEdgeDead(host, ip string, ttl time.Duration) {
 	if ip == "" {
 		return
+	}
+	if ttl <= 0 {
+		ttl = ipFailTTL
 	}
 	k := edgeKey(host, ip)
 	now := time.Now()
@@ -1149,8 +1161,33 @@ func (p *proxy) markEdgeDead(host, ip string) {
 		p.edges[k] = st
 	}
 	st.deadAt = now
+	st.ttl = ttl
 	p.edgeMu.Unlock()
-	p.saveEdgeFail(host, ip, now)
+	p.saveEdgeFail(host, ip, now, ttl)
+}
+
+// edgeFailTTL 按失败类型决定这条 (域,IP) 该记多久。
+//
+// 分界只有一句话：这次失败能不能证明「这条边缘坏」。
+//   - 超时（建连超时、等首字节超时）：证明不了。同一秒里它可能只是排在慢队列后面，
+//     或者蜂窝链路抖了一下。按满额记会把好 IP 成批判死，池子被抽空——00:22 现场
+//     就是这么在一轮 502 里写下 99 条记录的，而其中多个 IP 用 80 端口当场 301。
+//   - 被拒、被重置、TLS 证书验不过、协议级错误：能证明。按满额记。
+//     证书一类尤其要按满额：这正是用户要的「用证书做纯净 IP 筛选」——
+//     一个能给出错误证书的边缘，本身就是被中间人插手的边缘，不配再进候选。
+func edgeFailTTL(err error) time.Duration {
+	if err == nil {
+		return ipFailTTL
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return ipFailTTLSoft
+	}
+	s := err.Error()
+	if strings.Contains(s, "deadline exceeded") || strings.Contains(s, "i/o timeout") ||
+		strings.Contains(s, "timeout awaiting response headers") || strings.Contains(s, "context canceled") {
+		return ipFailTTLSoft
+	}
+	return ipFailTTL
 }
 
 // edgeDead 判断某条 (域,IP) 是否还在判死期内。
@@ -1161,7 +1198,11 @@ func (p *proxy) edgeDead(host, ip string) bool {
 	if !ok || st == nil || st.deadAt.IsZero() {
 		return false
 	}
-	return time.Since(st.deadAt) < ipFailTTL
+	ttl := st.ttl
+	if ttl <= 0 {
+		ttl = ipFailTTL
+	}
+	return time.Since(st.deadAt) < ttl
 }
 
 // edgeVerified / noteVerified：同一条 (域,IP) 的首响应验证在 latTTL 内只做一次。
@@ -1201,16 +1242,24 @@ func (p *proxy) loadEdgeFail() {
 		if ln == "" {
 			continue
 		}
-		f := strings.SplitN(ln, "\t", 3)
-		if len(f) != 3 || f[0] == "" || f[1] == "" {
+		f := strings.SplitN(ln, "\t", 4)
+		if len(f) < 3 || f[0] == "" || f[1] == "" {
 			continue
 		}
 		ts, perr := strconv.ParseInt(f[2], 10, 64)
 		if perr != nil {
 			continue
 		}
+		// 第 4 列是这条判死自己的记忆秒数（没有则按满额），
+		// 让「超时 60s / 硬失败 10min」的区分能跨重启保留。
+		ttl := ipFailTTL
+		if len(f) == 4 {
+			if sec, terr := strconv.ParseInt(f[3], 10, 64); terr == nil && sec > 0 {
+				ttl = time.Duration(sec) * time.Second
+			}
+		}
 		t := time.Unix(ts, 0)
-		if now.Sub(t) >= ipFailTTL {
+		if now.Sub(t) >= ttl {
 			continue
 		}
 		k := edgeKey(f[0], f[1])
@@ -1221,6 +1270,7 @@ func (p *proxy) loadEdgeFail() {
 		}
 		if st.deadAt.IsZero() || t.After(st.deadAt) {
 			st.deadAt = t
+			st.ttl = ttl
 		}
 		n++
 	}
@@ -1241,7 +1291,14 @@ func (p *proxy) rewriteEdgeFail() {
 	n := 0
 	p.edgeMu.Lock()
 	for k, st := range p.edges {
-		if st == nil || st.deadAt.IsZero() || now.Sub(st.deadAt) >= ipFailTTL {
+		if st == nil || st.deadAt.IsZero() {
+			continue
+		}
+		ttl := st.ttl
+		if ttl <= 0 {
+			ttl = ipFailTTL
+		}
+		if now.Sub(st.deadAt) >= ttl {
 			continue
 		}
 		host, ip, ok := strings.Cut(k, "|")
@@ -1253,6 +1310,8 @@ func (p *proxy) rewriteEdgeFail() {
 		sb.WriteString(ip)
 		sb.WriteString("\t")
 		sb.WriteString(strconv.FormatInt(st.deadAt.Unix(), 10))
+		sb.WriteString("\t")
+		sb.WriteString(strconv.FormatInt(int64(ttl/time.Second), 10))
 		sb.WriteString("\n")
 		n++
 	}
@@ -1275,9 +1334,12 @@ func (p *proxy) rewriteEdgeFail() {
 }
 
 // saveEdgeFail 把一条新降级的 (域,IP) 追加落盘，每 64 条整体裁剪一次。
-func (p *proxy) saveEdgeFail(host, ip string, t time.Time) {
+func (p *proxy) saveEdgeFail(host, ip string, t time.Time, ttl time.Duration) {
 	if p.edgePath == "" || ip == "" || host == "" {
 		return
+	}
+	if ttl <= 0 {
+		ttl = ipFailTTL
 	}
 	f, err := os.OpenFile(p.edgePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o666)
 	if err != nil {
@@ -1289,7 +1351,8 @@ func (p *proxy) saveEdgeFail(host, ip string, t time.Time) {
 			return
 		}
 	}
-	_, _ = f.WriteString(host + "\t" + ip + "\t" + strconv.FormatInt(t.Unix(), 10) + "\n")
+	_, _ = f.WriteString(host + "\t" + ip + "\t" + strconv.FormatInt(t.Unix(), 10) + "\t" +
+		strconv.FormatInt(int64(ttl/time.Second), 10) + "\n")
 	_ = f.Close()
 	p.edgeMu.Lock()
 	p.edgeWrites++
@@ -1440,7 +1503,7 @@ func (p *proxy) dialUpstream(ctx context.Context, host string) (net.Conn, string
 			p.noteEdgeOK(host, f.ip, 0)
 			return tc, f.ip, nil
 		}
-		p.markEdgeDead(host, f.ip)
+		p.markEdgeDead(host, f.ip, edgeFailTTL(err))
 		return nil, "", err
 	}
 	f := &dialFlight{done: make(chan struct{})}
@@ -1556,7 +1619,7 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 		timedOut := ctx.Err() == context.DeadlineExceeded
 		probeCancel()
 		if !timedOut && parentCtx.Err() == nil {
-			p.markEdgeDead(host, good)
+			p.markEdgeDead(host, good, edgeFailTTL(err))
 		}
 		log.Printf("已知好 IP %s 在 %s 上 %dms 未建好：%v，立即竞速重选", good, host, fastMs, err)
 		p.dropPref(host, good)
@@ -1944,7 +2007,7 @@ func (p *proxy) raceUpstream(ctx context.Context, ips []string, host string, dir
 			// 黑了 10 分钟；落盘之后这种误判还会跨重启存活，比原先内存表更糟。
 			// soft（握手过、探针没过）同样不进失败表：那不是「连不上」，是「这一枪没答」。
 			if ctx.Err() == nil && !r.soft {
-				p.markEdgeDead(host, r.ip)
+				p.markEdgeDead(host, r.ip, edgeFailTTL(r.err))
 			}
 		}
 	}
@@ -2880,7 +2943,8 @@ func (p *proxy) markBadEdge(host string) {
 		return
 	}
 	p.dropPref(host, ip)
-	p.markEdgeDead(host, ip)
+	// 协议级错误是硬证据（这条边缘确实回了坏应答），按满额记。
+	p.markEdgeDead(host, ip, 0)
 	log.Printf("边缘降级 %s 对 %s 回过协议级错误，按域进失败表 %s", ip, host, ipFailTTL)
 }
 
