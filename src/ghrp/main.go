@@ -329,6 +329,10 @@ const (
 	// 按满额 10 分钟记，等于把好 IP 集体拔掉，池子越用越空、502 越修越多，形成死循环。
 	// 超时只记 60 秒：够把这一枪的坏运气挡在下一轮之外，又不至于让一条慢边缘长期出局。
 	ipFailTTLSoft = 60 * time.Second
+	// coldWaitEdge：该域一条实测可用边缘都没有时的原地等待上限。
+	// 开机时 443 先起来、可达性后测出来，这段窗口实测约 10s（11s 连续 502、23s 转 200）；
+	// 等待是为了把这段窗口变成「慢一点但成功」，而不是把错误页甩给浏览器。
+	coldWaitEdge = 10 * time.Second
 	// slowBps 是「实测吞吐低到不可用」的水位（字节/秒）。低于它的边缘不算死，
 	// 只是在排序里降级到所有正常边缘之后：正常 Fastly 边缘在同一条蜂窝链路上
 	// 传 33KB 是 140–260KB/s，劣化边缘只有 19–47KB/s（2026-12-20 纯蜂窝实测）。
@@ -1624,10 +1628,26 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 		}
 	}
 	if len(ips) == 0 {
-		// 扫描表里该域一条可用边缘都没有，且没有历史选中值：秒级失败并把补扫交给后台，
-		// 绝不让浏览器陪着试 36 条。
+		// 冷启动窗口：开机时 443 已经先起来了，而这一域的可达性还没测出来。
+		// 旧实现在这里当场回 502（实测开机 11–20s 连续 502，23s 才 200），
+		// 浏览器拿到的是错误页，用户看到的就是「刚开机上不了 GitHub」。
+		// 请求该由「这一域到底通不通」决定，而扫描正是这个判断的唯一来源，
+		// 所以在原地等它给出第一条实测可用的边缘（有界），不另造任何旁路判据。
 		p.kickScan(host)
-		return nil, "", fmt.Errorf("扫描表里该域暂无可用边缘: %s（已触发后台补扫）", host)
+		waitUntil := time.Now().Add(coldWaitEdge)
+		for time.Now().Before(waitUntil) {
+			if ctx.Err() != nil {
+				break
+			}
+			if live := p.scan.fastList(host, scanKeepPerHost); len(live) > 0 {
+				ips = live
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if len(ips) == 0 {
+			return nil, "", fmt.Errorf("扫描表里该域暂无可用边缘: %s（已触发后台补扫）", host)
+		}
 	}
 	// 候选排序只走这一个入口：按 (域,IP) 实测历史升序、按域过滤判死、hint 层优先。
 	ips = p.rankEdges(host, ips)
