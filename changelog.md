@@ -16,6 +16,19 @@
   - **证据**（2026-12-20 22:53–22:54，PKR110，出口 `100.107.3.202 dev rmnet_data2`）：`ghrp.log` 成片 `镜像回 404，回落直连 host=objects… uri="/"`，紧接着 `换边缘重放失败（objects.githubusercontent.com，1 次）: tls: failed to verify certificate: x509: certificate is valid for *.githubusercontent.com, githubusercontent.com, not gh-proxy.com`；同段 `github.com` 304 请求就绪 12.368s / 13.343s。
   - **根因**：`serveMirror` 直接在调用方的 `out` 上改写 `URL.Host/Host = station`。镜像回 404 或取回失败时返回 false，调用方拿同一个 `out` 去直连回落——Host/SNI 已是 `gh-proxy.com`，却按原域候选 IP（`20.29.134.23`）建连，证书必然不匹配，回落直连整条作废，请求只能等重放超时堆叠，前台就是 20–30s。
   - **修法**：`serveMirror` 开头 `req := out.Clone(...)`，之后的寻址改写、3xx 跟随、RoundTrip 全部作用在副本上，调用方的 `out` 保持原域不变。
+- **追加修复（二，同一版本内，装机前未验收）：慢档跳过首响应校验，撞上「握手快、不回话」的边缘必赔一个首响应超时**
+  - **现象**：用户"不是仓库主页的问题，我说的是主页里面的那些子页——文件夹呀、发布啊，套餐呐这些子页一直在那转圈圈出不来"。
+  - **证据**（2026-12-20 23:0x–23:1x，PKR110，USB `3B1F57E9B8L740MK` 保控制）：
+    - `ghrp.log` 里 `/dioedh/github-sni-bypass/overview-files/main` 全天 **13 次、0 次成功**：8 次 `context canceled`（浏览器在等到之前就取消了）、1 次 `EOF`、1 次 `context deadline exceeded`、1 次 `timeout awaiting response headers`。
+    - 设备侧同一接口实测：WiFi **0.54s / 0.08s，200，28,638 字节**；纯蜂窝（`rmnet_data2`）第 1 次 **10.34s**、第 2/3 次 1.53s / 1.36s——转发链路本身没毛病，慢只发生在蜂窝冷启动。
+    - 23:06 那次 10.333s 的日志链：`timeout awaiting response headers` → `边缘降级 4.237.22.38 对 github.com 回过协议级错误` → `上游 20.27.177.113 建连（竞速 6 条取最快 196ms）` → `换边缘重放成功` → `慢请求 code=200 就绪=9.473s 总=10.333s size=28638`。
+  - **根因**：竞速（`raceUpstream`）只判「握手成功」。`4.237.22.38`（GitHub 官方 web 段，AWS 新加坡）握手 496ms 赢下竞速，之后一个字节不回；而 `dialUpstream` 里的首响应校验被 `!p.slowLink() &&` 在慢档整段短路，于是它被直接交给真实请求，请求只能等满 `headerSlow`(6s) 判死再重放——**一次冷启动稳定赔 6 秒**，用户看到的就是子页转圈。旧短路的原因是怕「慢档另开连接校验误杀、24 候选撞空 502」，那个代价换来的正是现在这个问题。
+  - **修法**：
+    - `raceUpstream` 的每条候选在握手成功后，**就在这条刚握好的连接上**做 HEAD 探针（新增 `verifyOnConn`），判据与扫描线 `probeHTTPS` 一致（协议级错误码 / 主域 4xx / 无应答 → 不合格）。同链路、同一时刻，不另开连接、不额外吃拨号闸名额，不会重演「双拨被自己的并发挤掉」的误杀。
+    - 探针失败标记 `soft`：只换下一条、**不进坏边缘表**（`markEdgeDead` 前判 `!r.soft`），避免慢链路抖动把可用边缘永久判死。
+    - 探针用完即关，胜出后重拨一条干净连接交给真实请求，不让探针污染请求连接。
+    - `dialUpstream` 里慢档的 `!p.slowLink() &&` 去掉，保留一次兜底校验。`tools/check.local.ps1` 第 26 段守卫正则放宽到允许 `ctx.Err() == nil && ...`（守卫语义不变）。
+  - **预期**：冷启动不再为坏边缘白等首响应超时；最坏情况是这一枪探针超时后换下一条，而不是把死边缘交给真实请求。
 - **静态验证**：`go vet`（linux/arm64）exit 0；`tools\check.ps1` 连跑三遍 **0 失败 0 警告**。
 - **回滚计划**：装机后若慢档/快档切换反而变慢或页面缺件，装回 `dist\github-sni-bypass-v5.9.4.zip`。
 

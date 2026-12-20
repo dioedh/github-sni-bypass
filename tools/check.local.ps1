@@ -1016,7 +1016,7 @@ if ($u25 -match 'ghsni\.edgefail' -and $c25 -match 'ghsni\.edgefail') {
 #     就把 Fastly 整族 4 条（含反复验证过的活边缘 2606:50c0:8000::154）同时记成坏、黑 10 分钟。
 #     落盘之后这种误判还会跨重启存活，比原先的内存表更糟——判据必须守住这层守卫。
 $g26 = [IO.File]::ReadAllText((Join-Path $Root 'src\ghrp\main.go'), [Text.Encoding]::UTF8)
-if ($g26 -match 'if\s+ctx\.Err\(\)\s*==\s*nil\s*\{[^}]*p\.markEdgeDead\(host,') {
+if ($g26 -match 'if\s+ctx\.Err\(\)\s*==\s*nil\s*(&&[^{]*)?\{[^}]*p\.markEdgeDead\(host,') {
     Add-Result 'OK' '候选失败进坏边缘表前先判 ctx.Err()（客户端取消不算上游的错）'
 } else {
     Add-Result 'FAIL' 'markEdgeDead 没有 ctx.Err() 守卫或没带域参数：火狐一取消就会把活边缘整族拉黑，落盘后还会跨重启存活'

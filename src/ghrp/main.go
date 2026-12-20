@@ -1554,13 +1554,16 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 			continue
 		}
 		log.Printf("上游 %s:443 建连（%s）", ip, host)
-		// 竞速只证明了「握得上」。这里再验一次首响应码：不合格就当场判死这条 (域,IP)，
-		// 直接进下一波竞速，不把坏边缘交给请求阶段去等 5s 超时 + 3 次重放。
-		// 慢档例外（2026-12-20 实测）：慢链路本身 30–80% 丢包，校验要再拨一次，
-		// 5s 预算经常不够，于是把 20.205.243.166 这类完全可用的边缘判成「首响应不合格」，
-		// 24 个候选一路撞空直接 502，冷启动 10–17s 就是这么来的。蜂窝上真正的请求
-		// 本身就是最准的检验：它带回真实响应，坏了还有 replayOut 换边，不必双拨。
-		if !p.slowLink() && !p.edgeVerified(host, ip) && !p.verifyEdgeFirstResponse(ctx, host, ip, directHost) {
+		// 竞速只证明了「握得上」。这里再验一次首响应码：不合格就换下一条，
+		// 不把坏边缘交给请求阶段去等首响应超时 + 重放。
+		// 慢档必须同样验（v5.9.5 返工）：旧实现用 `!p.slowLink() &&` 把慢档整段短路，
+		// 于是「握手快、之后一个字节不回话」的边缘（如 4.237.22.38）直接进了真实请求，
+		// 请求只能等满 headerSlow 才判死再重放。2026-12-20 纯蜂窝现场：
+		// overview-files/main 首跳等 6.0s、换边 0.2s 成功，单条 10.33s —— 用户看到的转圈。
+		// 旧注释担心的「慢档双拨误杀、24 候选撞空 502」不会重演：校验失败只换下一条、
+		// 不进坏表，全波次不合格时仍把最后一条已握好的连接交给真实请求（下面的 fallback），
+		// 真实请求本身还有 replayOut 换边兜住。
+		if !p.edgeVerified(host, ip) && !p.verifyEdgeFirstResponse(ctx, host, ip, directHost) {
 			// 校验只是「尽量早点发现问题」，不是放行闸门，它的失败也不能当边缘死刑：
 			// 它是另开一条连接做的，v4 还要过 ciadpi 分片，并发突发时先被自己的流量挤掉。
 			// 2026-12-20 19:13 实测：突发取消 18 个请求后，连续 6 条好边缘被判「首响应不合格」
@@ -1790,6 +1793,9 @@ func (p *proxy) raceUpstream(ctx context.Context, ips []string, host string, dir
 		ip  string
 		ms  int64
 		err error
+		// soft 表示「握手成功、但首响应探针没过」：只说明这一枪没答上来，
+		// 不能当边缘死刑写进失败表（慢链路抖动会误杀，旧实现在这里翻过车）。
+		soft bool
 	}
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1799,6 +1805,7 @@ func (p *proxy) raceUpstream(ctx context.Context, ips []string, host string, dir
 			t0 := time.Now()
 			var tc *tls.Conn
 			var err error
+			soft := false
 			if directHost {
 				// 这类域经 ciadpi 分片会把 TLS 握手打断（release-assets 实测），先直连；
 				// 直连失败再回落到 SOCKS，不放弃原链。
@@ -1810,7 +1817,26 @@ func (p *proxy) raceUpstream(ctx context.Context, ips []string, host string, dir
 			if tc == nil {
 				tc, err = p.upstreamTLS(rctx, ip, host, false, perDial)
 			}
-			ch <- res{tc: tc, ip: ip, ms: time.Since(t0).Milliseconds(), err: err}
+			// 竞速的判据必须包含「真的回话」，不能只看握手（v5.9.5 返工）。
+			// 4.237.22.38 这类边缘握手 496ms 就赢了，之后一个字节不回；只按握手选它，
+			// 真实请求就得等满一个首响应超时才判死再重放。探针在同一条刚握好的连接上做，
+			// 不吃额外拨号名额；用完即关，胜出后重拨一条干净的交给真实请求。
+			if tc != nil && !p.edgeVerified(host, ip) {
+				if !p.verifyOnConn(tc, host) {
+					tc.Close()
+					tc = nil
+					err = errors.New("边缘首响应不合格")
+					soft = true
+				} else {
+					p.noteVerified(host, ip)
+					tc.Close()
+					tc, err = p.upstreamTLS(rctx, ip, host, directHost, perDial)
+					if err != nil {
+						tc = nil
+					}
+				}
+			}
+			ch <- res{tc: tc, ip: ip, ms: time.Since(t0).Milliseconds(), err: err, soft: soft}
 		}(ip)
 	}
 	var lastErr error
@@ -1841,7 +1867,8 @@ func (p *proxy) raceUpstream(ctx context.Context, ips []string, host string, dir
 			// 火狐切页/超时会让请求 ctx 取消，cancel 会连带打断这一波的全部候选——
 			// 实测 21:32 一次取消就把 Fastly 整族 4 条（含活边缘 8000::154）同时记成坏，
 			// 黑了 10 分钟；落盘之后这种误判还会跨重启存活，比原先内存表更糟。
-			if ctx.Err() == nil {
+			// soft（握手过、探针没过）同样不进失败表：那不是「连不上」，是「这一枪没答」。
+			if ctx.Err() == nil && !r.soft {
 				p.markEdgeDead(host, r.ip)
 			}
 		}
@@ -1930,6 +1957,37 @@ func (p *proxy) verifyEdgeFirstResponse(ctx context.Context, host, ip string, di
 	_ = tc.SetDeadline(time.Now().Add(_vto))
 	req := "GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: ghrp-verify\r\nAccept: */*\r\nConnection: close\r\n\r\n"
 	if _, werr := io.WriteString(tc, req); werr != nil {
+		return false
+	}
+	code := readStatusCode(tc)
+	if code == 0 || badEdgeStatus(code) {
+		return false
+	}
+	if _, isCore := coreHost(host); isCore && code >= 400 && code < 500 {
+		return false
+	}
+	return true
+}
+
+// verifyOnConn 在一条已经握好手的连接上验「这条边缘真的在服务这个域」。
+// 判据与 verifyEdgeFirstResponse 一致，区别是**不另开连接**：竞速刚在它上面握完手，
+// 就在同一条链路、同一时刻验，不额外吃拨号闸名额，也不会因为并发突发被自己的流量
+// 挤掉。旧实现另开一条连接去验，慢档下把好边缘判成不合格、24 个候选一路撞空，
+// 才逼出「慢档干脆不验」的短路——代价就是撞上 4.237.22.38 这类「握手快、不回话」
+// 的边缘时，真实请求白白等满一个首响应超时（纯蜂窝实测单条 10.33s）。
+// 探针用 HEAD：无正文，读完状态行即结束；这条连接随即关闭，由调用方重拨给真实请求。
+func (p *proxy) verifyOnConn(tc *tls.Conn, host string) bool {
+	if isAssetHost(host) {
+		return true
+	}
+	_vto := edgeVerifyTo
+	if p.slowLink() {
+		_vto = edgeVerifyToSlow
+	}
+	_ = tc.SetDeadline(time.Now().Add(_vto))
+	req := "HEAD " + probePathFor(host) + " HTTP/1.1\r\nHost: " + host +
+		"\r\nUser-Agent: ghrp-verify\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+	if _, err := io.WriteString(tc, req); err != nil {
 		return false
 	}
 	code := readStatusCode(tc)
