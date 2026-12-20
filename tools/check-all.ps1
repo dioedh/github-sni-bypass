@@ -157,6 +157,9 @@ done
 # ciadpi 监听 1081（16 进制 0439）
 out listen_1081 "$(awk 'NR>1{split($2,a,":"); if (a[2]=="0439" && $4=="0A") c++} END{print c+0}' /proc/net/tcp 2>/dev/null)"
 
+# ciadpi 客户端连接上限（-c）。上游默认 512，缺省就等着开机预热冲满后整站拒收。
+out ciadpi_maxconn "$(awk 'index($0,"bin/ciadpi") && $0 !~ /sh -c|su -c|grep/ {for(i=1;i<=NF;i++){if($i=="-c"||$i=="--max-conn"){print $(i+1); exit}}}' $T/ps)"
+
 # 规则
 NAT=$(iptables -t nat -S OUTPUT 2>/dev/null)
 out nat443 "$(printf '%s\n' "$NAT" | grep -c -- '--dport 443')"
@@ -246,6 +249,12 @@ rm -rf $T
         }
         if ([int]$kv['listen_1081'] -ge 1) { Rec 'OK' '监听 1081' "LISTEN 存在" }
         else { Rec 'FAIL' '监听 1081' 'ciadpi 没有在 1081 监听，分片链路等于不存在' }
+        # 连接上限：缺省 512 会在开机预热（4 路竞速 + 全站镜像）冲满，满了之后 ciadpi
+        # 对每个新连接 accept 即关，ghrp 每次上游 dial 都断，整站 502（实测 2026-12-21）。
+        $mc = "$($kv['ciadpi_maxconn'])"
+        if ($mc -match '^\d+$' -and [int]$mc -ge 2048) { Rec 'OK' '连接上限' "-c $mc" }
+        elseif ($mc -match '^\d+$') { Rec 'FAIL' '连接上限' "-c $mc（<2048，开机预热会冲满后整站拒收）" }
+        else { Rec 'FAIL' '连接上限' 'ciadpi 启动参数缺 -c，走的是上游默认 512' }
 
         # ---- B3 规则 ----
         $n443 = [int]$kv['nat443']

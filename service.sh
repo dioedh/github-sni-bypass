@@ -56,7 +56,7 @@ ARGS_BASE=${ARGS_BASE:-"-E -i 127.0.0.1"}
 #   -r 1+s:4  TLS record 在 SNI 处切断并分 4 段重发（常规分片）
 #   -o 1+s:1  SNI 段走 OOB（带外）乱序发送；实测这是 gist.github.com 这类
 #             「SNI 被抽样 RST」的域唯一能过的通道（-f/-d 单纯假包/乱序实测无效）
-ARGS=${ARGS:-"$ARGS_BASE -p $CIPORT ${ST_CIADPI_EXTRA:--r 1+s:4 -o 1+s:1}"}
+ARGS=${ARGS:-"$ARGS_BASE -p $CIPORT -c ${ST_CIADPI_MAXCONN:-4096} ${ST_CIADPI_EXTRA:--r 1+s:4 -o 1+s:1}"}
 
 # 握手参数自适应。ciadpi 自带 -A：检测到 reset / redirect / ssl_err 时就地换分片
 # 参数（-s / -f / -o 之类轮着试），-u 把试出来的参数按 IP 缓存住，避免每次都重试。
