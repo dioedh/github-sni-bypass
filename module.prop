@@ -1,6 +1,6 @@
 id=github-sni-bypass
 name=GitHub SNI Bypass (ciadpi)
 version=5 系最终版
-versionCode=357
+versionCode=358
 author=Delete&
-description=5 系最终版（build 357）。回环反代接管受管 GitHub 域，ciadpi 分片绕 SNI 阻断；自签 CA 就地同步进系统库（不换 inode），Chrome 与火狐（用户库+企业根开关）同走 443 TLS 终止式反代。
+description=5 系最终版（build 358）。回环反代接管受管 GitHub 域，ciadpi 分片绕 SNI 阻断；自签 CA 同步进系统库，Chrome 与火狐同走 443 反代。修 ghrp 出站被自身规则改写的自环 502。

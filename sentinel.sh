@@ -93,7 +93,7 @@ kbps() { # size time
 # （静态规则被清掉、只剩动态 /32 时，旧判据依然返回「有」，自愈就失效了）
 rules_ok() {
   for c in $GH_COVER; do
-    iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$COVERPORT" 2>/dev/null \
+    iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$c" --dport 443 -j REDIRECT --to-ports "$COVERPORT" 2>/dev/null \
       || { log "重定向规则缺失：$c"; return 1; }
   done
   return 0
@@ -174,14 +174,14 @@ prio_guard() {
   esac
   log "优先级：本模块 443 规则被别的模块插队（当前链首 443 指向别处），重新插回链首"
   for c in $GH_COVER; do
-    while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$COVERPORT" 2>/dev/null; do :; done
+    while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$c" --dport 443 -j REDIRECT --to-ports "$COVERPORT" 2>/dev/null; do :; done
     _p0=$(dyn_ret_pos 2>/dev/null)
     [ -z "$_p0" ] && _p0=0
     [ "$_p0" = "0" ] && _p0=2
     # 锚点由 dyn_ret_pos → redir_anchor 负责，恒在 uid0 RETURN 之后。
     # 不按「最后一条 443」二次覆盖：443 被整批删掉重建的瞬间，那个值会落到规则之前，
     # 直接把接管条顶成死规则（C14 越位=1 就是这条路径）。
-    iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$COVERPORT" 2>/dev/null || iptables -t nat -I OUTPUT "$_p0" -p tcp -m owner ! --uid-owner 0 -d "$c" --dport 443 -j REDIRECT --to-ports "$COVERPORT" 2>/dev/null
+    iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$c" --dport 443 -j REDIRECT --to-ports "$COVERPORT" 2>/dev/null || iptables -t nat -I OUTPUT "$_p0" -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$c" --dport 443 -j REDIRECT --to-ports "$COVERPORT" 2>/dev/null
   done
   # v3.2.9：上面这一轮插完，再把链序收口一次（uid0 RETURN 必须仍在所有 REDIRECT 之前）
   ipt_uid0_ensure >/dev/null 2>&1 && : || log "优先级：uid 0 例外被顶到重定向之后，已拉回链首"

@@ -76,22 +76,37 @@ dyn_wanted() {
   rm -f /data/adb/github-sni-bypass/cidr "$DYNIN"
 }
 
+# 按 ghsni-dyn 标记把动态 443 规则整体回收，回显删掉的条数。
+#
+# 参数必须从 `-S OUTPUT` 摘出来再原样 `-D`，不能用字面量拼：REDIRECT 的 owner 匹配写法
+# 改过一次（早期只有 `! --uid-owner 0`，5 系 build 358 起追加 `! --uid-owner ${GHRP_UID:-2000}`），
+# 字面量 `-D` 对不上旧写法，旧规则留成孤儿——孤儿就是自环源：ghrp uid 2000 拨 GitHub IP
+# 命中自己这条，被 REDIRECT 回 127.0.0.1:443 打它自己，环里每次复制，几秒灌满 ciadpi 池。
+dyn_flush() {
+  _n=0
+  _rules=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--comment ghsni-dyn' | sed 's/^-A /-D /')
+  _ifs=$IFS
+  IFS='
+'
+  for _r in $_rules; do
+    [ -n "$_r" ] || continue
+    iptables -t nat $_r 2>/dev/null && _n=$((_n + 1))
+  done
+  IFS=$_ifs
+  echo "$_n"
+}
+
 # 把已加的动态规则全部撤掉（开关关掉、hosts 关掉、模块卸载时都要用）
 dyn_purge() {
   port=${COVERPORT:-${GHRP_PORT:-443}}
   n=0
   if [ -f "$DYNSTATE" ]; then
     for ip in $(cat "$DYNSTATE" 2>/dev/null); do
-      while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do
-        n=$((n + 1))
-      done
-      while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$ip" --dport 443 -m comment --comment ghsni-dyn -j REDIRECT --to-ports "$port" 2>/dev/null; do
-        n=$((n + 1))
-      done
       # v3.4.4：QUIC 拦截与 443 规则成对增删，关开关/卸载时不能留半套（动态那批带 -dyn 标记）
       while iptables -D OUTPUT -p udp -d "$ip/32" --dport 443 -m comment --comment ghsni-quic-dyn -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do :; done
     done
   fi
+  n=$(dyn_flush)
   rm -f "$DYNSTATE" "$DYNSTATE.new" "$DYN_WARN"
   [ "$n" -gt 0 ] && log_h "动态网段：已清掉 $n 条动态 /32 规则（开关关闭）"
   return 0
@@ -205,7 +220,10 @@ _dyn_apply_core() {
     for ip in $(cat "$DYNSTATE" 2>/dev/null); do
       case " $want " in
         *" $ip "*) ;;
-        *) while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do :; done ;;
+        *) # 新格式（双排除）先删；再补删旧格式（只有 `! --uid-owner 0`）的历史残留，
+           # 否则 5.7.1 之前插进去的旧 dyn 规则会一直留在表里继续自环。
+           while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do :; done
+           while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$ip" --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do :; done ;;
       esac
     done
   fi
@@ -227,25 +245,10 @@ _dyn_apply_core() {
   # 旧实现是 -C 判重 + -I：两个并发的 dyn_apply（write_hosts 与哨兵/reprobe 各自触发）会同时
   # 判「不存在」然后各插一条，实测 13.107.42.16 / 138.91.182.224 / 140.248.129.194 都出现双份，
   # 重复规则本身不影响转发，但会掩盖真实规则数、也让「规则总量」这项判定失真。
-  _du=" $want $(cat "$DYNSTATE" 2>/dev/null | tr '\n' ' ') "
-  _dports="$port"
-  for _ip in $_du; do
-    for _dp in $_dports; do
-      [ -n "$_dp" ] || continue
-      while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$_ip" --dport 443 -j REDIRECT --to-ports "$_dp" 2>/dev/null; do :; done
-      while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$_ip" --dport 443 -m comment --comment ghsni-dyn -j REDIRECT --to-ports "$_dp" 2>/dev/null; do :; done
-    done
-  done
-  # v3.4.4：按标记兜底清孤儿。多次重启/异常中断会让 kernel 里留下状态文件不认识的动态规则，
-  # 旧写法只认 DYNSTATE 里的 IP，孤儿永远删不掉（实测 33 条 vs 应有 24 条）。
-  for _ip in $(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--comment ghsni-dyn' | sed -n 's/.*-d \([0-9][0-9.]*\)\/32 .*/\1/p'); do
-    case " $want " in *" $_ip "*) ;; *)
-      for _dp in $_dports; do
-        [ -n "$_dp" ] || continue
-        while iptables -t nat -D OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$_ip" --dport 443 -m comment --comment ghsni-dyn -j REDIRECT --to-ports "$_dp" 2>/dev/null; do :; done
-      done ;;
-    esac
-  done
+  # 全量回收再重建：按 ghsni-dyn 标记把现有动态 443 规则整表清掉（含异常中断留下的孤儿），
+  # 再按 want 重插。旧写法按 DYNSTATE 逐条字面量 -D，owner 写法一变就匹配不上，
+  # 孤儿留在表里就是自环源。
+  dyn_flush >/dev/null
   for ip in $want; do
     echo "$ip" >> "$DYNSTATE.new"
     # 每条插入前重新取锚点（uid0 RETURN 之后），不用「起始位置 + 序号」推算，
@@ -256,7 +259,12 @@ _dyn_apply_core() {
       log_h "动态网段：未找到 uid0 放行规则，本轮跳过 ${ip}（等规则表重建完成）"
       continue
     fi
-    iptables -t nat -I OUTPUT "$_pos" -p tcp -m owner ! --uid-owner 0 -d "$ip" --dport 443 -m comment --comment ghsni-dyn -j REDIRECT --to-ports "$port" 2>/dev/null \
+    # 必须同时排除 ghrp 自己的 uid：ghrp 以 GHRP_UID（默认 2000）运行，只排除 root 的话，
+    # 它拨 GitHub IP:443 的包会命中这条，被改写成 127.0.0.1:443 打回它自己，成环；
+    # 环里每绕一圈多一条连接，几秒灌满 ciadpi 池，表现就是「一瞬间几百条连接 + 全部候选失败」。
+    # 写法必须是两个 `-m owner` 实例：iptables 的 owner 匹配器只允许出现一次 `--uid-owner`，
+    # 写成 `! --uid-owner 0 ! --uid-owner 2000` 会直接报错，被 2>/dev/null 吞掉后规则根本不插入。
+    iptables -t nat -I OUTPUT "$_pos" -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$ip" --dport 443 -m comment --comment ghsni-dyn -j REDIRECT --to-ports "$port" 2>/dev/null \
       && added=$((added + 1))
   done
   mv -f "$DYNSTATE.new" "$DYNSTATE" 2>/dev/null

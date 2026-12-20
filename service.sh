@@ -56,7 +56,7 @@ ARGS_BASE=${ARGS_BASE:-"-E -i 127.0.0.1"}
 #   -r 1+s:4  TLS record 在 SNI 处切断并分 4 段重发（常规分片）
 #   -o 1+s:1  SNI 段走 OOB（带外）乱序发送；实测这是 gist.github.com 这类
 #             「SNI 被抽样 RST」的域唯一能过的通道（-f/-d 单纯假包/乱序实测无效）
-ARGS=${ARGS:-"$ARGS_BASE -p $CIPORT -c ${ST_CIADPI_MAXCONN:-4096} ${ST_CIADPI_EXTRA:--r 1+s:4 -o 1+s:1}"}
+ARGS=${ARGS:-"$ARGS_BASE -p $CIPORT -c ${ST_CIADPI_MAXCONN:-72} ${ST_CIADPI_EXTRA:--r 1+s:4 -o 1+s:1}"}
 
 # 握手参数自适应。ciadpi 自带 -A：检测到 reset / redirect / ssl_err 时就地换分片
 # 参数（-s / -f / -o 之类轮着试），-u 把试出来的参数按 IP 缓存住，避免每次都重试。
@@ -311,8 +311,14 @@ fi
 # 而 iptables 三族对账（force）在本机要 10–14s。旧顺序把 hosts 排在它后面，
 # 开机后这段窗口里 GitHub 域名仍按系统 DNS（污染地址）直连 —— 用户看到的就是
 # 「开机很久才能上 GitHub」。2026-12-20 实测：模块启动到 hosts 落地 14s，其中约 11s
-# 在等规则对账；提到前面后约 2s。ghrp 出站是 uid0，已由 uid0 例外放行，
-# 不依赖 443 REDIRECT 就位，先挂 hosts 不会把出站绕回自己。
+# 在等规则对账；提到前面后约 2s。
+# ghrp 出站是 uid 2000（见本文件 L50），不是 root。它能出网靠两件事：
+#   ① 第二条 `! -d 127.0.0.0/8 + --uid-owner 2000 + dport 443 → 1081`，把它拨 GitHub 的包
+#      交给 ciadpi 做 TLS 分片；
+#   ② 所有 dyn / 静态覆盖规则都必须显式 `-m owner ! --uid-owner 2000` 把它排除，否则
+#      第 ① 步刚送出去的包会被覆盖规则改写成「ghrp 拨 127.0.0.1:443」——自环，整站 502。
+#      2026-12-21 定位的故障就是这条排除从 v4.3.4 起漏了、v5.7.1 接管 443 后放大成自环。
+# 这两件事都与 hosts 落地先后无关，故先挂 hosts 不会把出站绕回自己。
 if [ -f "$MODDIR/resolve.sh" ]; then
   . "$MODDIR/resolve.sh"
   ( sh "$MODDIR/resolve.sh" sync boot ) >> "$LOG" 2>&1 &

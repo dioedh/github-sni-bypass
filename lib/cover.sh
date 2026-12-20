@@ -92,11 +92,11 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   # 位置每插一条都要重算，否则新规则会把自己顶到放行规则前面。
   _crs_n=0
   for _c in $_crs_exp; do
-    iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -d "$_c" --dport 443 \
+    iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$_c" --dport 443 \
       -j REDIRECT --to-ports "$_crs_port" 2>/dev/null && continue
     _p=$(redir_anchor 2>/dev/null); case "$_p" in ''|*[!0-9]*) _p=0 ;; esac
     [ "$_p" = "0" ] && break
-    iptables -t nat -I OUTPUT "$_p" -p tcp -m owner ! --uid-owner 0 -d "$_c" --dport 443 \
+    iptables -t nat -I OUTPUT "$_p" -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$_c" --dport 443 \
       -j REDIRECT --to-ports "$_crs_port" 2>/dev/null && _crs_n=$((_crs_n + 1))
   done
   # 清失效，两条判据分开做，都不依赖 sed 的可选分组（toybox sed 对 `\(...\)\?`
@@ -104,7 +104,7 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   #   A. 端口迁移：指向旧接管端口的接管条，直接删（dyn 自管、uid 规则是 ghrp 出站，都不碰）
   iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
     | grep -v -- '--comment ghsni-dyn' \
-    | grep -v -- "--uid-owner ${GHRP_UID:-2000}" \
+    | grep -v -- "-m owner --uid-owner ${GHRP_UID:-2000}" \
     | grep -v -- "--to-ports $_crs_port" \
     | while read -r _pl; do
         set -- $_pl; shift
@@ -113,7 +113,7 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   #   B. 目标已不在覆盖内（历史残留 /32、被移出覆盖的段）。dst 用 awk 取，取不到就跳过。
   iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
     | grep -v -- '--comment ghsni-dyn' \
-    | grep -v -- "--uid-owner ${GHRP_UID:-2000}" \
+    | grep -v -- "-m owner --uid-owner ${GHRP_UID:-2000}" \
     | while read -r _ol; do
         _od=$(printf '%s\n' "$_ol" | awk '{ for (i = 1; i <= NF; i++) if ($i == "-d") print $(i + 1) }')
         [ -n "$_od" ] || continue
