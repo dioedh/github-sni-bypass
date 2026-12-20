@@ -194,10 +194,9 @@ var (
 	keyFile  string
 	frontMap = map[string]string{}
 	// mirrorMap 是下载域 → 镜像站（如 objects.githubusercontent.com=gh-proxy.com）：
-	// 命中域的请求由本进程回一条 302，Location 是「https://镜像站/https://域/path」，
-	// 文件由镜像站直传客户端、数据面不经本进程（实现在 mirror.go 的 serveMirror）。
-	// 镜像站失效时由 root 侧哨兵探活并写状态文件，本进程读到 off 就改回直连官方边缘
-	// （mirror.go 的 mirrorUsable/watchMirrorState）。
+	// 命中域的请求由本进程代取：向「https://镜像站/https://域/path」取字节并原样回传，
+	// 客户端全程只面对 GitHub 原域（实现在 mirror.go 的 serveMirror）。
+	// 这两个下载域在本网络直连边缘不可用（Fastly 家族），镜像站是唯一可用上游。
 	mirrorMap = map[string]string{}
 	socksAdr string
 	upALPN   = []string{"h2", "http/1.1"}
@@ -297,8 +296,7 @@ func main() {
 	uidFlag := flag.Int("uid", 0, "降权到该 uid（root 拉起时生效；0 表示不降权，Windows 版语义保留）")
 	pass := flag.Bool("pass", true, "未知 SNI 直通：不在许可后缀的域名原样转发")
 	ffront := flag.String("front", "", "SNI 前置：域名=替身SNI，逗号分隔")
-	fmirror := flag.String("mirror", "", "下载域镜像：域=镜像站，逗号分隔（该域请求回 302 到 镜像站/https://域/path）")
-	mirrorState := flag.String("mirrorstate", "", "镜像站健康状态文件（内容含 off 时下载域改回直连官方边缘）；留空则不做降级")
+	fmirror := flag.String("mirror", "", "下载域镜像：域=镜像站，逗号分隔（该域请求改写为 镜像站/https://域/path，由镜像站代取）")
 	fsocks := flag.String("socks", "", "出站走本地 SOCKS5（如 ciadpi 127.0.0.1:1081）")
 	fdirect := flag.String("direct", "", "直连域名（后缀匹配）：这些域先直连，失败再走 SOCKS")
 	edgeFail := flag.String("edgefail", "", "坏边缘表的落盘文件（留空则只在内存；降权进程写不进 /data/adb，故落在 /data/local/tmp）")
@@ -468,12 +466,6 @@ func main() {
 	// 快照热重载：哨兵重写 -hintfile 后这里 20s 内原地换池，不 kill 进程、不断在途连接。
 	if p.hintPath != "" {
 		go p.watchHint(p.hintPath, 20*time.Second)
-	}
-	// 镜像站降级：哨兵（root，有网）探活后写状态文件，这里 20s 内按内容切换
-	// 「前缀转发」与「直连官方边缘」，同样不重启进程、不断在途连接。
-	if *mirrorState != "" {
-		log.Printf("镜像站降级已启用：状态文件 %s（内容含 off 即改直连）", *mirrorState)
-		go watchMirrorState(*mirrorState, 20*time.Second)
 	}
 	srv := &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("ghrp 启动：监听 %s + %s（双栈），允许后缀 %v，CA 到期 %s", *addr, ln6.Addr(), p.allowed, p.caCert.NotAfter.Format("2006-01-02"))
@@ -1913,10 +1905,10 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 有体请求（POST 等）无法安全重放，原样返回首跳结果，不能重复提交。
 	replayable := r.Body == nil || r.ContentLength == 0
 	host := hostOnly(r.Host)
-	// 下载域前缀转发（实现在 mirror.go）：回 302 让客户端去镜像站取，数据面不经本进程。
-	// 镜像站被 root 侧哨兵判死后 mirrorUsable() 为假，这里不接管，落回下方正常转发
-	// ＝直连官方边缘，这就是「镜像站失效自动降级」的落点。
-	if m := mirrorFor(host); m != "" && mirrorUsable() {
+	if m := mirrorFor(host); m != "" {
+		// 下载域经镜像代取（实现在 mirror.go）：客户端只面对原域，字节由本进程从镜像站取回后
+		// 原样回传。不做 302，是因为跳转把结果押在「客户端跟随跨域跳转 + 客户端自己能解析镜像
+		// 域名」两件事上，任何一环不成立，用户看到的就是「点了没反应、也没加速」。
 		serveMirror(w, r, host, m)
 		return
 	}
