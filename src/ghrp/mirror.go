@@ -96,24 +96,30 @@ var headerPass = []string{
 // serveMirror 代取镜像内容。返回 true 表示响应已写出（含错误页），调用方直接返回；
 // 返回 false 表示镜像这条路这次没成，调用方继续走原有直连竞速。
 func (p *proxy) serveMirror(w http.ResponseWriter, r *http.Request, host, station string, ips []string, out *http.Request) bool {
+	// 必须在副本上改写目标：out 是调用方的请求对象，就地改成镜像站以后，
+	// 一旦这里返回 false（镜像 404 / 取回失败），调用方拿着同一个 out 去直连回落，
+	// Host/SNI 已经是镜像站，却连的是原域的候选 IP——实测报
+	// `certificate is valid for *.githubusercontent.com, not gh-proxy.com`，
+	// 回落直连整条路作废，页面资源只能等重放超时（仓库页 20–30s）。
+	req := out.Clone(out.Context())
 	raw := r.URL.EscapedPath()
 	if raw == "" {
 		raw = "/"
 	}
 	// 镜像站的寻址形式是「站名 + /https://原域 + 原路径」，签名参数留在 query 里原样不动。
-	out.URL.Scheme = "https"
-	out.URL.Host = station
-	out.Host = station
-	out.URL.Path = "/https://" + host + r.URL.Path
+	req.URL.Scheme = "https"
+	req.URL.Host = station
+	req.Host = station
+	req.URL.Path = "/https://" + host + r.URL.Path
 	if raw != r.URL.Path {
-		out.URL.RawPath = "/https://" + host + raw
+		req.URL.RawPath = "/https://" + host + raw
 	} else {
-		out.URL.RawPath = ""
+		req.URL.RawPath = ""
 	}
 
 	tr := p.mirrorTransport(station, ips)
 	t0 := time.Now()
-	resp, err := tr.RoundTrip(out)
+	resp, err := tr.RoundTrip(req)
 	if err != nil {
 		log.Printf("镜像取回失败 host=%s station=%s: %v", host, station, err)
 		return false
@@ -128,12 +134,12 @@ func (p *proxy) serveMirror(w http.ResponseWriter, r *http.Request, host, statio
 		if loc == "" {
 			break
 		}
-		nu, perr := out.URL.Parse(loc)
+		nu, perr := req.URL.Parse(loc)
 		if perr != nil || !strings.EqualFold(nu.Host, station) {
 			log.Printf("镜像 3xx 指向站外，不跟（回落直连）host=%s loc=%q", host, loc)
 			return false
 		}
-		nr := out.Clone(out.Context())
+		nr := req.Clone(req.Context())
 		nr.URL = nu
 		nr.Host = nu.Host
 		resp, err = tr.RoundTrip(nr)
