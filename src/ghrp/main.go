@@ -549,15 +549,17 @@ func main() {
 		}
 		scanDoms = append(scanDoms, h)
 	}
-	// 扫描只在两个时刻发生，没有任何周期探测：
+	// 扫描有三个触发点，没有高频周期任务：
 	//   ① 启动时跑一次 scanAll —— 盘上有名单就整域跳过（scanFresh），
 	//      所以它等价于「只有第一次装模块才全量扫」；
 	//   ② 请求侧实测 —— dialUpstreamRace 每建连都真握手计时，已知好 IP 偏慢或
-	//      超时就 dropPref 并在后台 kickScan 重测该域（对应「操作 GitHub 时瞬时探测」）。
+	//      超时就 dropPref 并在后台 kickScan 重测该域（对应「操作 GitHub 时瞬时探测」）；
+	//   ③ 每 scanProbeEvery(1h) 一次体检 —— 只验每域当前在用的第 1 组 4 条。
 	// 删掉 1min 结果复扫和 2h 全量循环的原因：单条探测要付完整 TLS 握手、证书链
 	// 4–6KB，一组 140 条约 0.84MB；1 分钟一组就是 50MB/小时，纯后台把移动流量吃光。
-	// 名单保鲜改为「用到才验」：没被访问的域不需要新鲜度，被访问时自然会被验。
+	// ③ 的代价是 14 域 × 4 条约 336KB/小时 ≈ 8MB/天，用作「长期不访问的域」的兜底。
 	go p.scanAll(sctx, scanDoms)
+	go p.scanResultLoop(sctx)
 	// 快照热重载：哨兵重写 -hintfile 后这里 20s 内原地换池，不 kill 进程、不断在途连接。
 	if p.hintPath != "" {
 		go p.watchHint(p.hintPath, 20*time.Second)

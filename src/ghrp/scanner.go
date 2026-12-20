@@ -47,10 +47,16 @@ const (
 	// scanGroupSize 是分组粒度：一组 4 条并发握手，全败才换下一组。
 	// 组内并发、组间串行，这是「不一次全打」与「有备份可换」的折中。
 	scanGroupSize    = 4
+	// scanProbeEvery 是体检周期：每域只验当前生效的第 1 组（scanGroupSize 条），一小时一次。
+	// 它不是「刷新全部数据」，而是兜住「某域长期没人访问、名单悄悄全坏」这个空窗：
+	// 没有它，那类域第一次打开会先撞一次超时再补扫，用户感知就是「卡一下」。
+	// 代价 14 域 × 4 条 × 约 6KB ≈ 336KB/小时 ≈ 8MB/天，
+	// 比原来「每分钟一组」的 50MB/小时低 150 倍，也远低于「全量 16 条」的 0.84MB/次。
+	scanProbeEvery   = 1 * time.Hour
 	scanCandPerHost  = 16               // 每域每轮最多试 16 条候选（v6 单点在前，够覆盖活位，又不把后台拖成十几分钟）
 	// scanStateTTL 是落盘扫描结果的有效期。重启不等于换网，名单必须直接复用；
 	// 只有超过这个时长的旧结论才扔掉重扫。24 小时足够跨过任何一次手机重启，
-	// 且 scanResults 每分钟都会复扫已可用集合，实测数据会不断刷新这个时间戳。
+	// 且 scanResults（1 小时体检）会持续刷新正在生效的那组的时间戳。
 	scanStateTTL = 24 * time.Hour
 )
 
@@ -87,7 +93,7 @@ func scanKey(domain, ip string) string { return domain + "|" + ip }
 // 只有盘上没有文件（第一次装模块）才是真的冷启动。
 //
 // 不按时间丢弃：候选面永远来自权威段（meta）+ hint + 系统 DNS，这是「有哪些 IP」；
-// 名单只回答「哪个快」。关机很久后旧 IP 变慢或不可达，启动复测与 rankEdges 的
+// 名单只回答「哪个快」。关机很久后旧 IP 变慢或不可达，请求侧竞速与 rankEdges 的
 // 下沉会把它挤到候选末尾，不会卡住请求；反过来按时间把名单扔一次，换到的
 // 只是一次几十秒全量扫描，净亏。真正该只看时间的只有一件事——别让 done 陈旧，
 // 所以这里把各域的最近扫完时刻记为「刚接受」，由持续复扫不断刷新。
@@ -118,11 +124,11 @@ func (p *proxy) loadScanState() {
 		n++
 	}
 	// 各域一律记为「刚接受」：名单已经读进来了，就不该在第一轮 scanAll 里再被扫一遍。
-	// 之后的 scanResults 每分钟会带着新实测结果刷新这个时刻。
+	// 之后的 scanResults（1 小时体检）会带着新实测结果刷新这个时刻。
 	for d := range p.scan.last {
 		p.scan.done[d] = now
 	}
-	log.Printf("[scan] 载入上一轮扫描结果 %d 条 / %d 域（耗时将在启动复测中按当前链路刷新）", n, len(p.scan.done))
+	log.Printf("[scan] 载入上一轮扫描结果 %d 条 / %d 域（耗时将在使用时按当前链路实测刷新）", n, len(p.scan.done))
 }
 
 // saveScanState 把当前「实测通过」的 (域,IP) 连同耗时与最近扫完时刻整体落盘。
@@ -169,6 +175,33 @@ func (p *proxy) scanFresh(host string) bool {
 		return false
 	}
 	return len(p.scan.last[host]) > 0
+}
+
+// topPerDomain 按域取「实测耗时最短的 n 条」，即该域当前生效的第 1 组。
+// 体检只用它：只验正在被用的那一组，不碰备份组。
+func (s *scanIndex) topPerDomain(n int) []*scanCtx {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	byDom := map[string][]*scanCtx{}
+	for _, c := range s.set {
+		if !c.avail {
+			continue
+		}
+		byDom[c.domain] = append(byDom[c.domain], c)
+	}
+	var out []*scanCtx
+	for _, list := range byDom {
+		for i := 1; i < len(list); i++ {
+			for j := i; j > 0 && list[j].elaps < list[j-1].elaps; j-- {
+				list[j], list[j-1] = list[j-1], list[j]
+			}
+		}
+		if len(list) > n {
+			list = list[:n]
+		}
+		out = append(out, list...)
+	}
+	return out
 }
 
 // addOrUpdate 对应 GithubContextCollection.AddOrUpdate：已有条目只更新耗时与可用性。
@@ -495,13 +528,71 @@ func readStatusAndServer(r io.Reader) (int, string, string) {
 	return code, server, ""
 }
 
-// ---------- 扫描没有周期任务 ----------
+// ---------- 扫描有三个触发点，没有高频周期任务 ----------
 // 与 FastGithub 的差别就在这一节：那边是 GithubFullScanHostedService(2h) +
-// GithubResultScanHostedService(1min) 两条常驻循环；这边只有两个触发点——
+// GithubResultScanHostedService(1min) 两条常驻循环。这边是——
 //   ① 启动时一次 scanAll（盘上有名单即整域跳过，等价于「只有第一次装模块才全量扫」）；
-//   ② 请求侧即时探测（dialUpstreamRace 发现已知好 IP 偏慢/超时时调 kickScan）。
-// 删掉周期复扫是因为一组 140 条要付完整 TLS 握手（证书链 4–6KB），约 0.84MB；
-// 1 分钟一组即 50MB/小时，纯后台就能把移动流量吃光，而没被访问的域本不需要新鲜度。
+//   ② 请求侧即时探测（dialUpstreamRace 发现已知好 IP 偏慢/超时时调 kickScan）；
+//   ③ 每 scanProbeEvery(1h) 一次体检（scanResults），只验每域当前生效的第 1 组。
+// ③ 存在的唯一理由是兜住「某域长期没人访问、名单悄悄全坏」这个瞬时探测覆盖不到的空窗。
+// 为什么不是「全量复扫」：全量是每域 16 条、一次 0.84MB；只验第 1 组是每域 4 条、
+// 0.336MB 每小时。备份组不体检，其时效由「第 1 组出现坏点即 kickScan 整域重扫」保证。
+
+// scanResultLoop 是体检线：每 scanProbeEvery 对每域当前生效的第 1 组复测一次。
+// 它不追求「数据全新鲜」，只追求「正在被用的那几条不会悄悄死掉」。
+func (p *proxy) scanResultLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(scanProbeEvery):
+		}
+		p.scanResults(ctx)
+	}
+}
+
+// scanResults 体检一轮：每域只测「实测耗时最短的 scanGroupSize 条」。
+// 任一条失败即判该域出现坏点，交给 kickScan 把整域候选面重扫——
+// 备份组本身不体检，它们的新鲜度靠这条路补，而不是每次把 16 条全测一遍。
+func (p *proxy) scanResults(ctx context.Context) {
+	list := p.scan.topPerDomain(scanGroupSize)
+	if len(list) == 0 {
+		return
+	}
+	sem := make(chan struct{}, scanPara)
+	var wg sync.WaitGroup
+	var fmu sync.Mutex
+	failed := map[string]bool{}
+	for _, c := range list {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(c *scanCtx) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			n, ok := p.scanOne(ctx, c.domain, c.ip)
+			if !ok || !n.avail {
+				if ok {
+					// 端口通但 TLS/首响应不合格：这是明确的坏点，记成不可用。
+					p.scan.addOrUpdate(n)
+				}
+				fmu.Lock()
+				failed[c.domain] = true
+				fmu.Unlock()
+				return
+			}
+			p.scan.addOrUpdate(n)
+			// 体检成功同样是一次「该域结论刚被刷新」，必须刷 done：
+			// 不刷的话 scanFresh 会在 scanStateTTL 之后变 false，scanAll 又把整域重扫。
+			p.scan.markDone(n.domain)
+		}(c)
+	}
+	wg.Wait()
+	for h := range failed {
+		p.kickScan(h)
+	}
+	p.saveScanState()
+	log.Printf("[scan] 体检完成：%d 条（每域第 1 组），发现坏点 %d 域已触发重扫", len(list), len(failed))
+}
 
 func (p *proxy) scanAll(ctx context.Context, hosts []string) {
 	// 每个域自成一组：**该域扫完就 markDone**，不等其余域全部扫完。
