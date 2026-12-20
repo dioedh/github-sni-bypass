@@ -134,6 +134,9 @@ if (-not (Test-Path -LiteralPath $propPath)) {
         # 除最高位外每段只允许一位数字（超 9 向高位进），这是硬规则。
         # 最高位例外：9.9.9 进位后是 10.0.0，硬卡一位会把正常递增判成违规。
         $verText = $prop['version'] -replace '^v', ''
+        # 封版名：允许「<数字> 系最终版」这种不带点分的语义化写法（模块生命周期结束时用）。
+        # 剥离展示文字后仍按数字分段校验，不允许借它绕过数字规则。
+        if ($verText -match '^\d+\s*系最终版$') { $verText = ($verText -split '\s+')[0] }
         $segs = $verText -split '\.'
         $bad = @()
         if ($segs.Count -gt 0 -and $segs[0] -notmatch '^\d+$') { $bad += $segs[0] }
