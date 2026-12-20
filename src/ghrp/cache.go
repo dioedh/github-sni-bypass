@@ -267,6 +267,13 @@ func (p *proxy) cachePut(host string, r *http.Request, status int, hdr http.Head
 	if !ok {
 		return
 	}
+	// 指纹资源的语义就是「内容变了文件名就换」，所以它本地永远有效——不管上游
+	// 给的 max-age 多短。现场（2026-12-21 00:16）react-8fde0d8abb63d2b8.js 上游
+	// 只给 max-age=60，照抄的结果是每分钟过期、每分钟回源，缓存等于没做。
+	// no-store/private 的排除仍在上面的 cacheRespOK 里生效，不会被这条绕开。
+	if isFingerprinted(r.URL.Path) {
+		ttl = cacheTTLMax
+	}
 	h2 := http.Header{}
 	for _, k := range cachePassHeader {
 		if v := hdr.Get(k); v != "" {
