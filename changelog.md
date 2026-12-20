@@ -1,3 +1,11 @@
+## v5.8.6 (347)：客户端取消被记成「上游全死」，一次刷新就清空候选面
+
+- **现象**：页面并发加载时日志成片 `上游失败 /assets/issue-viewer-references-…: context canceled`，紧跟着 `上游 github.githubassets.com 全部候选失败（8 个），已丢弃解析缓存`；同一时刻单发 `curl https://github.com/` 却是 200 / 0.17s，站点偶发整域 502、越刷越慢。
+- **证据**：`raceUpstream` 已按 `ctx.Err() == nil` 保护坏边缘表，但 `dialUpstream` 尾部没有；`19:08:35 github.com 全部候选失败（24 个）`、`19:09:23 gist.github.com 全部候选失败（24 个）` 都夹在 `context canceled` 之间，而 24 条候选里存在刚验活的边缘。
+- **根因**：`dialUpstream` 把「浏览器自己取消请求」和「该域上游候选全部真的死掉」当成同一件事：取消也执行 `forget(host)` 丢解析缓存、`kickScan(host)` 唤醒后台补扫，并打印「全部候选失败」。于是一次刷新就把该域候选面清空重来、触发一轮补扫，页面并发越高抖动越明显。
+- **修法**：`dialUpstream` 尾部先判 `ctx.Err() != nil`，客户端已取消时直接返回，保留解析缓存与坏边缘表，不补扫、不打「全部候选失败」；顺带删掉快速通道处重复粘贴的一整段注释。
+- **验证**：`go vet`（linux/arm64）exit 0；`tools\check.ps1` 0 失败 0 警告；`bin\ghrp` 重编 `2c88b288…`（与源码一一对应）。
+- **影响面**：只改失败记账与缓存删除，不动选路、拨号与转发路径。
 ## v5.8.6 (347)：编译产物带脏标记，无法证明包内二进制等于源码
 
 - **现象**：出包前核对 `go version -m bin\ghrp`，输出 `vcs.revision=05626377`、`vcs.modified=true`；按真实口径（linux/arm64、CGO_ENABLED=0、-trimpath）重编，字节不同但大小一致（7,274,656）。

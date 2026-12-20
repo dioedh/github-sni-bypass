@@ -1404,11 +1404,6 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 	// 就同时要几十×4 个拨号令牌，全部挤在 dialSem 上排队，就绪被拖到 8 秒
 	// （现场 raw 就绪=7.957s）。稳态下这一条已知好 IP 就够用，只有它拨不通
 	// （该域上已被判死或真挂了）才回落到竞速重选，把「正常浏览」和「重新选路」拆开。
-	// 快速通道：该域上次已握手成功的那条 IP，直接单条拨号，不竞速。
-	// 根因（v5.2.6）：旧实现每个新连接都拉 raceN×raceWaves 竞速，浏览器一页几十连接
-	// 就同时要几十×4 个拨号令牌，全部挤在 dialSem 上排队，就绪被拖到 8 秒
-	// （现场 raw 就绪=7.957s）。稳态下这一条已知好 IP 就够用，只有它拨不通
-	// （该域上已被判死或真挂了）才回落到竞速重选，把「正常浏览」和「重新选路」拆开。
 	//
 	// 但它只是「预试」，不给裁决权（v5.8.x）：旧实现用父 ctx 全量拨号，旧 IP 一死
 	// 就要吃满拨号超时才回落，首包被拖到 8~10s，用户看到的就是「点下载没反应」。
@@ -1517,6 +1512,17 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 		p.noteVerified(host, ip)
 		p.setPref(host, ip)
 		return tc, ip, nil
+	}
+	if ctx.Err() != nil {
+		// 客户端已经走了（浏览器刷新/关标签/切页），这一波失败说明不了上游好坏：
+		// 既不许丢解析缓存，也不许唤醒后台补扫。旧实现不区分这两件事，取消一次就把
+		// 该域候选面清空重来，页面并发时越刷越慢——现场日志成片 `上游失败 /: context canceled`
+		// 紧跟 `上游 <域> 全部候选失败（N 个），已丢弃解析缓存`（2026-12-20 19:08）。
+		// 坏边缘表那边同理，已由 raceUpstream 用 ctx.Err() 守住。
+		if lastErr == nil {
+			lastErr = ctx.Err()
+		}
+		return nil, "", lastErr
 	}
 	if lastErr == nil {
 		lastErr = errors.New("上游无可用 IP")
