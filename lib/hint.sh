@@ -847,6 +847,36 @@ hint_fast() {
           fi
           ;;
       esac
+      # 兜底行：镜像域必须同时保留一条直连候选。旧写法这类域整行只有 mirror:，
+      # 镜像站一抖（404 / 取回失败）回落直连时 pool 里一个 IP 都没有，dialUpstream
+      # 直接报「暂无可用边缘」并回 502，只能等后台补扫——而扫描线按设计又排除了
+      # 镜像域，等于永远等不到（现场 23:13:43 / 23:15:09 / 23:22:08 三次
+      # githubassets 502，每次都要用户刷新）。这里补一行同一份系统 DNS 的解析结果：
+      # parseHint 按 IP 收走，parseMirrorHint 只认 mirror: 行，两条互不覆盖。
+      _hf_a=$(hint_sysdns "$_hf_x" A 2>/dev/null)
+      _hf_v6=$(hint_sysdns "$_hf_x" AAAA 2>/dev/null)
+      _hf_ipline=
+      _hf_fn=0
+      _hf_fcap=${HINT_POOL_MAX:-10}
+      for _hf_ip in $_hf_v6 $_hf_a; do
+        gh_ip_ok "$_hf_ip" || continue
+        _hf_fn=$((_hf_fn + 1))
+        [ "$_hf_fn" -le "$_hf_fcap" ] || break
+        _hf_ipline="$_hf_ipline$_hf_ip;"
+      done
+      # 解析不到就沿用旧池里该域的 IP 行（镜像行除外），与下面主路径同一口径：
+      # 保住已有覆盖，不拿这一刻的解析结果裁定谁配待在池里。
+      if [ -z "$_hf_ipline" ]; then
+        _hf_ipline=$(awk -v d="$_hf_x" '$1 == d { sub(/^[^ ]* /, ""); print; exit }' "${STATE_DIR:-/data/adb/github-sni-bypass}/hint-all" 2>/dev/null | tr ';' '\n' | grep -v '^mirror:' | grep -v '^$' | head -n "$_hf_fcap" | tr '\n' ';')
+      fi
+      if [ -n "$_hf_ipline" ]; then
+        _hf_line="$_hf_x $_hf_ipline"
+        if [ -z "$_hf_out" ]; then
+          _hf_out=$_hf_line
+        else
+          _hf_out=$(printf '%s\n%s' "$_hf_out" "$_hf_line")
+        fi
+      fi
       continue
     fi
     _hf_a=$(hint_sysdns "$_hf_x" A 2>/dev/null)
