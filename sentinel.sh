@@ -211,40 +211,6 @@ _hg_mark_bad() {
   fi
 }
 
-# 落地守护：受管域是否真的被 hosts 指到本机，直接量挂载点本身，不靠探针、不靠上游通不通。
-# 判据只有一条：标记块内反代行数 ≥ 受管域 ×2，且 bind 源就是 rs-hosts（inode 相同）。
-# 为什么必须独立于上游巡检：巡检探针带 --resolve 钉回 127.0.0.1，hosts 没接管它照样全通，
-# 拿「探针不通」当触发条件等于永不触发（2026-12-17 实测：02:30 落地失败后 hosts 停在系统基线
-# 8 小时，36 个域全走系统 DNS + ciadpi 直连，验收第 12 段还判 OK，因为系统基线自带 1 行 localhost）。
-# 失败不放弃：每 ST_HOSTS_EVERY 秒重试，直到真正落地；落地后判据成立即静默。
-hosts_guard() {
-  [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
-  if ! type rs_count_emit >/dev/null 2>&1; then
-    if [ -f "$MODDIR/resolve.sh" ]; then . "$MODDIR/resolve.sh"; else return 0; fi
-  fi
-  _hg_n=0
-  for _hg_d in $(printf '%s' "${GHRP_DOMAINS:-}" | tr ',' '\n' | awk 'NF'); do
-    rs_skip_host "$_hg_d" || _hg_n=$((_hg_n + 1))
-  done
-  _hg_need=$(( _hg_n * 2 ))
-  [ "$_hg_need" -gt 0 ] || return 0
-  _hg_now=$(date +%s)
-  [ "$_hg_now" -lt "${HG_HOSTS_NEXT:-0}" ] 2>/dev/null && return 0
-  HG_HOSTS_NEXT=$((_hg_now + ${ST_HOSTS_EVERY:-60}))
-  _hg_got=$(rs_count_emit /system/etc/hosts 2>/dev/null)
-  case "$_hg_got" in ''|*[!0-9]*) _hg_got=0 ;; esac
-  if [ "$_hg_got" -ge "$_hg_need" ] && rs_mounted; then return 0; fi
-  log "落地守护：hosts 只接管 $_hg_got/$_hg_need 行，重跑解析落地（ghrp=$(pidof ghrp 2>/dev/null | awk '{print $1}')）"
-  sh "$MODDIR/resolve.sh" sync >> "$LOG" 2>&1
-  _hg_got2=$(rs_count_emit /system/etc/hosts 2>/dev/null)
-  case "$_hg_got2" in ''|*[!0-9]*) _hg_got2=0 ;; esac
-  if [ "$_hg_got2" -ge "$_hg_need" ]; then
-    log "落地守护：已恢复 $_hg_got2 行（受管域 $((_hg_need / 2)) 个 × 双栈）"
-  else
-    log "ERROR 落地守护：重跑后仍只有 $_hg_got2 行（应为 $_hg_need），下一轮再试"
-  fi
-}
-
 ghrp_health_guard() {
   [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
   # ghrp 不在时这里不负责拉起：进程缺失由 revive_guard 统一判（v5.8.6 起它把 ghrp 纳入判据），
@@ -301,7 +267,7 @@ ghrp_health_guard() {
     fi
     # 落地状态不在这里判：本函数的探针带 --resolve 钉回 127.0.0.1，hosts 没接管时它照样全通，
     # 用「探针不通」当落地嫌疑的触发条件，就永远等不到触发（2026-12-17 实测：空窗 8 小时无人重落）。
-    # 落地校验统一由 hosts_guard() 每 ST_HOSTS_EVERY 秒直接量 hosts 自己。
+    # 落地状态不在这里判；本函数自己直接量挂载点。
   else
     [ "$hg_streak" -gt 0 ] && log "上游巡检：控制面全部可用，失败计数清零"
     pr_set ghrp_bad_streak 0
@@ -333,12 +299,47 @@ ghrp_health_guard() {
   [ "$hg_rc" != "0" ] && log "ERROR ghrp 快照重载后仍未就绪（rc=$hg_rc），下一轮再试"
 }
 
+# 落地守护：受管域是否真的被 hosts 指到本机，直接量挂载点本身，不靠探针、不靠上游通不通。
+# 判据只有一条：标记块内反代行数 ≥ 受管域 ×2，且 bind 源就是 rs-hosts（inode 相同）。
+# 为什么必须独立于上游巡检：巡检探针带 --resolve 钉回 127.0.0.1，hosts 没接管它照样全通，
+# 拿「探针不通」当触发条件等于永不触发（2026-12-17 实测：02:30 落地失败后 hosts 停在系统基线
+# 8 小时，36 个域全走系统 DNS + ciadpi 直连，验收第 12 段还判 OK，因为系统基线自带 1 行 localhost）。
+# 失败不放弃：每 ST_HOSTS_EVERY 秒重试，直到真正落地；落地后判据成立即静默。
+hosts_guard() {
+  [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
+  if ! type rs_count_emit >/dev/null 2>&1; then
+    if [ -f "$MODDIR/resolve.sh" ]; then . "$MODDIR/resolve.sh"; else return 0; fi
+  fi
+  _hg_n=0
+  for _hg_d in $(printf '%s' "${GHRP_DOMAINS:-}" | tr ',' '\n' | awk 'NF'); do
+    rs_skip_host "$_hg_d" || _hg_n=$((_hg_n + 1))
+  done
+  _hg_need=$(( _hg_n * 2 ))
+  [ "$_hg_need" -gt 0 ] || return 0
+  _hg_now=$(date +%s)
+  [ "$_hg_now" -lt "${HG_HOSTS_NEXT:-0}" ] 2>/dev/null && return 0
+  HG_HOSTS_NEXT=$((_hg_now + ${ST_HOSTS_EVERY:-60}))
+  _hg_got=$(rs_count_emit /system/etc/hosts 2>/dev/null)
+  case "$_hg_got" in ''|*[!0-9]*) _hg_got=0 ;; esac
+  if [ "$_hg_got" -ge "$_hg_need" ] && rs_mounted; then return 0; fi
+  log "落地守护：hosts 只接管 $_hg_got/$_hg_need 行，重跑解析落地（ghrp=$(pidof ghrp 2>/dev/null | awk '{print $1}')）"
+  sh "$MODDIR/resolve.sh" sync >> "$LOG" 2>&1
+  _hg_got2=$(rs_count_emit /system/etc/hosts 2>/dev/null)
+  case "$_hg_got2" in ''|*[!0-9]*) _hg_got2=0 ;; esac
+  if [ "$_hg_got2" -ge "$_hg_need" ]; then
+    log "落地守护：已恢复 $_hg_got2 行（受管域 $((_hg_need / 2)) 个 × 双栈）"
+  else
+    log "ERROR 落地守护：重跑后仍只有 $_hg_got2 行（应为 $_hg_need），下一轮再试"
+  fi
+}
+
 # 候选池周期全量刷新（ST_HINT_EVERY 秒，默认 7200）。
-# 为什么需要它：池子的主路径是「当轮实测、按耗时取最快 N 条」，但重建时机过去只有
-# 「ghrp 连续陈旧」这一个被动触发点，长期不重建就一直沿用旧快照——地址劣化后要等用户
-# 撞上 502 才会被发现。这里补的是「什么时候重测」，判据仍只来自当轮实测：
-# 不记录历史地址、不优先任何上轮结果，只有「本轮谁最快谁进池」。
-# 后台执行：单次全量实测要数分钟，跟哨兵巡检串行会把整轮巡检一起堵住。
+# 为什么必须留着：池子的主路径是「当轮实测、按耗时取最快 N 条」，但它过去只有两个触发点——
+# ①某域整片不通（单域即时补位，分钟级）②单条 IP 坏（坏边缘表 + 现场补扫）。
+# 这两种都只在「已经出错」时才动。剩下一种没人管：域名全通、但整条路径在慢慢变差
+# （地址劣化、绕远）。它不报错、不 502，只让主页与子页越开越慢——正是验收第②③条。
+# 所以这里保留周期全量重测：按轮实测、不记历史、不优先上轮结果，谁本轮最快谁进池。
+# 后台执行：单次全量实测要数分钟，跟巡检串行会把整轮巡检堵住。
 hint_periodic_guard() {
   [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
   _hpg_every=${ST_HINT_EVERY:-7200}
@@ -391,11 +392,11 @@ tick() {
   if [ "${GHRP_ENABLE:-0}" = "1" ] && type hosts_guard >/dev/null 2>&1; then
     hosts_guard
   fi
-  # 反代上游快照巡检（v4.8.4）：连续陈旧则重建池并热重启 ghrp，只动 ghrp 不重拉主路径
+  # 反代上游快照巡检（v4.8.4）：连续陈旧则重建池并热重载 ghrp，只动 ghrp 不重拉主路径
   if [ "${GHRP_ENABLE:-0}" = "1" ] && type ghrp_health_guard >/dev/null 2>&1; then
     ghrp_health_guard
   fi
-  # 候选池周期全量刷新：按 ST_HINT_EVERY 主动重测一遍全量候选，不依赖「撞上 502」才重建
+  # 候选池周期全量刷新：按 ST_HINT_EVERY 主动重测一遍全量候选，兜住「都通但在变慢」这种劣化
   if [ "${GHRP_ENABLE:-0}" = "1" ] && type hint_periodic_guard >/dev/null 2>&1; then
     hint_periodic_guard
   fi
@@ -532,39 +533,16 @@ while true; do
   fi
 
   if [ "$fails" -ge "$THRESHOLD" ]; then
-    # v1.4.7：先判断是不是代理自己卡死了。进程在、规则在，但转发不通时，
-    # 重拉一次 service.sh 才有用。
-    if [ "$restarted" = "0" ]; then
-      log "连续 $fails 次失败，先重拉代理（service.sh）"
-      # v1.5.0：被选主判据挡住（exit 3）说明另一个实例正在拉，这一轮不算「重拉完成」，
-      # 否则会把 restarted 置 1，下次直接跳过本次重拉
-      GHSNI_FAST=1 GHSNI_NO_SENTINEL=1 sh "$MODDIR/service.sh" >> "$LOG" 2>&1
-      rc=$?
-      if [ "$rc" = "3" ]; then
-        log "重拉被选主判据挡住（另一个 service.sh 正在跑），本轮保留失败计数"
-        pr_set cooldown_until $(( $(date +%s) + 30 ))
-        continue
-      fi
-      restarted=1
-      fails=0
-      # v3.0.6：固定睡 5s 改成等代理真就绪（进程在 + 端口在听），最多 5s。
-      # 没有 netstat 的机型退化为只判进程，仍然最多等 5s，不比旧行为差。
-      _i=0
-      while [ $_i -lt 25 ]; do
-        if [ -n "$(pidof ciadpi)" ]; then
-          command -v netstat >/dev/null 2>&1 || break
-          netstat -tln 2>/dev/null | grep -q ":$(( ${CIPORT:-1081} )) " && break
-        fi
-        sleep 0.2; _i=$((_i+1))
-      done
-      pr_set cooldown_until $(( $(date +%s) + 30 ))
-      continue
-    fi
-    log "重拉代理后仍连续 $fails 次失败，进冷却等待下一轮（切法轮换由限速特征触发）"
+    # v1.4.7→v5.9.6：这里原先会「连续失败达到阈值就重拉一次 service.sh」。
+    # 已删：那是第三条静默自愈路径，代理转发卡死时它会自己重启，前台只表现为
+    # 「卡一下又好了」，而卡死这件事在日志里只剩一行「重拉代理」，看不出当时现场。
+    # 现在只记录事实：连续失败次数、当时的 http code 与速率都留在日志里，
+    # 进程/规则是否还在由人（或下一次人工 service.sh）判断。
+    log "连续 $fails 次探测失败（http=$code rate=${rate}KB/s），仅记录不自动重启：如确属卡死请手工 sh service.sh"
     restarted=0
-    pr_set cooldown_until 0
     pr_set cd_step 0
     fails=0
+    pr_set cooldown_until $(( $(date +%s) + 120 ))
   else
     # v1.3.7：未到阈值才做退避（30s / 60s），避免失败后立刻又打一轮把自己锁更久
     cd=$((30 * fails))
