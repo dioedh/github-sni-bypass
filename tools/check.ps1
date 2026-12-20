@@ -1681,7 +1681,37 @@ if ($crossHits.Count -gt 0) {
     Add-Result 'FAIL' ("碰到别的模块的数据目录（§31）：" + (($crossHits | Select-Object -First 6) -join '、') + "；一个模块只处理自己那一个域，别人的目录不读不写")
 } else {
     Add-Result 'OK' '没有跨模块写别人的数据目录：只碰自己的 /data/adb/<id>'
-}# 28) 输出
+}
+
+# 29) 五项终极验收（唯一判据）：判据文件与平台介绍必须同时在位，缺一即 FAIL
+$goalFile = Join-Path $Root '验收.md'
+$goalAnchors = @('服务与规则就位', '受管多域连通', '并发与泄漏', '缓存时效', '网络双向切换')
+if (-not (Test-Path -LiteralPath $goalFile)) {
+    Add-Result 'FAIL' '缺 验收.md：五项终极验收是本模块唯一判据，不能在源码里丢'
+} else {
+    $goalText = [IO.File]::ReadAllText($goalFile, [Text.Encoding]::UTF8)
+    $goalMissing = @($goalAnchors | Where-Object { $goalText -notmatch [regex]::Escape($_) })
+    if ($goalMissing.Count -gt 0) {
+        Add-Result 'FAIL' ('验收.md 缺项：' + ($goalMissing -join '、') + '；五项一条不许少')
+    } else {
+        Add-Result 'OK' '验收.md 五项齐全：规则就位 / 多域连通 / 并发泄漏 / 缓存时效 / 双向切换'
+    }
+}
+foreach ($goalIntro in @('README.txt', 'README.md')) {
+    $goalIp = Join-Path $Root $goalIntro
+    if (-not (Test-Path -LiteralPath $goalIp)) {
+        Add-Result 'FAIL' "缺 $goalIntro：介绍里必须写明五项终极验收"
+        continue
+    }
+    $goalIt = [IO.File]::ReadAllText($goalIp, [Text.Encoding]::UTF8)
+    if ($goalIt -match '五项终极验收') {
+        Add-Result 'OK' "$goalIntro 已写明五项终极验收"
+    } else {
+        Add-Result 'FAIL' "$goalIntro 没有『五项终极验收』章节：平台介绍上必须能直接看到这五条"
+    }
+}
+
+# 28) 输出
 $out | ForEach-Object { Write-Output $_ }
 Write-Output ("--- 检查结束: {0} 项失败, {1} 项警告 ---" -f $script:fail, $script:warn)
 if ($script:fail -gt 0) { exit 1 } else { exit 0 }
