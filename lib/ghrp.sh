@@ -54,6 +54,17 @@ ghrp_start() {
   if [ -z "$_gp_hint" ]; then
     _gp_hint=$(hint_fast 2>/dev/null)
     [ -n "$_gp_hint" ] && printf '%s\n' "$_gp_hint" > "${STATE_DIR:-/data/adb/github-sni-bypass}/hint-all" 2>/dev/null
+  else
+    # 旧快照里的镜像域可能只有「域 mirror:站;」一行，没有任何直连候选：镜像站一抖
+    # 回落直连就是空池，dialUpstream 报「暂无可用边缘」直接 502，而扫描线又排除了
+    # 镜像域（现场 23:13:43 / 23:15:09 / 23:22:08 三次 githubassets 502）。
+    # hint_get 有 TTL、未过期不会重建快照，所以这一步必须放在启动路径就地补。
+    _gp_patched=$(hint_mirror_direct_patch "$_gp_hint" 2>/dev/null)
+    if [ -n "$_gp_patched" ] && [ "$_gp_patched" != "$_gp_hint" ]; then
+      _gp_hint=$_gp_patched
+      printf '%s\n' "$_gp_hint" > "${STATE_DIR:-/data/adb/github-sni-bypass}/hint-all" 2>/dev/null
+      pb_logf ghrp "启动池补镜像域直连兜底（旧快照缺 IP 行）"
+    fi
   fi
   _gp_seed=$(cat "${STATE_DIR:-/data/adb/github-sni-bypass}/seed" 2>/dev/null)
   # 热重载文件的落点必须在降权进程读得到的 SELinux 标签下：

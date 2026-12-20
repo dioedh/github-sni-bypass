@@ -530,8 +530,32 @@ hint_build() {
     BEGIN { n = split(d, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
     want[$1]' > "$_hb_dir/mirror" 2>/dev/null
   for _hb_x in $_hb_doms; do
-    # 镜像域已由上面 fill 统一测过，这里只跳过 IP 路径。
-    hint_skip_mirror "$_hb_x" && continue
+    # 镜像域已由上面 fill 统一测过，IP 路径跳过；但必须同时写一行直连兜底候选：
+    # 镜像站一抖（404 / 取回失败），ghrp 回落直连时 pool 里该域一个 IP 都没有，
+    # 只能报「暂无可用边缘」并回 502，而扫描线按设计又排除了镜像域、补扫也救不回来
+    # （现场 23:13:43 / 23:15:09 / 23:22:08 三次 githubassets 502）。
+    # 这一行与 mirror: 行同文件、同 TTL、同热换；parseHint 收 IP，parseMirrorHint 只认 mirror:。
+    if hint_skip_mirror "$_hb_x"; then
+      _hb_m6=$(hint_sysdns "$_hb_x" AAAA 2>/dev/null)
+      _hb_m4=$(hint_sysdns "$_hb_x" A 2>/dev/null)
+      _hb_ml=
+      _hb_mn=0
+      for _hb_mip in $_hb_m6 $_hb_m4; do
+        gh_ip_ok "$_hb_mip" || continue
+        case ";$_hb_ml" in *";$_hb_mip;"*) continue ;; esac
+        _hb_mn=$((_hb_mn + 1))
+        [ "$_hb_mn" -le "${HINT_POOL_MAX:-10}" ] || break
+        _hb_ml="$_hb_ml$_hb_mip;"
+      done
+      if [ -n "$_hb_ml" ]; then
+        if [ -z "$_hb_out" ]; then
+          _hb_out="$_hb_x $_hb_ml"
+        else
+          _hb_out=$(printf '%s\n%s' "$_hb_out" "$_hb_x $_hb_ml")
+        fi
+      fi
+      continue
+    fi
     # 资产回源域取两源并集、且候选排序不抬高自有段（见 HINT_ASSET_EDGE_DOMAINS 注释）。
     _hb_ae=0
     for _hb_ad in ${HINT_ASSET_EDGE_DOMAINS:-}; do
@@ -927,6 +951,47 @@ hint_fast() {
     fi
   done
   printf '%s\n' "$_hf_out"
+}
+
+# hint_mirror_direct_patch ← 给池里缺直连候选的镜像域补一行系统 DNS 解析结果。
+#
+# 为什么必须在启动路径做（而不是等 hint_get 重建）：hint_get 有 TTL，未过期时直接
+# cat 旧快照返回；而旧快照里的镜像域只有「域 mirror:站;」这一行。镜像站一抖
+# （404 / 取回失败）回落直连时，pool 里该域一个 IP 都没有，dialUpstream 报
+# 「暂无可用边缘」并回 502，只能等用户刷新——而扫描线按设计排除了镜像域，
+# 补扫也不会扫它（现场 23:13:43 / 23:15:09 / 23:22:08 三次 githubassets 502）。
+#
+# 只对镜像域查系统 DNS（20 个域，不做 TLS 实测），毫秒到百毫秒级，不占启动窗口。
+# 已有直连行的域一律不动：不覆盖、不去重、不重排，旧快照原样保留。
+hint_mirror_direct_patch() {
+  _mp_in=$1
+  [ -n "$_mp_in" ] || return 0
+  _mp_f=${STATE_DIR:-/data/adb/github-sni-bypass}/.mp.$$
+  printf '%s\n' "$_mp_in" > "$_mp_f" 2>/dev/null || return 0
+  _mp_add=
+  for _mp_d in $(echo "${GHRP_DOMAINS:-}" | tr ',' ' '); do
+    hint_skip_mirror "$_mp_d" || continue
+    # 已有非 mirror 的 IP 行就跳过
+    _mp_has=$(awk -v d="$_mp_d" 'NF >= 2 && $1 == d && $2 !~ /^mirror:/ { print "y"; exit }' "$_mp_f" 2>/dev/null)
+    [ -n "$_mp_has" ] && continue
+    _mp_l=
+    _mp_n=0
+    for _mp_ip in $(hint_sysdns "$_mp_d" AAAA 2>/dev/null) $(hint_sysdns "$_mp_d" A 2>/dev/null); do
+      gh_ip_ok "$_mp_ip" || continue
+      case ";$_mp_l" in *";$_mp_ip;"*) continue ;; esac
+      _mp_n=$((_mp_n + 1))
+      [ "$_mp_n" -le "${HINT_POOL_MAX:-10}" ] || break
+      _mp_l="$_mp_l$_mp_ip;"
+    done
+    [ -n "$_mp_l" ] && _mp_add="$_mp_add$_mp_d $_mp_l
+"
+  done
+  rm -f "$_mp_f" 2>/dev/null
+  if [ -n "$_mp_add" ]; then
+    printf '%s\n%s' "$_mp_in" "$_mp_add"
+  else
+    printf '%s\n' "$_mp_in"
+  fi
 }
 
 # hint_mirror_fill → 对 RS_MIRROR 里的镜像域各探测一次，输出「域 mirror:站;」行。
