@@ -110,6 +110,20 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
         set -- $_pl; shift
         iptables -t nat -D "$@" 2>/dev/null
       done >/dev/null 2>&1
+  #   C. 规格迁移：覆盖内、指向当前接管端口、但缺 ghrp(2000) 排除的旧规则。
+  #      A 段只删「指向别的端口」的，端口没变时这批单排除规则永远留着，自环风险常在。
+  #      排掉 dyn（自带 comment + 双排除）、排掉 ghrp 出站分流条（1081），剩下的才删。
+  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
+    | grep -v -- '--comment ghsni-dyn' \
+    | grep -v -- "! --uid-owner ${GHRP_UID:-2000}" \
+    | grep -v -- "--to-ports 1081" \
+    | while read -r _cl; do
+        _cd=$(printf '%s\n' "$_cl" | awk '{ for (i = 1; i <= NF; i++) if ($i == "-d") print $(i + 1) }')
+        [ -n "$_cd" ] || continue
+        cover_within "$_cd" || continue
+        set -- $_cl; shift
+        iptables -t nat -D "$@" 2>/dev/null
+      done >/dev/null 2>&1
   #   B. 目标已不在覆盖内（历史残留 /32、被移出覆盖的段）。dst 用 awk 取，取不到就跳过。
   iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
     | grep -v -- '--comment ghsni-dyn' \
