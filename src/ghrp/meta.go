@@ -237,6 +237,55 @@ func ipStr(v uint32) string {
 		strconv.Itoa(int(v<<16>>24)) + "." + strconv.Itoa(int(v<<24>>24))
 }
 
+// loadMetaLocal 在监听之前只从本机副本装权威段。
+//
+// 根因（v5.9.6）：权威段是候选面的唯一来源，而 ensureMeta 一直是监听之后才以 goroutine 跑。
+// 443 一旦对外服务而 metaNets 还是空的，candidates() 归零 → 池子为空 → 每个请求
+// 7ms 秒回 502，直到后台网段到位为止，现场表现就是「开机几十秒内上不了 GitHub」。
+// 读本机副本是毫秒级、不需要网络、也不需要自己的反代，所以放在监听之前做；
+// 网络刷新仍然留在监听之后（受管域在 hosts 里指向本机，监听没起时回源必然失败）。
+func (p *proxy) loadMetaLocal() {
+	for _, c := range []struct{ path, name string }{
+		{metaSharedPath, "官方 shell 缓存"},
+		{metaCachePath, "落盘副本"},
+	} {
+		fi, serr := os.Stat(c.path)
+		if serr != nil {
+			continue
+		}
+		b, rerr := os.ReadFile(c.path)
+		if rerr != nil || len(b) == 0 {
+			continue
+		}
+		var m ghMeta
+		if jerr := json.Unmarshal(b, &m); jerr != nil {
+			log.Printf("[meta] 本机副本解析失败（%s）：%v", c.path, jerr)
+			continue
+		}
+		load := parseMeta(&m)
+		if len(load.rawNets) == 0 && len(load.exact6) == 0 {
+			log.Printf("[meta] 本机副本网段为空（%s），跳过", c.path)
+			continue
+		}
+		p.metaMu.Lock()
+		p.metaNets = load.rawNets
+		p.metaNets6 = load.rawNets6
+		p.metaGroups = load.groups
+		p.metaExact4 = load.exact4
+		p.metaExact6 = load.exact6
+		p.metaDomains = load.domains
+		p.metaSrc = c.name
+		// 用文件时间而不是当前时间：12h 刷新口径仍按副本年龄算，开机直装不等于刚拉过。
+		p.metaAt = fi.ModTime()
+		p.metaMu.Unlock()
+		log.Printf("[meta] 监听前直装本机权威段（来源=%s，年龄 %s）：%d 段 / v4 精确 %d 条 / v6 精确 %d 条",
+			c.name, time.Since(fi.ModTime()).Round(time.Minute),
+			len(load.rawNets), len(load.exact4), len(load.exact6))
+		return
+	}
+	log.Printf("[meta] 本机无可用副本：候选暂靠实时解析，监听后从后台拉取")
+}
+
 // ensureMeta 拉权威网段：官方优先、镜像兜底、落盘副本最后；12h 一次。
 func (p *proxy) ensureMeta(ctx context.Context) {
 	p.metaMu.RLock()
