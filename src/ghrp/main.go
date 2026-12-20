@@ -1010,26 +1010,6 @@ func (p *proxy) noteEdgeSpeed(host, ip string, n int64, d time.Duration) {
 	p.edgeMu.Unlock()
 }
 
-// markEdgeSlow 把一条 (域,IP) 当场标成「劣化」：握手/首响应都正常，但正文传不动。
-// 蜂窝现场（2026-12-20 18:27）10KB 资源传 12.7s≈0.8KB/s，而同轮其它请求 1MB/s 以上，
-// 说明这条链路在传输阶段丢包重传——握手排名看不见它，只有吞吐样本能把它压到后面。
-func (p *proxy) markEdgeSlow(host, ip string) {
-	if host == "" || ip == "" {
-		return
-	}
-	p.noteEdgeSpeed(host, ip, 1, time.Second) // 先落一条极低样本，确保能进排序
-	k := edgeKey(host, ip)
-	p.edgeMu.Lock()
-	st := p.edges[k]
-	if st == nil {
-		st = &edgeState{}
-		p.edges[k] = st
-	}
-	st.bps = slowBps / 4
-	st.bpsAt = time.Now()
-	p.edgeMu.Unlock()
-}
-
 // resetEdgeSpeed 清空全部吞吐评分。链路一换（WiFi ↔ 蜂窝），吞吐的历史样本
 // 就是另一条链路的结论，必须作废重测；握手耗时（ms）保留，它与链路相关性小。
 func (p *proxy) resetEdgeSpeed() {
@@ -2464,50 +2444,6 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.setMobile(routeIsMobile(ui))
 	}
 	mobile := ui != "" && p.isMobile()
-	// 小体先读齐（仅蜂窝 + 无体请求）：读不齐就直接换边缘重放，客户端一个字节都还没收到。
-	// 这样劣化边缘只会浪费一次读取，不会变成用户眼里的十几秒转圈。
-	if mobile && replayable && r.Method == http.MethodGet && resp.ContentLength > 0 && resp.ContentLength <= bodyBufMax {
-		var buf bytes.Buffer
-		replayed := false
-		tRead := time.Now()
-		_, berr := copyBodyStall(&buf, resp.Body, bodyStallBuf)
-		dRead := time.Since(tRead)
-		resp.Body.Close()
-		if berr != nil {
-			log.Printf("劣化边缘 %s：%d B 正文在 %s 内没读齐（%v），标记劣化并换边缘重放", host, resp.ContentLength, bodyStallBuf, berr)
-			p.markEdgeSlow(host, ui)
-			resp2, err2 := p.replayOut(out, r)
-			if err2 == nil {
-				replayed = true
-				buf.Reset()
-				_, berr = copyBodyStall(&buf, resp2.Body, bodyStallBuf)
-				resp2.Body.Close()
-				if berr == nil {
-					resp = resp2
-					tReady = time.Now()
-				} else {
-					log.Printf("换边缘后仍读不齐（%s，%v），返回已得字节", host, berr)
-					resp = resp2
-				}
-			}
-		}
-		if buf.Len() > 0 {
-			b := buf.Bytes()
-			resp.Body = io.NopCloser(bytes.NewReader(b))
-			resp.ContentLength = int64(len(b))
-			resp.Header.Set("Content-Length", strconv.Itoa(len(b)))
-			resp.Header.Del("Transfer-Encoding")
-			// 这条路径本来就整段读完了正文，读的字节和耗时都是已知的：
-			// 直接当作吞吐样本回写，让「吞吐为主」的排序有料可用——
-			// 否则 8KB 以上的样本只能靠大文件攒，静态资源域永远排不出高低。
-			// 只有「读得够快」的样本才当作吞吐：页面并发几十条请求共享同一条链路，
-			// 一条正常边缘在被同伴挤占时也会量出几十 KB/s，拿它当样本会把好边缘
-			// 自己判成劣化、触发换边重放，越换越慢（2026-12-20 实测 10.84s）。
-			if !replayed && dRead < bpsSampleMax {
-				p.noteEdgeSpeed(host, ui, int64(len(b)), dRead)
-			}
-		}
-	}
 	var n int64
 	if mobile {
 		n, _ = p.forwardResponseMobile(w, out, resp)
