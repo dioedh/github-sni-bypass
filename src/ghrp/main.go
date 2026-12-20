@@ -2479,6 +2479,22 @@ func (p *proxy) resetLinkState(domains []string) {
 	if p.edgePath != "" {
 		os.Remove(p.edgePath) // 坏边缘表落盘也清，否则重启后旧网的记忆又回来
 	}
+	// 2.5) 扫描表同样只在上一张网上成立，必须一起作废。
+	// 表里存的是 (域,IP) 的可用性与实测耗时，fastList 按耗时升序取前 3 交给竞速。
+	// 换网后这个顺序不代表新链路：WiFi 下最快的边缘，蜂窝上可能最慢，
+	// 请求先按旧序撞一遍，每次都要耗到超时再换边——这就是「WiFi 正常、切流量后
+	// 主页变慢、子页还要五六秒」的直接来源。清空后回落 hint 直连（系统 DNS，
+	// 两条链路都通），再由下面的 kickScan 按新链路重建，而不是拿旧结论硬顶。
+	// 注意这里只清 map、不换指针：scanResults 等后台协程可能正持有 s，换指针会让它们操作旧表。
+	p.scan.mu.Lock()
+	p.scan.set = map[string]*scanCtx{}
+	p.scan.cache = map[string]string{}
+	p.scan.done = map[string]time.Time{}
+	p.scan.last = map[string][]string{}
+	p.scan.mu.Unlock()
+	if p.scanPath != "" {
+		os.Remove(p.scanPath) // 落盘也清，否则重启后旧网的耗时顺序又回来了
+	}
 	// 3) 解析缓存、补扫防抖、出口判定的 60s 记忆
 	p.resMu.Lock()
 	p.resCache = map[string]resEntry{}
