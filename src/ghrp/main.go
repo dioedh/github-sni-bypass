@@ -289,6 +289,11 @@ const (
 	// 64KB/s 意味着 128KB 的 GitHub 404 页要 2s、一个页面几十个资源要几十秒——
 	// 那就是「转圈点不了」。这个值只用来排序降级，不做判死，避免一时抖动把边缘拔掉。
 	slowBps = 64 * 1024
+	// latSlowMs 是「延迟兜底线」：握手超过它的边缘在排序里降一档。
+	// 吞吐是主排序键（用户口径：以吞吐量排序），但延迟仍必须在考虑范围内——
+	// 一条吞吐 3MB/s 却握手 1.5s 的边缘，首包仍要多等 1.5s，页面首屏感知更差，
+	// 所以这类边缘让给「吞吐够用且首包快」的先上，而不是无条件抢首波。
+	latSlowMs = 1000
 	// bpsMinBytes 是「够不够格拿来做吞吐评分」的响应体下限：小于它的响应（favicon、
 	// 小 JS）耗时全被 RTT 主导，量出来的不是吞吐。
 	bpsMinBytes = 8192
@@ -1005,6 +1010,26 @@ func (p *proxy) noteEdgeSpeed(host, ip string, n int64, d time.Duration) {
 	p.edgeMu.Unlock()
 }
 
+// markEdgeSlow 把一条 (域,IP) 当场标成「劣化」：握手/首响应都正常，但正文传不动。
+// 蜂窝现场（2026-12-20 18:27）10KB 资源传 12.7s≈0.8KB/s，而同轮其它请求 1MB/s 以上，
+// 说明这条链路在传输阶段丢包重传——握手排名看不见它，只有吞吐样本能把它压到后面。
+func (p *proxy) markEdgeSlow(host, ip string) {
+	if host == "" || ip == "" {
+		return
+	}
+	p.noteEdgeSpeed(host, ip, 1, time.Second) // 先落一条极低样本，确保能进排序
+	k := edgeKey(host, ip)
+	p.edgeMu.Lock()
+	st := p.edges[k]
+	if st == nil {
+		st = &edgeState{}
+		p.edges[k] = st
+	}
+	st.bps = slowBps / 4
+	st.bpsAt = time.Now()
+	p.edgeMu.Unlock()
+}
+
 // resetEdgeSpeed 清空全部吞吐评分。链路一换（WiFi ↔ 蜂窝），吞吐的历史样本
 // 就是另一条链路的结论，必须作废重测；握手耗时（ms）保留，它与链路相关性小。
 func (p *proxy) resetEdgeSpeed() {
@@ -1591,51 +1616,63 @@ func (p *proxy) rankEdges(host string, ips []string) []string {
 
 // sortByMs 层内排序：**降级不剔除**。
 //
-//	① 活且吞吐正常的在前，按该 (域,IP) 实测握手耗时升序；
-//	② 吞吐被实测低于 slowBps 的「劣化」边缘排在所有正常边缘之后（仍可被取用，
-//	   只是不再占前排）——蜂窝现场这一类握手很快、传大正文只有 19–47KB/s；
-//	③ 死的排最后，且「越早判死的越沉底」。
+// 排序口径（2026-12-20 按用户要求改为「吞吐为主、延迟兜底」）：
 //
-// 旧实现把判死项整段剔出候选（`if !dead[ip]`），池子越用越小——现场日志
-// `上游 raw.githubusercontent.com 全部候选失败（1 个）` 就是池被削到 1 条的结果；
-// 而且被剔掉的地址即使后来恢复，也再也没有机会被重测回到前排。
-// 每次取用都重排一次，所以「轮换后活的自己上前、死的自己沉底」是自动发生的，
-// 不需要额外的恢复流程。
+//	① 有实测吞吐样本的边缘（bps>0）一律排在「只有握手样本 / 完全没样本」的前面：
+//	   握手快不等于传得动——蜂窝现场一条握手 148ms 的边缘传 10KB 要 12.7s，
+//	   而另一条握手 300ms 的边缘 1MB/s 传完。谁的吞吐高谁先上。
+//	② 有吞吐样本的组内按 bps 降序，但**握手超过 latSlowMs 的降一档**：
+//	   延迟太慢的边缘即使吞吐好看，首包也要多等半秒以上，不能占首波。
+//	③ 没有吞吐样本的组内按实测握手升序（照样先试快的，且超 latSlowMs 的后置）。
+//	④ 死的排最后，越早判死的越沉底。
+//
+// 判死项不剔除的理由：旧实现把 dead 整段剔出候选，池子越用越小，现场日志
+// `全部候选失败（1 个）` 就是池被削到 1 条的结果；每次取用都重排一次，
+// 「活的自己上前、死的自己沉底」会自动发生，不需要额外恢复流程。
 func sortByMs(ips []string, ms map[string]int64, dead map[string]bool, deadAt map[string]time.Time, bps map[string]int64) []string {
 	if len(ips) < 2 {
 		return ips
 	}
-	alive := make([]string, 0, len(ips))
-	slow := make([]string, 0, len(ips))
 	bad := make([]string, 0, len(ips))
+	live := make([]string, 0, len(ips))
 	for _, ip := range ips {
-		switch {
-		case dead[ip]:
+		if dead[ip] {
 			bad = append(bad, ip)
-		case bps[ip] > 0 && bps[ip] < slowBps:
-			slow = append(slow, ip)
-		default:
-			alive = append(alive, ip)
+			continue
 		}
+		live = append(live, ip)
 	}
-	sort.SliceStable(alive, func(i, j int) bool {
-		mi, oi := ms[alive[i]]
-		mj, oj := ms[alive[j]]
-		if oi != oj {
-			return oi
+	// latBad 把「握手超 latSlowMs」的降档：延时不达标，吞吐再好也不抢首波。
+	latBad := func(ip string) int {
+		if m, ok := ms[ip]; ok && m > latSlowMs {
+			return 1
 		}
-		if oi && oj {
+		return 0
+	}
+	sort.SliceStable(live, func(i, j int) bool {
+		a, b := live[i], live[j]
+		bi, bj := bps[a], bps[b]
+		hasI, hasJ := bi > 0, bj > 0
+		if hasI != hasJ {
+			return hasI // 有吞吐样本的在前
+		}
+		if la, lb := latBad(a), latBad(b); la != lb {
+			return la < lb // 延迟达标档在前
+		}
+		if hasI {
+			if bi != bj {
+				return bi > bj // 吞吐高者先上
+			}
+		}
+		mi, oi := ms[a]
+		mj, oj := ms[b]
+		if oi != oj {
+			return oi // 有握手实测的在前
+		}
+		if oi {
 			return mi < mj
 		}
 		return false
-	})
-	// 劣化组按实测吞吐倒序：同一组里快一点的先试；无量测值的按原序稳定排在其后。
-	sort.SliceStable(slow, func(i, j int) bool {
-		bi, bj := bps[slow[i]], bps[slow[j]]
-		if bi == 0 || bj == 0 {
-			return bj == 0 && bi != 0
-		}
-		return bi > bj
 	})
 	// 死的按判死时刻倒序：最近判死的排在死组最前，最早判死的沉到最末。
 	sort.SliceStable(bad, func(i, j int) bool {
@@ -1645,7 +1682,7 @@ func sortByMs(ips []string, ms map[string]int64, dead map[string]bool, deadAt ma
 		}
 		return ti.After(tj)
 	})
-	return append(append(alive, slow...), bad...)
+	return append(live, bad...)
 }
 
 // raceWavesFor 按候选条数派生波次数，封顶 raceWaves。
@@ -2104,6 +2141,12 @@ const (
 	bodyStallMobile = 15 * time.Second
 	bodyResumeMax   = 3
 	routeCacheTTL   = 60 * time.Second
+	// 蜂窝上「小响应体」先整段读完再回写：静态资源（githubassets 的 js/css/svg）
+	// 大多 3–200KB，读齐一次通常几十 ms，但一条劣化边缘会在传输中丢包重传，
+	// 10KB 拖 12.7s。字节还没写给客户端之前换边缘重放是安全的——这就是把
+	// 「转圈点不了」从体验里直接消掉的那一步，而不是等 15s 停滞再截断。
+	bodyBufMax   = 256 << 10
+	bodyStallBuf = 4 * time.Second
 )
 
 var (
@@ -2412,12 +2455,54 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 缺陷记录（v5.8.6）：setMobile 一度只有定义、没有任何调用点，
 	// 结果蜂窝下一直跑 WiFi 预算（首响应 3s、拨号 3s、竞速 width=6），
 	// 表现就是「有时秒开、有时整页转圈」，且与链路质量对不上。
-	var n int64
 	ui := uc.get()
 	if ui != "" {
 		p.setMobile(routeIsMobile(ui))
 	}
-	if ui != "" && p.isMobile() {
+	mobile := ui != "" && p.isMobile()
+	// 小体先读齐（仅蜂窝 + 无体请求）：读不齐就直接换边缘重放，客户端一个字节都还没收到。
+	// 这样劣化边缘只会浪费一次读取，不会变成用户眼里的十几秒转圈。
+	if mobile && replayable && r.Method == http.MethodGet && resp.ContentLength > 0 && resp.ContentLength <= bodyBufMax {
+		var buf bytes.Buffer
+		replayed := false
+		tRead := time.Now()
+		_, berr := copyBodyStall(&buf, resp.Body, bodyStallBuf)
+		dRead := time.Since(tRead)
+		resp.Body.Close()
+		if berr != nil {
+			log.Printf("劣化边缘 %s：%d B 正文在 %s 内没读齐（%v），标记劣化并换边缘重放", host, resp.ContentLength, bodyStallBuf, berr)
+			p.markEdgeSlow(host, ui)
+			resp2, err2 := p.replayOut(out, r)
+			if err2 == nil {
+				replayed = true
+				buf.Reset()
+				_, berr = copyBodyStall(&buf, resp2.Body, bodyStallBuf)
+				resp2.Body.Close()
+				if berr == nil {
+					resp = resp2
+					tReady = time.Now()
+				} else {
+					log.Printf("换边缘后仍读不齐（%s，%v），返回已得字节", host, berr)
+					resp = resp2
+				}
+			}
+		}
+		if buf.Len() > 0 {
+			b := buf.Bytes()
+			resp.Body = io.NopCloser(bytes.NewReader(b))
+			resp.ContentLength = int64(len(b))
+			resp.Header.Set("Content-Length", strconv.Itoa(len(b)))
+			resp.Header.Del("Transfer-Encoding")
+			// 这条路径本来就整段读完了正文，读的字节和耗时都是已知的：
+			// 直接当作吞吐样本回写，让「吞吐为主」的排序有料可用——
+			// 否则 8KB 以上的样本只能靠大文件攒，静态资源域永远排不出高低。
+			if !replayed {
+				p.noteEdgeSpeed(host, ui, int64(len(b)), dRead)
+			}
+		}
+	}
+	var n int64
+	if mobile {
 		n, _ = p.forwardResponseMobile(w, out, resp)
 	} else {
 		n, _ = forwardResponse(w, resp)
