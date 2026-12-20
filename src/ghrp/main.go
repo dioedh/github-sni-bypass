@@ -125,6 +125,9 @@ type proxy struct {
 	hintMu   sync.RWMutex
 	hintPath string
 	roots    *x509.CertPool
+	// rootsN 是根池里的证书张数：纯度判定要拿它当「根池是否可信」的前提，
+	// 根池不完整时 unknown authority 只能怪自己，不能拿来判 IP 不纯净。
+	rootsN int
 	upALPN   []string
 	certMu   sync.Mutex
 	certs    map[string]*tls.Certificate
@@ -481,6 +484,7 @@ func main() {
 	// 出站校验用的根池必须在 -probe / -roots / 服务三个入口之前就装好，
 	// 否则 -probe 拿空池去验上游证书，必然报 unknown authority。
 	p.roots = loadRoots(filepath.Join(certDir, "store"))
+	p.rootsN = len(p.roots.Subjects())
 	if *initOnly {
 		// CA_HASH_NAME 是脚本与二进制的唯一契约：post-fs-data.sh 按这一行拿系统库文件名。
 		// 缺了这行，脚本在解析处直接 abort，整条系统库挂载一次都不会执行（v5.0.9 现场事故）。
@@ -1215,19 +1219,23 @@ func edgeFailTTL(err error) time.Duration {
 //
 // 根因（v5.9.6）：旧实现见 certificate 字样就判纯，把两类完全不同的错误混成一种：
 // ① `x509: certificate is valid for X, not host`——对端真的不是本域边缘，该踢；
-// ② `x509: certificate signed by unknown authority`——是我们自己的根池问题；
+// ② `x509: certificate signed by unknown authority`——视根池是否完整而定（见下）；
 // ③ `remote error: tls: bad certificate`——是客户端/服务端 alert，属于传输层噪声。
-// ②③ 被判死时，一条握手噪声就能把该域候选面整轮清空，现象就是「开机一阵能上一阵不能」。
-// 纯净判据只有一个：SAN 是否覆盖当前域。握手时 ServerName 就是真实域名，
-// 所以不覆盖必然以 x509 的 SAN 措辞报出来，不需要另加一层探测。
-func purityFail(err error) bool {
+// ③ 被判死时，一条握手噪声就能把该域候选面整轮清空，现象就是「开机一阵能上一阵不能」。
+//
+// ②的处理依据实测：真 GitHub 边缘的叶子证书都能链到公共根（本进程根池 =
+// SystemCertPool + ca/store 146 张），而现场被判 unknown authority 的那批
+// （20.205.243.161 / 185.199.110.133 / 20.175.192.147 / 20.27.177.113 / 4.237.22.36）
+// 同刻别的域正常，说明是这些 IP 的证书本身不可公共信任，正是「用证书筛纯净 IP」要踢的。
+// 但只在根池确实完整（>=100 张）时才认这条，否则是我们自己没装好根，不能倒过来怪 IP。
+func (p *proxy) purityFail(err error) bool {
 	if err == nil {
 		return false
 	}
 	s := err.Error()
 	if strings.Contains(s, "x509") {
 		for _, k := range []string{
-			"certificate is valid for",   // 只对别的域有效
+			"certificate is valid for", // 只对别的域有效
 			"certificate is not valid for",
 			"cannot validate certificate for", // 不含该域
 			"not valid for any host",          // 完全不含域名
@@ -1235,6 +1243,9 @@ func purityFail(err error) bool {
 			if strings.Contains(s, k) {
 				return true
 			}
+		}
+		if strings.Contains(s, "unknown authority") && p.rootsN >= 100 {
+			return true
 		}
 	}
 	// 「状态码=NNN」这类协议级判定（如 GitHub 的 400 Bad Request 页 / 返回 OK 的假边缘）：
@@ -2062,7 +2073,7 @@ func (p *proxy) raceUpstream(ctx context.Context, ips []string, host string, dir
 			// 时才让一条边缘按满额出局。
 			// 传输层失败（超时、RST）不进失败表：竞速本身就会换下一条继续试，
 			// 再给它记 10 分钟没有任何收益，反而会在蜂窝链路上把候选面清空。
-			if ctx.Err() == nil && !r.soft && purityFail(r.err) {
+			if ctx.Err() == nil && !r.soft && p.purityFail(r.err) {
 				p.markEdgeDead(host, r.ip, ipFailTTL)
 			}
 		}
