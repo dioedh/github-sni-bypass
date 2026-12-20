@@ -1,3 +1,14 @@
+## 5 系最终版（build 359）：修复启动瞬间 163 条段规则被当成旧分流条删光
+
+- **现象**：热重启后日志记 `iptables: 网段=163 nat443=1 quic=163 mss=164`，443 静态覆盖瞬间清零；每 2 秒采样曲线 `164→133→28→6→90→169`，先删光再靠 dns 钩子慢慢补回，空窗期 8 秒左右。
+- **真根因**：`lib/cover.sh` 的 `ghrp_out_sync` / `ghrp_out_purge` 回收旧分流条用 `grep -- "--uid-owner 2000 "`，而 build 358 把静态规则改成双排除 `-m owner ! --uid-owner 2000`——`! --uid-owner 2000` 里**含** `--uid-owner 2000` 这串，于是 163 条段规则被逐条当成旧分流条删除。旧规格（仅 `! --uid-owner 0`）不含该串，所以 358 之前不会触发。**这是 358 双排除改造引入的回归。**
+- **修法**：两处判据加 `-m owner` 前缀（`-m owner --uid-owner 2000`），只命中真正的分流条，不会命中 `-m owner ! --uid-owner 2000`。
+- **同批修的三个隐患**：
+  - `cover_rules_sync` / `cover_rule_purge` 内所有裸 `iptables` 换为 `_ipt() { iptables -w 5 "$@"; }`。启动时 service / sentinel / dns 钩子 / resolve 并发改 nat 表，不带 `-w` 撞 xtables 锁即失败，错误被 `2>/dev/null` 吞掉。`probe.sh` 的 `ipt_uid0_sync` 早已全部带 `-w 2`，唯独这里漏了。
+  - `cover_within` 支持调用方预置段集 `_CW_LIST`，`cover_rules_sync` 在算完 `_crs_exp` 后 export 它；`lib/env.sh` 补 `export GH_COVER GH_V6_COVER`。原实现在 `iptables -S | while read` 子 shell 里调 `$(cover_expected)`，未 export 时读到空集，判据恒假，实测把 169 条判成「不在覆盖内」删到 36 条。
+  - 插入后加硬闸：新规格条数 `< want` 则 `return 1`，**一条都不清理**；清理后再复核 `< want` 则 `return 2`。`want=0`（段集为空）也直接 `return 1`。`service.sh` 两处调用检查 rc 并写 WARN 日志，不再静默。
+- **验收**：热重启采样 `164→164→164→169`，全程无下跌；新规格 168 / 总 169 / 分流条 1；github 200/0.08s、api 200/0.08s、codeload 301/0.25s、raw 200/0.82s；WARN 计数 0。
+
 ## 5 系最终版（build 358）：修复 ghrp 出站被自身 443 规则改写形成自环导致的整站 502
 
 - **现象**：`github.com` 主页 / 仓库页 / 子页间歇 502，浏览器显示 "Something went wrong. Try refreshing the page."，几十秒后自愈，反复出现。

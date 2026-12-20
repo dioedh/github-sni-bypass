@@ -25,7 +25,10 @@ cover_expected() {
 # 用包含关系而不是字符串相等：githubassets 优选会插 185.199.x.215/32，
 # 它落在静态 /22 里，字符串比对会把它误判成孤儿删掉。
 cover_within() { # cidr-or-ip -> 0 = 在覆盖内
-  awk -v t="$1" -v list="$(cover_expected | tr '\n' ' ')" '
+  # _CW_LIST：调用方算好的段集（空格分隔）。必须走环境变量，不能现场 $(cover_expected)：
+  # `iptables -S | while read` 的管道体在子 shell 里跑，未导出的 GH_COVER 在那层是空的，
+  # 会把链上所有规则判成「不在覆盖内」全部删掉（实测 169→36，启动时 163→1 也是这条）。
+  awk -v t="$1" -v list="${_CW_LIST:-$(cover_expected | tr '\n' ' ')}" '
     function i2n(s, a) { split(s, a, "."); return ((a[1]*256+a[2])*256+a[3])*256+a[4] }
     BEGIN {
       if (t == "") exit 1
@@ -40,16 +43,21 @@ cover_within() { # cidr-or-ip -> 0 = 在覆盖内
     }'
 }
 
+# xtables 全局锁等待：service / sentinel / dns 钩子 / resolve 会并发改 nat、mangle 表。
+# 不带 -w 时撞锁即失败，再被 2>/dev/null 吞掉，就是「日志写 163、实际 0 条落地」的静默事故。
+# probe.sh v3.3.6 与 nofrag / ghrp_out 早已用 -w，唯独规则对账这一层漏了，这里统一收口。
+_ipt() { iptables -w 5 "$@"; }
+
 # 卸掉一族规则里「目标已不在覆盖内」的条目
 # cover_rule_purge <nat|filter|mangle> <要匹配的注释名> [是否也删动态项]
 cover_rule_purge() {
   _crp_tbl=$1; _crp_tag=$2
-  iptables -t "$_crp_tbl" -S OUTPUT 2>/dev/null | grep -F -- "$_crp_tag" | while read -r _crp_l; do
+  _ipt -t "$_crp_tbl" -S OUTPUT 2>/dev/null | grep -F -- "$_crp_tag" | while read -r _crp_l; do
     _crp_d=$(printf '%s\n' "$_crp_l" | sed -n 's/.*-d \([0-9][0-9.]*\(\/[0-9]*\)\?\) .*/\1/p')
     [ -n "$_crp_d" ] || continue
     cover_within "$_crp_d" && continue
     set -- $_crp_l; shift
-    iptables -t "$_crp_tbl" -D "$@" 2>/dev/null
+    _ipt -t "$_crp_tbl" -D "$@" 2>/dev/null
   done >/dev/null 2>&1
 }
 
@@ -70,6 +78,15 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   # 旧口径指向 CIPORT，导致「自己解析真实 IP」的应用（火狐）被塞进单路，页面内部资源全慢。
   _crs_port=${COVERPORT:-${GHRP_PORT:-443}}
   _crs_want=$(printf '%s\n' "$_crs_exp" | grep -c .)
+  # 段集为空绝不能拿去清理：清理会把链上所有段规则判成「不在覆盖内」全部删掉（实测 164→6）。
+  # 名单刷新失败的瞬间就是这种状态，此时保持现有规则原样，等下一轮拿到段集再对账。
+  if [ "${_crs_want:-0}" -eq 0 ]; then
+    return 1
+  fi
+  # 段集固化成环境变量：下面清理段的 `iptables -S | while read` 在子 shell 里跑，
+  # cover_within 必须看到同一份段集，否则恒判「不在覆盖内」把规则删光。
+  _CW_LIST=$(printf '%s\n' "$_crs_exp" | tr '\n' ' ')
+  export _CW_LIST
 
   # 快路径：覆盖文件没变、且 nat 规则数已不少于期望值，则无事可做。
   # force 用于「动态 /32 刚写进去，MSS 要跟着补」这类规则集扩大的场景。
@@ -77,10 +94,10 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   _crs_applied=$(cat "$COVER_APPLIED" 2>/dev/null)
   # 只数「指向当前接管端口」的条：旧口径数所有 --dport 443，导致端口换过之后
   # 旧端口那批规则把计数顶上去了，快路径直接 return，迁移永远不执行。
-  _crs_have=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "--to-ports $_crs_port")
+  _crs_have=$(_ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "--to-ports $_crs_port")
   # 指向「别的端口」的接管残留（端口迁移、旧构建遗留）必须挡住快路径：
   # 否则条数已达标就 return，迁移与清理永远不执行，两套规则长期并存。
-  _crs_stale=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
+  _crs_stale=$(_ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
     | grep -v -- '--comment ghsni-dyn' | grep -v -- "--uid-owner ${GHRP_UID:-2000}" \
     | grep -vc -- "--to-ports $_crs_port")
   if [ "$1" != "force" ] && [ -n "$_crs_ck" ] && [ "$_crs_ck" = "$_crs_applied" ] \
@@ -92,28 +109,34 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   # 位置每插一条都要重算，否则新规则会把自己顶到放行规则前面。
   _crs_n=0
   for _c in $_crs_exp; do
-    iptables -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$_c" --dport 443 \
+    _ipt -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$_c" --dport 443 \
       -j REDIRECT --to-ports "$_crs_port" 2>/dev/null && continue
     _p=$(redir_anchor 2>/dev/null); case "$_p" in ''|*[!0-9]*) _p=0 ;; esac
     [ "$_p" = "0" ] && break
-    iptables -t nat -I OUTPUT "$_p" -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$_c" --dport 443 \
+    _ipt -t nat -I OUTPUT "$_p" -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$_c" --dport 443 \
       -j REDIRECT --to-ports "$_crs_port" 2>/dev/null && _crs_n=$((_crs_n + 1))
   done
+  # 未补齐绝不进入清理：清理删的是旧规则，若新规则因抢锁失败没插上，先删后插会变成
+  # 「163 段全空」的空窗（实测启动并发时 161→0）。删除必须以插入到位为前提。
+  _crs_ok0=$(_ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "! --uid-owner ${GHRP_UID:-2000}")
+  if [ "${_crs_ok0:-0}" -lt "$_crs_want" ]; then
+    return 1
+  fi
   # 清失效，两条判据分开做，都不依赖 sed 的可选分组（toybox sed 对 `\(...\)\?`
   # 支持不稳，实测解析出空串 → 整段 purge 被 continue 跳过，旧规则一条都删不掉）：
   #   A. 端口迁移：指向旧接管端口的接管条，直接删（dyn 自管、uid 规则是 ghrp 出站，都不碰）
-  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
+  _ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
     | grep -v -- '--comment ghsni-dyn' \
     | grep -v -- "-m owner --uid-owner ${GHRP_UID:-2000}" \
     | grep -v -- "--to-ports $_crs_port" \
     | while read -r _pl; do
         set -- $_pl; shift
-        iptables -t nat -D "$@" 2>/dev/null
+        _ipt -t nat -D "$@" 2>/dev/null
       done >/dev/null 2>&1
   #   C. 规格迁移：覆盖内、指向当前接管端口、但缺 ghrp(2000) 排除的旧规则。
   #      A 段只删「指向别的端口」的，端口没变时这批单排除规则永远留着，自环风险常在。
   #      排掉 dyn（自带 comment + 双排除）、排掉 ghrp 出站分流条（1081），剩下的才删。
-  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
+  _ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
     | grep -v -- '--comment ghsni-dyn' \
     | grep -v -- "! --uid-owner ${GHRP_UID:-2000}" \
     | grep -v -- "--to-ports 1081" \
@@ -122,10 +145,10 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
         [ -n "$_cd" ] || continue
         cover_within "$_cd" || continue
         set -- $_cl; shift
-        iptables -t nat -D "$@" 2>/dev/null
+        _ipt -t nat -D "$@" 2>/dev/null
       done >/dev/null 2>&1
   #   B. 目标已不在覆盖内（历史残留 /32、被移出覆盖的段）。dst 用 awk 取，取不到就跳过。
-  iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
+  _ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
     | grep -v -- '--comment ghsni-dyn' \
     | grep -v -- "-m owner --uid-owner ${GHRP_UID:-2000}" \
     | while read -r _ol; do
@@ -133,16 +156,21 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
         [ -n "$_od" ] || continue
         cover_within "$_od" && continue
         set -- $_ol; shift
-        iptables -t nat -D "$@" 2>/dev/null
+        _ipt -t nat -D "$@" 2>/dev/null
       done >/dev/null 2>&1
+  # 清理后复核：判据写错会把刚插的新规则当成旧规则删掉（实测少一个 ! 就把 163 条清成 0）。
+  _crs_ok1=$(_ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "! --uid-owner ${GHRP_UID:-2000}")
+  if [ "${_crs_ok1:-0}" -lt "$_crs_want" ]; then
+    return 2
+  fi
 
   # 二、QUIC（UDP/443）：只作用于本模块接管的地址，让浏览器立刻回落 TCP。
   if [ "${ST_QUIC_REJECT:-1}" = "1" ]; then
     _crs_q=0
     for _c in $_crs_exp; do
-      iptables -C OUTPUT -p udp -d "$_c" --dport 443 -m comment --comment ghsni-quic \
+      _ipt -C OUTPUT -p udp -d "$_c" --dport 443 -m comment --comment ghsni-quic \
         -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && continue
-      iptables -I OUTPUT 1 -p udp -d "$_c" --dport 443 -m comment --comment ghsni-quic \
+      _ipt -I OUTPUT 1 -p udp -d "$_c" --dport 443 -m comment --comment ghsni-quic \
         -j REJECT --reject-with icmp-port-unreachable 2>/dev/null && _crs_q=$((_crs_q + 1))
     done
     cover_rule_purge filter ghsni-quic
@@ -157,7 +185,7 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   _crs_mssv=${ST_MSS_VAL:-1024}
   if [ "${ST_MSS:-1}" = "1" ]; then
     _crs_tg=$( { printf '%s\n' "$_crs_exp"; \
-        iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
+        _ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
           | grep -v -- '--comment ghsni-dyn' \
           | awk '{ for (i = 1; i <= NF; i++) if ($i == "-d") print $(i + 1) }'; } \
       | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' | sort -u )
@@ -185,7 +213,7 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   fi
 
   # 只有 nat 侧真的补齐了才记「已应用」，否则下一轮还会重试（锚点缺失时就是这种情形）
-  _crs_ok=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- "--dport 443")
+  _crs_ok=$(_ipt -t nat -S OUTPUT 2>/dev/null | grep -c -- "--dport 443")
   if [ "${_crs_ok:-0}" -ge "$_crs_want" ] && [ -n "$_crs_ck" ]; then
     echo "$_crs_ck" > "$COVER_APPLIED" 2>/dev/null
   fi
@@ -223,7 +251,7 @@ nofrag_ensure() {
     while iptables -t nat -S "$_nf_ch" 2>/dev/null | grep -q -- '--comment ghsni-nofrag'; do
       _nf_x=$(iptables -t nat -S "$_nf_ch" 2>/dev/null | grep -- '--comment ghsni-nofrag' | head -n 1)
       set -- $_nf_x; shift
-      iptables -t nat -D "$@" 2>/dev/null || break
+      _ipt -t nat -D "$@" 2>/dev/null || break
     done
     _nf_pos=2
     for _nf_seg in $RS_NOFRAG_SEG; do
@@ -253,8 +281,10 @@ ghrp_out_sync() {
     # 不能靠 -C 判「已存在就跳过」：-C 只看这条规则在不在，不看在第几位、也不看是否有重复。
     # 实测 OUTPUT 里旧条（无回环排除）留在第 1 位、新条插到第 5 位，uid2000 的回环请求仍先命中旧条，
     # 等于改了没改。口径改成：先删光本链上所有同 uid 的条，再只插一条到链首。
-    while iptables -w 2 -t nat -S "$_go_ch" 2>/dev/null | grep -q -- "--uid-owner $_go_uid "; do
-      _go_old=$(iptables -w 2 -t nat -S "$_go_ch" 2>/dev/null | grep -- "--uid-owner $_go_uid " | head -n 1)
+    # 判据必须带 "-m owner" 前缀：新规格静态条写的是 `-m owner ! --uid-owner 2000`，
+    # 裸 `--uid-owner 2000` 会把它一并命中，把 163 条段规则当旧分流条逐条删光（实测 164→6）。
+    while iptables -w 2 -t nat -S "$_go_ch" 2>/dev/null | grep -q -- "-m owner --uid-owner $_go_uid "; do
+      _go_old=$(iptables -w 2 -t nat -S "$_go_ch" 2>/dev/null | grep -- "-m owner --uid-owner $_go_uid " | head -n 1)
       [ -n "$_go_old" ] || break
       set -- $_go_old; shift
       iptables -w 2 -t nat -D "$@" 2>/dev/null || break
@@ -276,8 +306,8 @@ ghrp_out_purge() {
       set -- $_gp_x; shift
       iptables -w 2 -t nat -D "$@" 2>/dev/null || break
     done
-    while iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -q -- "--uid-owner $_gp_uid "; do
-      _gp_x=$(iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -- "--uid-owner $_gp_uid " | head -n 1)
+    while iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -q -- "-m owner --uid-owner $_gp_uid "; do
+      _gp_x=$(iptables -w 2 -t nat -S "$_gp_ch" 2>/dev/null | grep -- "-m owner --uid-owner $_gp_uid " | head -n 1)
       set -- $_gp_x; shift
       iptables -w 2 -t nat -D "$@" 2>/dev/null || break
     done
@@ -287,7 +317,7 @@ ghrp_out_purge() {
 
 # 一眼可见的对账摘要（给 service.sh / action.sh 记日志用）
 cover_rules_status() {
-  _cs_n=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -c -- "--dport 443")
+  _cs_n=$(_ipt -t nat -S OUTPUT 2>/dev/null | grep -c -- "--dport 443")
   _cs_q=$(iptables -S OUTPUT 2>/dev/null | grep -c -- 'ghsni-quic ')
   _cs_m=$(iptables -t mangle -S OUTPUT 2>/dev/null | grep -c -- 'ghsni-mss')
   _cs_w=$(cover_expected | grep -c .)

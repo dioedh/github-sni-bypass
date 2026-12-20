@@ -350,7 +350,8 @@ ipt_uid0_sync \
 # 属于干扰别的模块，而且实测对方每轮都会再插回来，挪了也只是空转。
 
 if type cover_rules_sync >/dev/null 2>&1; then
-  cover_rules_sync force
+  cover_rules_sync force; _crs_rc=$?
+  [ "$_crs_rc" -ne 0 ] && log "WARN 443 规则未对齐(rc=$_crs_rc)：1=插入未补齐，已跳过清理保留旧规则 2=清理后低于期望"
   type ghrp_out_sync >/dev/null 2>&1 && ghrp_out_sync
   log "iptables: $(cover_rules_status 2>/dev/null)（插在 uid0 放行之后）"
   [ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _t_ru )) "规则对账"
@@ -422,7 +423,8 @@ fi
 # v3.6.7：动态 /32 刚写进 nat，MSS 的期望集是「覆盖网段 + nat 实际目标」，
 # 所以这里要再对账一次（force，跳过上面的快路径）。三族规则的实现只有 lib/cover.sh 一份。
 if type cover_rules_sync >/dev/null 2>&1; then
-  cover_rules_sync force
+  cover_rules_sync force; _crs_rc=$?
+  [ "$_crs_rc" -ne 0 ] && log "WARN 443 规则未对齐(rc=$_crs_rc)：1=插入未补齐，已跳过清理保留旧规则 2=清理后低于期望"
   type ghrp_out_sync >/dev/null 2>&1 && ghrp_out_sync
   log "iptables: 动态项并入后 $(cover_rules_status 2>/dev/null)"
 fi

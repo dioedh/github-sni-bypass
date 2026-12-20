@@ -51,3 +51,6 @@ fi
 [ -f "$MODDIR/lib/cacert.sh" ] && . "$MODDIR/lib/cacert.sh"
 
 export MODDIR
+# 段集必须导出：cover.sh 的清理段在 `iptables -S | while read` 的管道子 shell 里判断归属，
+# 未导出时子 shell 读到空集，会把链上所有规则当成「不在覆盖内」删除（实测 169→36）。
+export GH_COVER GH_V6_COVER
