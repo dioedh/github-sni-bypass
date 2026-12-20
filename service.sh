@@ -276,6 +276,26 @@ if ! ghrp_start; then
 fi
 [ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _t_gh )) "反代启动"
 
+# hosts 接管提到三族规则对账之前（v5.8.6 修）。
+# 受管域一旦指到 127.0.0.1:443，请求就进反代了，和 443 REDIRECT 规则无关；
+# 而 iptables 三族对账（force）在本机要 10–14s。旧顺序把 hosts 排在它后面，
+# 开机后这段窗口里 GitHub 域名仍按系统 DNS（污染地址）直连 —— 用户看到的就是
+# 「开机很久才能上 GitHub」。2026-12-20 实测：模块启动到 hosts 落地 14s，其中约 11s
+# 在等规则对账；提到前面后约 2s。ghrp 出站是 uid0，已由 uid0 例外放行，
+# 不依赖 443 REDIRECT 就位，先挂 hosts 不会把出站绕回自己。
+if [ -f "$MODDIR/resolve.sh" ]; then
+  . "$MODDIR/resolve.sh"
+  ( sh "$MODDIR/resolve.sh" sync boot ) >> "$LOG" 2>&1 &
+fi
+
+# 启动预热同样提到前面（v5.8.6）。ciadpi 的 -A 结果按 IP 缓存（-u 3600），冷启动是空的：
+# 用户第一次访问某个目标 IP 时 ciadpi 才现场试参，静默丢弃要等满 -T 秒，表现为「点开先转半天」。
+# 预热只发请求、不改规则（su 2000 curl 走 127.0.0.1:443 回环），不依赖 iptables 就位；
+# 旧顺序把它排在 svc.end 之后（本机 22–29s），开机后头几十秒的点击全是冷的。
+if [ "${ST_WARMUP:-1}" = "1" ] && [ -z "$GHSNI_NO_SENTINEL" ]; then
+  nohup sh "$MODDIR/lib/warmup.sh" </dev/null >>"$LOG" 2>&1 &
+fi
+
 # 系统证书库已在选主门之前装配（见文件上部「选主之前先装配」），此处不再重复调用。
 # 火狐同样走证书这条路（不是 v5.9.x 那个 1082 透传口方案，那套已废弃）：
 # Gecko 读系统/用户库里的第三方根，由 lib/fftrust.sh 的 ff_trust 落地——
@@ -302,12 +322,14 @@ else
   log "ERROR lib/cover.sh 未载入，规则无法对账"
 fi
 
-# 解析纠正：本机系统 DNS 对 github.com 返回被污染地址，靠 IP 规则救不了。
-# 这一层只把 GitHub 域名指到当场探测通过的官方 IP，放后台跑——单轮要串行探几十次，
-# 不能卡在启动路径上。旧版本挂上去的 hosts 覆盖由 resolve.sh 自己处理（渲染前先 umount）。
+# 解析落地复核：本机系统 DNS 对 github.com 返回被污染地址，靠 IP 规则救不了。
+# 主接管已在 ghrp 起来时并行跑（见上文「hosts 接管提到三族规则对账之前」），这里只复核一次：
+# 规则对账耗时期间若它掉线或没落地，就地补一轮；已落地则 rs_mounted 直接返回，零开销。
 if [ -f "$MODDIR/resolve.sh" ]; then
   . "$MODDIR/resolve.sh"
-  ( sh "$MODDIR/resolve.sh" sync boot ) >> "$LOG" 2>&1 &
+  if ! rs_mounted; then
+    ( sh "$MODDIR/resolve.sh" sync boot ) >> "$LOG" 2>&1 &
+  fi
 fi
 
 # v1.4.3：补上不在 GH_COVER 的 GitHub IP（/32 动态规则）
@@ -387,14 +409,6 @@ if [ -z "$GHSNI_NO_SENTINEL" ]; then
   log "sentinel spawned"
 fi
 
-# v3.3.9：启动预热。ciadpi 的 -A 结果按 IP 缓存（-u 3600），但缓存冷启动是空的：
-# 用户第一次访问某个目标 IP 时，ciadpi 才现场试参，静默丢弃要等满 -T 秒，
-# 用户看到的就是「点开发布页先转半天」。规则就绪后逐域打一发，把每个目标 IP 的
-# 可用参数提前探出来写进缓存，之后用户点击直接命中。
-# v5.0.9：预热本体拆到 lib/warmup.sh 独立入口（独立 argv + 目录锁），
-# 不再用继承 service.sh argv 的内联子壳，避免撞单实例判据。
-if [ "${ST_WARMUP:-1}" = "1" ] && [ -z "$GHSNI_NO_SENTINEL" ]; then
-  nohup sh "$MODDIR/lib/warmup.sh" </dev/null >>"$LOG" 2>&1 &
-fi
+# 启动预热已在 hosts 接管处提前拉起（见上文「启动预热同样提到前面」），此处不再重复。
 [ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _SVC_BOOT0 )) "启动全程（到 svc.end）"
 date +%s > "$RUNDIR/svc.end" 2>/dev/null
