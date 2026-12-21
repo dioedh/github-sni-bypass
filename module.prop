@@ -1,6 +1,6 @@
 id=github-sni-bypass
 name=GitHub SNI Bypass (ciadpi)
 version=5 系最终版
-versionCode=365
+versionCode=366
 author=Delete&
 description=回环反代接管受管 GitHub 域，ciadpi 分片绕 SNI 阻断；自签 CA 同步进系统库。五项终极验收是唯一判据，见 验收.md。502 留结构化记录，日志轮转留 .1；缓存复用5分钟。

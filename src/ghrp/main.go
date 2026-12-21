@@ -992,8 +992,8 @@ func (p *proxy) loadCA() error {
 	tpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "github-sni-bypass Local Root"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().AddDate(100, 0, 0),
+		NotBefore:             certEpochBegin,
+		NotAfter:              certEpochEnd,
 		IsCA:                  true,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
@@ -1015,6 +1015,24 @@ func (p *proxy) loadCA() error {
 	return os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb}), 0o600)
 }
 
+// 证书有效期必须与该设备此刻的时钟无关。
+//
+// 根因（2026-12-21 22:16 现场，本机可查）：自签 CA 与叶子原来都写
+// `NotBefore: time.Now().Add(-time.Hour)`。开机早期 NTP 还没同步，系统时间是
+// 1971-07-06，于是那时生成的证书 NotBefore 落在 1971；反过来在时钟正常时
+// 生成（比如热重启时是 2026-12-21）NotBefore 就落在 2026。设备一旦重启、时钟
+// 回退到 1971，浏览器对叶子证书做链验证会判 `certificate is not yet valid`，
+// 握手失败 → 页面 HTML 到了但 CSS/JS 全挂 → 整页白屏；等 NTP 把时间拉回正确值，
+// 刷新几次又好了。用户原话「打开是白屏，刷新几次就正常」，正是这个时间窗。
+// 实测证据：本次开机生成的 ca.crt，NotBefore = 1971-07-06 03:06:21 UTC。
+//
+// 自签根只服务本机，不需要「现在才生效」这层语义；窗口开到 1970→2100，
+// 任何可能的设备时钟（含未同步的 1971）都落在有效区间内，白屏的时间窗被消除。
+var (
+	certEpochBegin = time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)
+	certEpochEnd   = time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+)
+
 func (p *proxy) leafFor(sni string) (*tls.Certificate, error) {
 	p.certMu.Lock()
 	defer p.certMu.Unlock()
@@ -1033,8 +1051,8 @@ func (p *proxy) leafFor(sni string) (*tls.Certificate, error) {
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: sni},
 		DNSNames:     []string{sni},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().AddDate(10, 0, 0),
+		NotBefore:    certEpochBegin,
+		NotAfter:     certEpochEnd,
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
