@@ -129,7 +129,11 @@ func (r *rotLog) Write(p []byte) (int, error) {
 }
 
 type proxy struct {
-	allowed  []string
+	allowed []string
+	// managed 是 -domains 的受管清单（真源 config.conf 的 GHRP_DOMAINS）。
+	// 只给 familyCandidates 用：找同一 CDN 家族的兄弟域，把它们的实测活位
+	// 当本域的待测候选。不许在这里另存一份域名清单。
+	managed  []string
 	seed     []string
 	direct   []string
 	cliHint map[string][]string
@@ -537,7 +541,7 @@ func main() {
 	}
 	log.SetFlags(log.LstdFlags)
 
-	p := &proxy{allowed: splitList(*allow), seed: splitList(*seed), direct: splitList(*fdirect), cliHint: parseHint(*hint), mirrorOK: parseMirrorHint(*hint), hintPath: strings.TrimSpace(*hintFile), edgePath: strings.TrimSpace(*edgeFail), scanPath: strings.TrimSpace(*scanState), cacheRoot: strings.TrimSpace(*storeDir),
+	p := &proxy{allowed: splitList(*allow), managed: splitList(*domains), seed: splitList(*seed), direct: splitList(*fdirect), cliHint: parseHint(*hint), mirrorOK: parseMirrorHint(*hint), hintPath: strings.TrimSpace(*hintFile), edgePath: strings.TrimSpace(*edgeFail), scanPath: strings.TrimSpace(*scanState), cacheRoot: strings.TrimSpace(*storeDir),
 		certs: map[string]*tls.Certificate{}, resCache: map[string]resEntry{}, pref: map[string]string{}, edges: map[string]*edgeState{}, verified: map[string]time.Time{}, lease: map[string]time.Time{}}
 	// 扫描层要在降权之前建好（补扫时读状态目录是 root 权限），但扫描本身在后台线程跑。
 	p.scan = newScanIndex()
@@ -1115,6 +1119,16 @@ func (p *proxy) poolFor(host string) []string {
 	// 实测结果来，不再跨域借。
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
+	// 资源族共用候选面：同一 CDN 家族（后两段相同）里已有实测活位的兄弟域，
+	// 把它的地址当「待测候选」给本域。只作候选——本域照样按自己的 SNI 与证书真握手，
+	// 通不过就只是失败一条，绝不进本域可用集（判据一点没放宽）。
+	// 适用范围只到证书为通配的资源族（*.githubassets.com / *.githubusercontent.com）：
+	// github.com 系是单域证书，跨 host 借用在 2026-12-21 00:34 已被现场证伪。
+	// 为什么需要它：opengraph.githubassets.com 的 DNS 只给 v4（185.199.10x.154，实测 8s 超时），
+	// 能跑通的 2606:50c0::215 只出现在兄弟域的实测活位里，靠解析永远拿不到。
+	for _, ip := range p.familyCandidates(host) {
+		add(ip)
+	}
 	if ips, err := net.DefaultResolver.LookupIPAddr(ctx, host); err == nil {
 		for _, a := range ips {
 			if a.IP.To4() == nil {
@@ -1616,8 +1630,13 @@ func isFastlyFamily(host string) bool {
 	switch host {
 	case "raw.githubusercontent.com",
 		"avatars.githubusercontent.com",
-		"gist.githubusercontent.com",
-		"github.githubassets.com":
+		"gist.githubusercontent.com":
+		return true
+	}
+	// githubassets 整族（github. 与 opengraph. 等）都是同一支 Fastly 车队：
+	// 官方 /meta 对 githubassets 直接让位，候选只来自实时解析，所以必须按族判，不逐个点名，
+	// 否则新进的资源子域会漏掉「内置段族起头」这条口径，首波撞到的全是远位。
+	if strings.HasSuffix(host, ".githubassets.com") {
 		return true
 	}
 	return false
@@ -1695,11 +1714,57 @@ func (p *proxy) isDirectHost(host string) bool {
 	return false
 }
 
+// familyOf 取域名的「CDN 家族」= 后两段（opengraph.githubassets.com → githubassets.com）。
+func familyOf(host string) string {
+	parts := strings.Split(strings.TrimSuffix(strings.TrimSpace(host), "."), ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	return strings.Join(parts[len(parts)-2:], ".")
+}
+
+// familyCandidates 返回「同一资源族里兄弟域已实测活位」，只作本域的待测候选。
+//
+// 与「跨域借边缘直接用」的区别必须写明：这里出的只是候选，本域的开关仍是
+// upstreamTLS 的真实握手 + 证书按本域校验；借错的地址当场失败，不会进 scan 表。
+// 只对通配证书的资源族生效：githubassets.com / githubusercontent.com 的证书都是
+// *.域名 一张，兄弟域之间天然互相认；github.com 系（api/codeload/gist…）不是，
+// 那条路已在 2026-12-21 00:34 被 x509 拒握手证伪，故不在此列。
+func (p *proxy) familyCandidates(host string) []string {
+	if !strings.HasSuffix(host, ".githubassets.com") && !strings.HasSuffix(host, ".githubusercontent.com") {
+		return nil
+	}
+	fam := familyOf(host)
+	if fam == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, d := range p.managed {
+		if d == host || familyOf(d) != fam || d == fam {
+			continue
+		}
+		for _, ip := range p.scan.fastList(d, scanGroupSize) {
+			if seen[ip] {
+				continue
+			}
+			seen[ip] = true
+			out = append(out, ip)
+			if len(out) >= scanGroupSize {
+				return out
+			}
+		}
+	}
+	return out
+}
+
 // dnsEdges 用系统解析给「不在扫描清单里」的域取候选地址。
 //
 // 只给清单外的域用（清单内的域仍以扫描实测为准，单一真源不变）：
 // 这类域的候选没有预置的必要，系统解析给出的就是它真实的落地地址，
 // 取回来照样要经 upstreamTLS 真实拨号才算数，不引入任何旁路判据。
+// 注意这是最后一道：Java/Go 进程拿不到 netd 的 DNS 列表，只能读 /etc/resolv.conf，
+// 在 Android 上经常为空——所以家族沿用排在它前面（见 familyEdges）。
 func (p *proxy) dnsEdges(host string) []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -1773,11 +1838,12 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 			time.Sleep(100 * time.Millisecond)
 		}
 		if len(ips) == 0 {
-			// 清单外的域（如 opengraph.githubassets.com 这类资源子域）扫描永远不会给边缘，
-			// 旧实现到这里直接 502，而每次 502 之前还要在冷启动窗口空等 10 秒、
-			// 之后连同 30 秒的重试一起占着连接——仓库页因此每次都白拖一截。
+			// 清单外的域（如独立资源子域）扫描永远不会给边缘，旧实现到这里直接 502，
+			// 而每次 502 之前还要在冷启动窗口空等 10 秒、之后连同 30 秒的重试一起占着连接。
 			// 根因是拿「扫描表」回答「这个域现在能不能上」，可扫描表的输入本来只有 -domains 清单。
-			// 清单外的域属于按需解析：用系统解析取真实地址，再照常经真实拨号验证，不预置清单。
+			// 所以做法是「按需解析取真实地址 + 照常真实拨号」，不预置清单、也不跨域借边缘
+			// （跨域借在 2026-12-21 00:34 被证伪过：借来的地址只签别的域，握手被 x509 拒掉）。
+			// 常驻需求的域（如 opengraph.githubassets.com）应当直接进 GHRP_DOMAINS 由扫描线自己验。
 			if dns := p.dnsEdges(host); len(dns) > 0 {
 				log.Printf("该域不在扫描清单，改用系统解析取候选（%s → %d 条）", host, len(dns))
 				ips = dns

@@ -1809,6 +1809,20 @@ if (-not (Test-Path -LiteralPath $mainGo)) {
     if ($mg -notmatch '超预算，不判死') { $leaseBad += '预试超时没有「不判死、保留偏好」的分支' }
     if ($mg -notmatch 'func \(p \*proxy\) dnsEdges\(') { $leaseBad += '没有 dnsEdges（清单外域按需解析）' }
     if ($mg -match '扫描表里该域暂无可用边缘') { $leaseBad += '清单外的域仍直接报无边缘（应走系统解析）' }
+    # 清单外/弱解析资源域的正路：同族候选只进候选面，验活仍按本域自己的证书判据。
+    if ($mg -notmatch 'func \(p \*proxy\) familyCandidates\(') { $leaseBad += '没有 familyCandidates（同族资源域的 v6 活位补不进候选面）' }
+    if ($mg -notmatch 'HasSuffix\(host, "\.githubassets\.com"\)') { $leaseBad += 'familyCandidates 没限定通配证书的资源族（github.com 系跨 host 借用已被证伪）' }
+    $ixFam2 = $mg.IndexOf('for _, ip := range p.familyCandidates(host)')
+    $ixHint = $mg.IndexOf('func (p *proxy) poolFor(')
+    if ($ixFam2 -lt 0 -or $ixHint -lt 0 -or $ixFam2 -lt $ixHint) { $leaseBad += '同族候选没接在候选池 poolFor 里（或接到了拨号直连路径上）' }
+    $cf = Join-Path $Root 'config.conf'
+    if (-not (Test-Path -LiteralPath $cf)) {
+        $leaseBad += '缺 config.conf'
+    } else {
+        $cft = [IO.File]::ReadAllText($cf, [Text.Encoding]::UTF8)
+        if ($cft -notmatch 'GHRP_DOMAINS="[^"]*opengraph\.githubassets\.com') { $leaseBad += 'GHRP_DOMAINS 缺 opengraph.githubassets.com（每个页面都请求它，缺了必然拖慢首屏）' }
+        if ($cft -notmatch 'DOM_STATIC="[^"]*opengraph\.githubassets\.com') { $leaseBad += 'DOM_STATIC 缺 opengraph.githubassets.com（分组与清单不一致）' }
+    }
     if ($leaseBad.Count -gt 0) {
         Add-Result 'FAIL' ('选路口径回退了：' + ($leaseBad -join '；'))
     } else {

@@ -1,3 +1,17 @@
+## 5 系最终预览版（build 363 修订四，版本号不变）：资源字节落存储，opengraph 进清单并按同族候选验活
+
+- **现象一（存储）**：`/data/local/tmp/ghsni/http` 里堆着 JS/CSS/头像；系统一清、重启一过全没，页面该白还是白。用户原话：「为什么是缓存呢？我记得我之前让你弄过一个存储目录」。
+- **根因一**：`cache.go` 的 `cacheDir()` 不是独立配置，而是按 `-scanstate` 的父目录推导；而 `scanstate` 在 `/data/local/tmp/ghsni/scan` —— 整层资源被顺带放进了**缓存盘**。
+- **根因二（搬进存储时撞到的硬墙）**：`/data/adb` 是 `0700 root`，ghrp 在 `loadCA` 之后 `Setuid 2000`，连 `stat` 都是 EACCES，进程当场 fatal：`资源存储目录不存在…stat /data/adb/github-sni-bypass/http: permission denied`。
+- **修法一**：新增 `-cache`（**必填**，缺省即 fatal，不许静默回落 tmp）+ `checkStoreDir()` 开机自证可写；真身落 `/data/adb/github-sni-bypass/http`，另在 `/data/local/ghsni-store` bind 一个入口给降权进程写（字节仍落在 `/data/adb`）；卸载先摘挂再删真身（§32 对称）。
+- **实测一**：同一 URL 首请求 `0.316s`（上游），二次命中 `0.003s`（存储），快 100 倍；`2.1M` 资源已在 `/data/adb/github-sni-bypass/http`；旧 tmp 缓存已清。
+- **现象二（opengraph）**：`github.com` 每页都请求 `opengraph.githubassets.com`（og:image），该域 502/十几秒。
+- **根因三**：该域**不在** `GHRP_DOMAINS`（35 域里 githubassets 只有 `github.githubassets.com` 一条），从未为它解析、扫描过；系统解析在 Android 上又给不出结果。实测它的 DNS 只给 v4 `185.199.10x.154`（8s 超时 / 一条 `ssl=1` 证书失败），而真正能跑通的 `2606:50c0::215` 只存在于兄弟域的实测活位里。
+- **修法二（与其他域同一套机制，不单独造车）**：① 把它补进 `GHRP_DOMAINS` 与 `DOM_STATIC`（**现 36 域**，hosts 72 行）；② `isFastlyFamily` 由逐域名点名改为按 `*.githubassets.com` 后缀判族；③ `familyCandidates()` —— 资源族（`*.githubassets.com` / `*.githubusercontent.com`，证书为通配）里兄弟域的实测活位只作**本域待测候选**，必须由扫描线用本域 SNI/证书真握手通过才进可用集；`github.com` 系（单域证书）不在此列（2026-12-21 00:34 已证伪跨 host 借用）。
+- **实测二**：扫描表得到 `2606:50c0:8003::215 936ms`、`::8000::215 1283ms`、`::8001::215 1651ms`、`::8002::215 2062ms`；请求三次 `200 / 71128 B`，`0.89s / 0.96s / 1.10s`（改前 12–17s，或直接 502）。日志同时留下判死证据：`判死样例 opengraph.githubassets.com 185.199.110.154: 握手:EOF`。
+- **防回退闸**：`check.ps1` 第 33 项（存储口径：`-cache` 必填并指向 `/data/adb`、必须 bind、必须交出属主，任一缺失 FAIL）；第 32 项新增同族候选三条判据（存在、限定通配证书族、只接在 `poolFor` 候选面而不是拨号直连）。三项均已自证：改回 tmp / 删掉 bind / 把同族候选接错位置，都会 FAIL。
+- **影响面**：`src/ghrp/{main.go,cache.go,scanner.go}`、`lib/ghrp.sh`、`uninstall.sh`、`config.conf`、`tools/check.ps1`。转发、竞速宽度、令牌闸、证书链、ciadpi 参数、nat 规则一行未改；版本号仍 363。
+
 ## 5 系最终预览版（build 363 修订二，版本号不变）：选路改域级租约，搜索页不再白屏
 
 - **现象**：打开 GitHub 站内搜索页（`github.com/search?q=…`）先白屏，刷新几次就正常；页面本身是加载出来的，只是内容区空着。同期日志：`14:34:15` 一秒内 `github.com` 上 **15 条并发请求**全部 502（`url=/search`、`/search/count` ×9、`/notifications/indicator`、`/github-copilot/chat`），`wait` 都在 **3.2s** 左右、`err=context canceled`；`/search/warm_blackbird_caches` 8.6s `context deadline exceeded`。就绪耗时连成 2.6s → 8.6s 的斜坡。
