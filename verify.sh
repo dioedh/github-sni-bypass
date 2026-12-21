@@ -70,22 +70,26 @@ fi
 #    路径判据匹配不到，哨兵明明在跑（PID 27122）却被判「实例数 0」。cmdline 是 argv 原文，不截断。
 #    计数口径只认「解释器直接起本体」（argv[0]=sh/mksh 且 argv[1]=模块内的脚本）或二进制本体，
 #    排除 `su -c` / `sh -c` 里出现的同名字符串，避免把检测命令自己数进去。
-for p in sentinel.sh ciadpi; do
-  n=0
-  for d in /proc/[0-9]*; do
-    [ -r "$d/cmdline" ] || continue
-    _cl=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
-    case "$p" in
-      ciadpi) case "$_cl" in *"/github-sni-bypass/ciadpi"*|"ciadpi "*|"ciadpi") n=$((n+1)) ;; esac ;;
-      *)      case "$_cl" in *"/github-sni-bypass/$p"*) case "$_cl" in *" -c "*) ;; *) n=$((n+1)) ;; esac ;; esac ;;
-    esac
+#    计数放进子 shell（函数体自带变量），不复用外层 p / n / d，避免与外层同名变量互相污染
+#    （2026-12-21 18:07 现场：同一段判据单独跑 n=1，放进 verify 里却数出 0）。
+_cnt=$( _cnt_do() {
+  _g=0
+  for _f in /proc/[0-9]*; do
+    _c=$(tr '\0' ' ' < "$_f/cmdline" 2>/dev/null)
+    case "$_c" in *"$1"*) case "$_c" in *" -c "*) ;; *) _g=$((_g+1)) ;; esac ;; esac
   done
-  if [ "$n" = "1" ]; then
-    ck "进程 $p" 0 "1 个实例"
-  else
-    ck "进程 $p" 1 "实例数 $n（应为 1）"
-  fi
-done
+  echo "$_g"
+}; _cnt_do "$MOD/sentinel.sh" )
+if [ "$_cnt" = "1" ]; then ck "进程 sentinel.sh" 0 "1 个实例"; else ck "进程 sentinel.sh" 1 "实例数 $_cnt（应为 1）"; fi
+_cnt=$( _cnt_do() {
+  _g=0
+  for _f in /proc/[0-9]*; do
+    _c=$(tr '\0' ' ' < "$_f/cmdline" 2>/dev/null)
+    case "$_c" in "ciadpi "*|*"/github-sni-bypass/ciadpi"*) _g=$((_g+1)) ;; esac
+  done
+  echo "$_g"
+}; _cnt_do x )
+if [ "$_cnt" = "1" ]; then ck "进程 ciadpi" 0 "1 个实例"; else ck "进程 ciadpi" 1 "实例数 $_cnt（应为 1）"; fi
 
 # 3) 分片入口在听 1081
 if awk 'NR>1{split($2,a,":"); if (a[2]=="0439" && $4=="0A") c++} END{print c+0}' /proc/net/tcp 2>/dev/null | grep -q '^[1-9]'; then
