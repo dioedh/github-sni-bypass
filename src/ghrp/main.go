@@ -1616,6 +1616,56 @@ func (p *proxy) forget(host string) {
 	p.resMu.Unlock()
 }
 
+// clearEdgeFailHost 撤掉一个域在判死表里的全部记录，返回撤掉的条数。
+//
+// 为什么必须撤（2026-12-21 21:46 现场，手机侧日志逐条可查）：链路对 GitHub 443 的一次
+// 集中封锁里，16 条候选在 2 分 35 秒内被逐条判死、每条记满 10 分钟；封锁第 3 分钟就过去了，
+// 而判死表还压着它们，池子归零 → 之后每一枪都「全部候选失败（16 个）」→ 整站 502，
+// 要等一个从没被写进表的 IP 出现才恢复。用户看到的正是「上不了 GitHub，过一阵自己好了」。
+//
+// 撤表的依据不是「放宽判据」：单条 IP 在竞速里失败一次，仍然照原样判死、照原样记时长。
+// 只有走到这一步（本域本轮全部候选都试过且全失败）才撤——那一刻「这条 IP 此刻不可用」
+// 这个结论本身就是不可信的（封锁会把整段同时挂住），继续留着只会让池子自锁。
+func (p *proxy) clearEdgeFailHost(host string) int {
+	if host == "" {
+		return 0
+	}
+	pre := host + "|"
+	p.edgeMu.Lock()
+	n := 0
+	for k := range p.edges {
+		if strings.HasPrefix(k, pre) {
+			delete(p.edges, k)
+			n++
+		}
+	}
+	p.edgeMu.Unlock()
+	if n == 0 || p.edgePath == "" {
+		return n
+	}
+	// 落盘同步重写，否则重启后旧记录又被 loadEdgeFail 读回来压住新池。
+	now := time.Now()
+	var b strings.Builder
+	p.edgeMu.Lock()
+	for k, st := range p.edges {
+		if st == nil || st.deadAt.IsZero() || st.ttl <= 0 {
+			continue
+		}
+		if now.Sub(st.deadAt) >= st.ttl {
+			continue
+		}
+		h, ip, ok := strings.Cut(k, "|")
+		if !ok || h == "" || ip == "" {
+			continue
+		}
+		b.WriteString(h + "\t" + ip + "\t" + strconv.FormatInt(st.deadAt.Unix(), 10) + "\t" +
+			strconv.FormatInt(int64(st.ttl/time.Second), 10) + "\n")
+	}
+	p.edgeMu.Unlock()
+	_ = os.WriteFile(p.edgePath, []byte(b.String()), 0o666)
+	return n
+}
+
 // hintFor 读启动快照。加锁是因为 -hintfile 会在运行期原地换池（见 watchHint），
 // 而 resolve 在每条连接里都可能读这张表；无锁读 map 会直接触发 runtime 的并发写检测。
 func (p *proxy) hintFor(host string) []string {
@@ -2135,6 +2185,11 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 		lastErr = errors.New("上游无可用 IP")
 	}
 	p.forget(host)
+	// 整域已无路可走：撤掉本域全部判死记录，让下一枪能重新试。
+	// 不撤的后果见 clearEdgeFailHost 注释（封锁结束后仍被压 10 分钟，整站 502）。
+	if n := p.clearEdgeFailHost(host); n > 0 {
+		log.Printf("上游 %s 全部候选失败（%d 个）：撤掉该域 %d 条判死记录，下一枪重新试", host, len(ips), n)
+	}
 	p.kickScan(host)
 	log.Printf("上游 %s 全部候选失败（%d 个），已丢弃解析缓存", host, len(ips))
 	return nil, "", lastErr

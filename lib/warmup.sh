@@ -25,7 +25,9 @@ fi
 echo $$ > "$LOCK/pid" 2>/dev/null
 trap 'rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM HUP
 
-sleep 6
+# 等 ghrp 把 443 与解析接管挂上去。旧实现硬编码 6s，而 service.sh 起 ciadpi 时已有
+# 「等到 pidof 命中」的等待，ghrp 就绪实测在 2–3s，多出来的纯属白等，故降到 3s 并留配置口。
+sleep "${ST_WARMUP_DELAY:-3}"
 _wu_t=${ST_WARMUP_T:-8}
 _wu_ok=0
 _wu_bad=""
@@ -58,13 +60,40 @@ if [ -f "$HINT" ] && [ "$_wu_need" -gt 0 ]; then
   log "预热建池：快照不可用（覆盖 $_have/$_wu_need 域，${_age}s 前，TTL ${HINT_TTL}s）"
 fi
 
+# 并发预热（v5.9.7 根因修）。旧实现 36 个域串行、每域最多 -m 8s：现场 bootprobe.log
+# 记的是「服务起来后 up=3s..up=24s 全是 000，up=25s 才第一个 200」，也就是开机后要有
+# 二十多秒才点得开 GitHub。这二十几秒不是等网络，是等 ciadpi 把每个目标 IP 的分片参数
+# 现场试出来（它按 IP 缓存、冷启动为空），串行的代价就是 36 份等待叠加。
+# 改成 6 路并发（ST_WARMUP_PARA 可调）：总等待从「域数 × 单域耗时」降到「域数 / 路数 × 单域耗时」，
+# 且并发上限压在 ciadpi 的连接上限（ST_CIADPI_MAXCONN）之下，不会把它自己打满。
+_WU_OUT=/data/local/tmp/ghsni/warm.out
+: > "$_WU_OUT" 2>/dev/null
+[ -w "$_WU_OUT" ] || _WU_OUT=/data/adb/github-sni-bypass/warm.out
+: > "$_WU_OUT" 2>/dev/null
+_WU_PARA=${ST_WARMUP_PARA:-6}
+case "$_WU_PARA" in ''|*[!0-9]*) _WU_PARA=6 ;; esac
+[ "$_WU_PARA" -lt 1 ] 2>/dev/null && _WU_PARA=1
+[ "$_WU_PARA" -gt 12 ] 2>/dev/null && _WU_PARA=12
+_wu_n=0
 for _wd in $_wu_list; do
-  _wc=$(su 2000 -c "curl -s -o /dev/null -m $_wu_t -w '%{http_code} %{time_total}' https://$_wd/" 2>/dev/null)
-  case "$_wc" in
-    2*|3*|4*) _wu_ok=$((_wu_ok + 1)) ;;
-    *) _wu_bad="$_wu_bad $_wd(${_wc%% *})" ;;
-  esac
+  (
+    _wc=$(su 2000 -c "curl -s -o /dev/null -m $_wu_t -w '%{http_code}' https://$_wd/" 2>/dev/null)
+    case "$_wc" in
+      2*|3*|4*) echo "OK $_wd -" >> "$_WU_OUT" 2>/dev/null ;;
+      *) echo "NO $_wd ${_wc:-000}" >> "$_WU_OUT" 2>/dev/null ;;
+    esac
+  ) </dev/null >/dev/null 2>&1 &
+  _wu_n=$((_wu_n + 1))
+  [ $((_wu_n % _WU_PARA)) -eq 0 ] && wait
 done
+wait
+while read -r _wu_st _wu_d _wu_cd; do
+  case "$_wu_st" in
+    OK) _wu_ok=$((_wu_ok + 1)) ;;
+    NO) _wu_bad="$_wu_bad $_wu_d($_wu_cd)" ;;
+  esac
+done < "$_WU_OUT"
+rm -f "$_WU_OUT" 2>/dev/null
 log "预热：$_wu_ok 个域已把 -A 参数写进 IP 缓存${_wu_bad:+；仍不通：$_wu_bad}"
 # 预热证据另存一个戳。日志按大小轮转（ghsni.log → .1），一次轮转就把
 # 「预热已跑」这条唯一证据切走，检测侧只能看到"没预热"。
