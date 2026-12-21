@@ -97,6 +97,22 @@ ghrp_start() {
   [ "$(printf '%s' "$_gp_z" | cut -c1)" = '-' ] && _gp_off=$(( 0 - _gp_off ))
   # -mirror：下载域改用镜像站前缀（镜像站/https://域/path）。config 空格分隔，ghrp 收逗号分隔。
   _gp_mirror=$(printf '%s' "${RS_MIRROR:-}" | tr ' ' ',')
+  # -cache：资源存储目录（存储，不是缓存）。真身必须在 /data/adb/<id>/http：
+  # 这一层是「跨重启、跨客户端共用」的资产，落在 /data/local/tmp 会被系统清掉，
+  # 等于每次清完缓存、每次换客户端都要把同一批 JS/CSS 重下一遍，页面该白还是白。
+  #
+  # 为什么还要 bind 一下：/data/adb 是 0700 root，ghrp 在 loadCA 之后 Setuid 到 2000，
+  # 连进这个目录都不许（实测 stat 直接 EACCES，进程当场 fatal）。所以真身留在存储，
+  # 另在 /data/local/ghsni-store 挂一个入口给它写——写进去的字节落在 /data/adb 上，
+  # 重启、清缓存都不丢。忘了 bind 就起不来，check.ps1 第 33 项守着这条。
+  _gp_store_real=/data/adb/github-sni-bypass/http
+  _gp_store=/data/local/ghsni-store
+  mkdir -p "$_gp_store_real" "$_gp_store" 2>/dev/null
+  if ! mount | grep -q " on $_gp_store "; then
+    mount --bind "$_gp_store_real" "$_gp_store" 2>/dev/null
+  fi
+  chown 2000:2000 "$_gp_store" 2>/dev/null
+  chmod 0700 "$_gp_store" 2>/dev/null
   nohup "$MODDIR/bin/ghrp" -addr "127.0.0.1:$_gp" -ca /data/adb/github-sni-bypass/ca \
     -utcoffset "$_gp_off" \
     -mirror "$_gp_mirror" \
@@ -108,6 +124,7 @@ ghrp_start() {
     -hintfile "$_gp_live" \
     -edgefail "$_gp_edge" \
     -scanstate "$_gp_scan" \
+    -cache "$_gp_store" \
     -seed "$_gp_seed" \
     </dev/null >/dev/null 2>&1 &
   _i=0

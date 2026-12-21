@@ -1816,6 +1816,36 @@ if (-not (Test-Path -LiteralPath $mainGo)) {
     }
 }
 
+# 33) 资源字节必须落「存储」，不许落 tmp 缓存盘
+#     现场（2026-12-21）：cache.go 让缓存目录跟着 -scanstate 推导，而 scanstate 在
+#     /data/local/tmp/ghsni/，于是整层资源 JS/CSS/头像被放进了缓存盘 —— 系统一清、
+#     重启一过就全没，页面照样白屏。这条判据盯三件事：启动脚本显式给 -cache 且指向
+#     /data/adb/、Go 侧不再用 scanPath 推导、目录可用性开机自证。
+$ghrpSh = Join-Path $Root 'lib\ghrp.sh'
+$cacheGo = Join-Path $Root 'src\ghrp\cache.go'
+$storeBad = @()
+if (-not (Test-Path -LiteralPath $ghrpSh)) {
+    $storeBad += '缺 lib/ghrp.sh'
+} else {
+    $sh = [IO.File]::ReadAllText($ghrpSh, [Text.Encoding]::UTF8)
+    if ($sh -notmatch '-cache\s+"\$_gp_store"') { $storeBad += '启动参数没传 -cache（资源会退化成 tmp 缓存）' }
+    if ($sh -notmatch 'gp_store_real=/data/adb/github-sni-bypass/http') { $storeBad += '资源真身没落在 /data/adb（存储应 root 独占、重建不丢）' }
+    if ($sh -notmatch 'mount --bind\s+"\$_gp_store_real"\s+"\$_gp_store"') { $storeBad += '没把存储 bind 给降权进程（/data/adb 是 0700 root，uid 2000 进不去）' }
+    if ($sh -notmatch 'chown 2000:2000\s+"\$_gp_store"') { $storeBad += '存储入口没交给降权用户 2000（Setuid 后写不进）' }
+}
+if (-not (Test-Path -LiteralPath $cacheGo)) {
+    $storeBad += '缺 src/ghrp/cache.go'
+} else {
+    $cg = [IO.File]::ReadAllText($cacheGo, [Text.Encoding]::UTF8)
+    if ($cg -match 'filepath\.Dir\(p\.scanPath\)') { $storeBad += 'cacheDir 仍按 scanPath 推导（旧口径）' }
+    if ($cg -notmatch 'func \(p \*proxy\) checkStoreDir\(') { $storeBad += '没有 checkStoreDir 开机自证' }
+}
+if ($storeBad.Count -gt 0) {
+    Add-Result 'FAIL' ('资源存储口径回退了：' + ($storeBad -join '；'))
+} else {
+    Add-Result 'OK' '资源字节落存储：启动参数显式 -cache /data/adb/<id>/http，属主降权用户，开机自证可写'
+}
+
 # 28) 输出
 $out | ForEach-Object { Write-Output $_ }
 Write-Output ("--- 检查结束: {0} 项失败, {1} 项警告 ---" -f $script:fail, $script:warn)

@@ -467,6 +467,7 @@ func main() {
 	fdirect := flag.String("direct", "", "直连域名（后缀匹配）：这些域先直连，失败再走 SOCKS")
 	edgeFail := flag.String("edgefail", "", "坏边缘表的落盘文件（留空则只在内存；降权进程写不进 /data/adb，故落在 /data/local/tmp）")
 	scanState := flag.String("scanstate", "", "扫描结果的落盘文件（留空则只在内存）。重启是重启、不是换网，上一轮验过的名单必须读回来，不能每次开机都全量重扫")
+	storeDir := flag.String("cache", "", "资源存储目录（存储，不是缓存）：落在 /data/adb/<id>/http，root 独占、重建不丢。必填")
 	domains := flag.String("domains", "", "受管域名清单（逗号分隔），真源是 config.conf 的 GHRP_DOMAINS")
 	utcOffset := flag.Int("utcoffset", -1, "日志时间的本地时区偏移（秒，东八区=28800）；-1 表示沿用 time.Local")
 	flag.Parse()
@@ -536,7 +537,7 @@ func main() {
 	}
 	log.SetFlags(log.LstdFlags)
 
-	p := &proxy{allowed: splitList(*allow), seed: splitList(*seed), direct: splitList(*fdirect), cliHint: parseHint(*hint), mirrorOK: parseMirrorHint(*hint), hintPath: strings.TrimSpace(*hintFile), edgePath: strings.TrimSpace(*edgeFail), scanPath: strings.TrimSpace(*scanState),
+	p := &proxy{allowed: splitList(*allow), seed: splitList(*seed), direct: splitList(*fdirect), cliHint: parseHint(*hint), mirrorOK: parseMirrorHint(*hint), hintPath: strings.TrimSpace(*hintFile), edgePath: strings.TrimSpace(*edgeFail), scanPath: strings.TrimSpace(*scanState), cacheRoot: strings.TrimSpace(*storeDir),
 		certs: map[string]*tls.Certificate{}, resCache: map[string]resEntry{}, pref: map[string]string{}, edges: map[string]*edgeState{}, verified: map[string]time.Time{}, lease: map[string]time.Time{}}
 	// 扫描层要在降权之前建好（补扫时读状态目录是 root 权限），但扫描本身在后台线程跑。
 	p.scan = newScanIndex()
@@ -622,6 +623,12 @@ func main() {
 	// -init / -probe / -roots 三个自检口在脚本里以 root 跑，不降权。
 	if err := demote(*uidFlag); err != nil {
 		fatal("降权失败: %v", err)
+	}
+	// 资源存储目录必须由启动脚本以 root 建好并交给降权用户（0700、属主 2000），
+	// 这里只做可用性自证：拿不到就当场起不来，绝不静默回落到 tmp 缓存盘。
+	// 口径：这份字节是存储不是缓存 —— 跨重启、跨客户端共用，清掉就得重下一遍。
+	if err := p.checkStoreDir(); err != nil {
+		fatal("%v", err)
 	}
 	ch := make(chan net.Conn, 64)
 	go p.acceptLoop(ln, ch, *pass)

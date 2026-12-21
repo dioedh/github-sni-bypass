@@ -17,6 +17,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -64,23 +65,40 @@ type cacheMeta struct {
 	TTL    int64       `json:"ttl"`
 }
 
-// cacheDir 让缓存目录跟着 scanstate 走：两者同属「跨重启保留的本机状态」。
+// cacheDir 是资源存储的目录（存储，不是缓存）。
 //
-// 所有落盘状态统一收在同一个根目录 <根>/ghsni/ 下，但每类仍然各自独立成文件/子目录
-// （http/ 资源、meta.json 权威段、scan 扫描结果、edgefail 坏边缘、hint 候选快照、
-// ciadpi.params 分片参数、probe 探测），不许混写进同一个文件——
-// 混在一个文件里，任何一类的清理或格式变化都会连带毁掉其余几类。
+// 口径（2026-12-21 纠正）：这份字节是「跨重启、跨客户端共用」的资产，属于存储，
+// 必须落在 /data/adb/<id>/http，由 root 独占、模块重建不丢；
+// 旧实现按 scanPath 的父目录推导，而 scanstate 在 /data/local/tmp/ghsni/，
+// 于是整层资源被放进了缓存盘——系统一清、重启一过就全没了，
+// 「换个客户端还得把同一批 JS/CSS 重下一遍」这件事根本没解决。
+// 现在只认启动参数 -cache，没给就当场起不来，绝不静默落到 tmp 上去。
 func (p *proxy) cacheDir() string {
-	if p.cacheRoot != "" {
-		return p.cacheRoot
-	}
-	d := "/data/local/tmp"
-	if p.scanPath != "" {
-		d = filepath.Dir(p.scanPath)
-	}
-	// scanPath 现在就在 <根>/ghsni/scan，所以根的父目录再拼 ghsni/http。
-	p.cacheRoot = filepath.Join(d, "http")
 	return p.cacheRoot
+}
+
+// checkStoreDir 自证存储目录真的可写。
+//
+// 为什么必须自证：这份目录在 /data/adb 下由 root 建立，而进程降权到 uid 2000 之后才写；
+// 属主或权限一错，每一条资源都会「读不到、也写不进」，表面上跟上游故障长得一模一样，
+// 只会看到页面继续白屏、日志里没有任何一句抱怨。宁可开机就 fatal 报清楚，也不要静默降级。
+func (p *proxy) checkStoreDir() error {
+	if p.cacheRoot == "" {
+		return fmt.Errorf("未指定 -cache：资源存储目录必填（/data/adb/<id>/http）。留空会退化回 tmp 缓存盘，重建即丢，不再是存储")
+	}
+	st, err := os.Stat(p.cacheRoot)
+	if err != nil {
+		return fmt.Errorf("资源存储目录不存在（启动脚本须以 root 建好并 chown 给降权用户）%s: %w", p.cacheRoot, err)
+	}
+	if !st.IsDir() {
+		return fmt.Errorf("资源存储路径不是目录: %s", p.cacheRoot)
+	}
+	probe := filepath.Join(p.cacheRoot, ".wprobe")
+	if err := os.WriteFile(probe, []byte("1"), 0o600); err != nil {
+		return fmt.Errorf("资源存储目录不可写（属主须为降权用户 2000）%s: %w", p.cacheRoot, err)
+	}
+	os.Remove(probe)
+	return nil
 }
 
 // encRank 给内容编码排优先级：压得越狠越优先保留。

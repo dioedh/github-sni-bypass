@@ -135,6 +135,10 @@ if [ -d "$FF_PREFS_DIR" ] && ! pidof "$FF_PKG" >/dev/null 2>&1; then
   done
 fi
 
+# ghrp 的资源存储入口是 bind 挂载：必须先摘挂再删真身，否则删掉的是挂载点视图、
+# 真身 inode 仍被挂着的那个目录占着，卸载后留一个指向已删目录的挂载（§32 安装卸载对称）。
+umount /data/local/ghsni-store 2>/dev/null
+rmdir /data/local/ghsni-store 2>/dev/null
 # v3.7.0：运行期状态全在 /data/adb/github-sni-bypass/ 一个目录里，整目录删掉就干净了。
 # 以前是一长串 rm 列表，每次新增状态文件都要记得来改这里，漏一次就留渣。现在没有这个维护点。
 rm -rf /data/adb/github-sni-bypass
