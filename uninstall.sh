@@ -6,6 +6,8 @@
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 [ -f "$MODDIR/lib/cover.sh" ] && . "$MODDIR/lib/cover.sh"
+# 停 ciadpi 的唯一实现（TERM → 等 3s → KILL）：-y 参数表只在正常退出时落盘。
+[ -f "$MODDIR/lib/proc.sh" ] && . "$MODDIR/lib/proc.sh"
 CIPORT=${CIPORT:-1081}
 
 # 先停哨兵，否则它会把服务重新拉起来
@@ -20,10 +22,10 @@ for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/github-sni-bypass\/sentinel\.sh
 done
 
 if [ -f /data/local/tmp/ciadpi.pid ]; then
-  kill -9 "$(cat /data/local/tmp/ciadpi.pid)" 2>/dev/null
   rm -f /data/local/tmp/ciadpi.pid
 fi
-for p in $(pidof ciadpi); do kill -9 "$p" 2>/dev/null; done
+# 卸载也要优雅停：参数表留在 /data/adb 的存储里，重装后不必从零重试每条 IP。
+ciadpi_stop
 
 # 删掉本模块的重定向规则（v1.6.1：只删「指到本端口」的那些）
 # 以前是「凡是带 --dport 443 的规则全删」，用户再装别的代理模块时会把对方的规则一起清掉。

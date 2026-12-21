@@ -1,3 +1,20 @@
+## 5 系最终预览版（build 363）：动态规则回收真正生效，ciadpi 参数表不再归零
+
+- **现象一（nat 表膨胀）**：`iptables -t nat -S OUTPUT | grep -- '--comment ghsni-dyn'` = **1874 行**，`sort -u` 后只剩 **174** 条；单条 `-d 20.85.130.105/32 …` 重复 **459 份**、`20.27.177.121` 459 份、`20.99.227.183` 287 份。每 60 秒涨一层，越跑越卡。
+- **证据一**：看进程栈时发现 nat 表被挂住的调用占着 xtables 锁——`iptables -t nat -N AE_OUT` 这类调用有 20 多个挂在父进程已退成 1 的孤儿态、最久 26 分钟，`iptables -S` 读一次几十秒，`iptables-restore` 排队 2 分 39 秒拿不到锁。表本身接近 2200 行时，每次写入都要重写整表。
+- **根因一**：`hosts-conf.sh` 的 `dyn_flush()` 先 `IFS='<换行>'` 再 `for _r in $_rules; do iptables -t nat $_r`——同一份 IFS 让整行规格**不再按空格分词**，iptables 收到的是一个首尾连在一起的巨型单参数，每条 `-D` 都失败、又被 `2>/dev/null` 吞掉，回收恒报 0 条。于是每轮 tick「删 0 条、再插 174 条」，重复一层层堆。最小复现：3 行变量循环删除 0/3 成功；默认 IFS 下手工单条 `-D` rc=0；`while read -r spec` 管道形态可行。
+- **修法一**：`dyn_flush()` 改 `while read -r _r` 读行 → `set -- $_r` 按空格拆参数 → `iptables -w 5 -t nat "$@"`，规格清单落 `$GHSD/.dyn_flush.$$` 临时文件；`dyn_apply` 里原来 `dyn_flush >/dev/null` 把「一条也没删掉」一起吞了，改为**取返回值 + 复核剩余数**，`_fleft > 0` 时写 `log_h` 告警并放弃本轮重建（宁可不加，也不再叠一层）。
+- **现象二（参数表归零）**：`/data/adb/github-sni-bypass/ciadpi.params` 变 0 字节（mtime 04:03），旁边 1871 字节的 `.bak` 也没了；表现是每个站第一次访问又要转半天。
+- **根因二**：ciadpi 的 `-y` 参数表**只在正常退出时写盘**。`service.sh --stop` 与重启段早就是 TERM + 等待，但 `fallback.sh:88`、`uninstall.sh:23/26` 仍是 `kill -9`，一旦走到这两条路径，一个字节都不落盘。
+- **修法二**：`lib/proc.sh` 新增唯一实现 `ciadpi_stop()`（TERM → 15×0.2s → 仍活才 KILL）；`service.sh` 两处、`fallback.sh` 的 `fb_stop_all`、`uninstall.sh` 全部改调它，`fallback.sh` / `uninstall.sh` 各补 `. lib/proc.sh`。**停 ciadpi 只许有一个实现。**
+- **现场验证（改后实测，不是推断）**：
+  - `dyn_flush` 手动自证：改前回显恒 `0`，改后回显 `6`（真删掉了 6 条）。
+  - 清表：`iptables-save` → 过滤 `--comment ghsni-dyn` → `iptables-restore`，nat 表从 2224 行回到 **193 条**、动态规则 **0** 条。注意整表恢复会因别的模块 `-A bw_costly_rmnet_data2 -m quota2 ! --name …`（`! --name` 反转写法）在 `*filter` 段第 501 行报 `quota2: option "--name" cannot be inverted`，必须只取 `*nat` 段恢复。
+  - 重启后连测两轮哨兵：动态规则 **总数 6 / 唯一 6**，不再增长。
+  - 停止路径：`sh service.sh --stop` 后 `ciadpi.params` 立刻回到 **1965 字节 / 38 行**，首行样例 `4.225.11.199 443 0 1797822766 uploads.github.com`。
+  - 连通性：`api.github.com` 200 / 0.22s，`raw.githubusercontent.com` 200 / 0.22s，443 监听 v4=1 / v6=1。
+- **影响面**：只动动态规则回收、动态规则重建的失败保护、以及 ciadpi 的停止方式；转发、选路、竞速、令牌闸、证书、并发池 72 一行未改。
+
 ## 5 系最终预览版（build 362）：502 有据可查，日志换代不再抹证据
 
 - **现象**：模块日志 `/data/adb/github-sni-bypass/log` 里含 `502` **0 行**、含 `code=` **0 行**、含 `上游失败` **0 行**；`ghrp.log` 18213 行里 `code=` 1114 行全部来自慢请求记录，`ip=` **0 行**。也就是说：用户看到坏页面（502）时，日志里没有任何一行能说出「哪个域、哪一步、等了多久、什么错」。

@@ -13,6 +13,8 @@ MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 umask 022
 [ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
 [ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
+# 停 ciadpi 的唯一实现（TERM → 等 3s → KILL）在这里；kill -9 会把 -y 参数表一起丢掉。
+[ -f "$MODDIR/lib/proc.sh" ] && . "$MODDIR/lib/proc.sh"
 CIPORT=${CIPORT:-1081}
 COVERPORT=${COVERPORT:-443}
 FBS=/data/adb/github-sni-bypass/fb
@@ -85,7 +87,8 @@ fb_start_proxy() { # 走 service.sh 重建代理与规则
 }
 
 fb_stop_all() {
-  for p in $(pidof ciadpi); do kill -9 "$p" 2>/dev/null; done
+  # 一律走 ciadpi_stop：这里原来 kill -9，等于每跑一次一键净空就把 -y 参数表打空。
+  ciadpi_stop
   rm -f "$PIDS"
   if [ -f /data/adb/github-sni-bypass/st.pid ]; then
     kill -9 "$(cat /data/adb/github-sni-bypass/st.pid)" 2>/dev/null

@@ -84,15 +84,19 @@ dyn_wanted() {
 # 命中自己这条，被 REDIRECT 回 127.0.0.1:443 打它自己，环里每次复制，几秒灌满 ciadpi 池。
 dyn_flush() {
   _n=0
-  _rules=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--comment ghsni-dyn' | sed 's/^-A /-D /')
-  _ifs=$IFS
-  IFS='
-'
-  for _r in $_rules; do
+  _fl="$GHSD/.dyn_flush.$$"
+  iptables -w 5 -t nat -S OUTPUT 2>/dev/null | grep -- '--comment ghsni-dyn' | sed 's/^-A /-D /' > "$_fl" 2>/dev/null
+  # 必须 while read 读行、再用 set -- 按空格拆参数。
+  # 旧写法把 IFS 设成「只有换行」再 `for _r in $_rules`：行是分开了，但同一份 IFS 也让
+  # `$ _r` 不再按空格分词 → iptables 收到一个首尾连在一起的巨型单参数，每条 -D 都失败，
+  # 又被 2>/dev/null 吞掉，回收恒报 0 条；下一轮 tick 照样插回 174 条，重复就一层层堆起来
+  # （2026-12-21 现场：1874 行、去重只剩 174 条、单条最多 459 份）。
+  while read -r _r; do
     [ -n "$_r" ] || continue
-    iptables -t nat $_r 2>/dev/null && _n=$((_n + 1))
-  done
-  IFS=$_ifs
+    set -- $_r
+    iptables -w 5 -t nat "$@" 2>/dev/null && _n=$((_n + 1))
+  done < "$_fl"
+  rm -f "$_fl" 2>/dev/null
   echo "$_n"
 }
 
@@ -248,7 +252,14 @@ _dyn_apply_core() {
   # 全量回收再重建：按 ghsni-dyn 标记把现有动态 443 规则整表清掉（含异常中断留下的孤儿），
   # 再按 want 重插。旧写法按 DYNSTATE 逐条字面量 -D，owner 写法一变就匹配不上，
   # 孤儿留在表里就是自环源。
-  dyn_flush >/dev/null
+  _fdel=$(dyn_flush)
+  _fleft=$(iptables -w 5 -t nat -S OUTPUT 2>/dev/null | grep -c -- '--comment ghsni-dyn')
+  # 回收必须自证：删了多少、还剩多少。旧实现在这里 `>/dev/null` 把「一条也没删掉」
+  # 一起吞了，于是重复规则能一路堆到四位数量级而没人知道。
+  if [ "${_fleft:-0}" -gt 0 ] 2>/dev/null; then
+    log_h "动态网段：回收失败，删除 ${_fdel:-0} 条后仍剩 ${_fleft} 条 ghsni-dyn（本轮不重建，等下一轮重试）"
+    return 0
+  fi
   for ip in $want; do
     echo "$ip" >> "$DYNSTATE.new"
     # 每条插入前重新取锚点（uid0 RETURN 之后），不用「起始位置 + 序号」推算，

@@ -116,3 +116,19 @@ svc_pids() { # $1=模块目录
   done
 }
 
+
+# 优雅停 ciadpi：唯一实现，任何要停它的地方都调这里。
+#
+# 为什么不能 kill -9：ciadpi 的 -y 参数表只在「正常退出」时才写盘（实测 SIGTERM 后参数文件
+# 立刻从 0 变成按 IP 一条的记录；kill -9 则一个字节都不写）。这张表是每条 IP 试出来的分片
+# 参数，丢了就要逐条现场重试，用户侧就是「每个站第一次又转半天」。
+# 2026-12-21 现场：参数表 0 字节，正是因为上一轮以 kill -9 收场。
+# 顺序：TERM → 最多等 3 秒（15×0.2s）→ 仍在才 KILL。
+ciadpi_stop() {
+  [ -n "$(pidof ciadpi 2>/dev/null)" ] || return 0
+  for _cs_p in $(pidof ciadpi 2>/dev/null); do kill -TERM "$_cs_p" 2>/dev/null; done
+  _cs_i=0
+  while [ $_cs_i -lt 15 ] && [ -n "$(pidof ciadpi 2>/dev/null)" ]; do sleep 0.2 2>/dev/null || sleep 1; _cs_i=$((_cs_i + 1)); done
+  for _cs_p in $(pidof ciadpi 2>/dev/null); do kill -9 "$_cs_p" 2>/dev/null; done
+  return 0
+}

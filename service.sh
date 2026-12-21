@@ -138,12 +138,9 @@ if [ "${1:-}" = "--stop" ]; then
     esac
   done
   for _p in $(pidof ghrp 2>/dev/null); do kill -9 "$_p" 2>/dev/null; done
-  # ciadpi 用 TERM：它只在正常退出时把 -y 参数缓存写盘（见文件下部「停掉旧实例」）。
+  # ciadpi 只能优雅停：-y 参数表只在正常退出时写盘（唯一实现在 lib/proc.sh 的 ciadpi_stop）。
   # 这里清的是上次会话残留的实例，同样不能把参数缓存打掉。
-  for _p in $(pidof ciadpi 2>/dev/null); do kill -TERM "$_p" 2>/dev/null; done
-  _i=0
-  while [ $_i -lt 15 ] && [ -n "$(pidof ciadpi 2>/dev/null)" ]; do sleep 0.2; _i=$((_i+1)); done
-  for _p in $(pidof ciadpi 2>/dev/null); do kill -9 "$_p" 2>/dev/null; done
+  ciadpi_stop
   # 停机即清热文件：/data/local/tmp 是 shell_data_file，残留下来任何应用都能读到这份上游快照。
   # 清理放在停机入口，而不是等卸载，是为了「停了就不该留」——卸载也会走这里一次。
   rm -f /data/local/tmp/ghsni/hint 2>/dev/null
@@ -268,10 +265,8 @@ if [ -f "$PIDFILE" ]; then
   [ -n "$_op" ] && kill -TERM "$_op" 2>/dev/null
   rm -f "$PIDFILE"
 fi
-for p in $(pidof ciadpi); do kill -TERM "$p" 2>/dev/null; done
-_i=0
-while [ $_i -lt 15 ] && [ -n "$(pidof ciadpi)" ]; do sleep 0.2; _i=$((_i+1)); done
-for p in $(pidof ciadpi); do kill -9 "$p" 2>/dev/null; done
+# 与停机入口同一件事：唯一实现收在 lib/proc.sh 的 ciadpi_stop（TERM → 等 3s → KILL）。
+ciadpi_stop
 
 # 启动透明代理
 rm -f "${STATE_DIR:-/data/adb/github-sni-bypass}"/pb.* 2>/dev/null || true
