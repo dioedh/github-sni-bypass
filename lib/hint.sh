@@ -23,7 +23,7 @@
 #     ② 单枪通过不算稳。同一候选同轮连测两枪（hint_score 内部两次完整 TLS 复核），
 #        两枪都过才写 score；只过一枪的正是「池里记它通、ghrp 取用时已死」的来源。
 
-HINT_CACHE_TTL=${HINT_CACHE_TTL:-120}
+HINT_CACHE_TTL=${HINT_CACHE_TTL:-300}
 HINT_PROBE_TO=${HINT_PROBE_TO:-5}
 HINT_STABLE_TO=${HINT_STABLE_TO:-2}
 # 纯动态（v5.7.0）：不再内置任何段/末位经验值。候选地址只有三个来源——
@@ -64,7 +64,7 @@ SYSDNS_SRV_FILE=${SYSDNS_SRV_FILE:-${STATE_DIR:-/data/adb/github-sni-bypass}/sys
 
 # 缓存周期跟随解析记录的 TTL：取本轮 DoH 应答里的最小 TTL，夹在 TTL_MIN..TTL_MAX。
 # 对应 FastGithub 的 minTimeToLive 30s / maxTimeToLive 10min。
-TTL_MIN=${TTL_MIN:-30}
+TTL_MIN=${TTL_MIN:-300}
 TTL_MAX=${TTL_MAX:-600}
 
 # TCP 预筛超时（秒）：80 端口纯 TCP 连接计时，只判「连得上」，不做 TLS。
@@ -810,9 +810,9 @@ hint_build() {
   # 记录里没有 TTL（自定义源不回该字段）时保留 HINT_CACHE_TTL 默认值。
   _hb_ttl=$(sort -n "$_hb_dir/ttl" 2>/dev/null | awk 'NF && $1+0>0 { print $1; exit }')
   case "$_hb_ttl" in
-    ''|*[!0-9]*) _hb_ttl=${HINT_CACHE_TTL:-120} ;;
+    ''|*[!0-9]*) _hb_ttl=${HINT_CACHE_TTL:-300} ;;
     *)
-      [ "$_hb_ttl" -lt "${TTL_MIN:-30}" ] && _hb_ttl=${TTL_MIN:-30}
+      [ "$_hb_ttl" -lt "${TTL_MIN:-300}" ] && _hb_ttl=${TTL_MIN:-300}
       [ "$_hb_ttl" -gt "${TTL_MAX:-600}" ] && _hb_ttl=${TTL_MAX:-600}
       ;;
   esac
@@ -835,7 +835,7 @@ hint_build() {
 
 # cache_ttl → 当前生效的缓存周期（跟随上一轮解析记录的 TTL，缺失时回 HINT_CACHE_TTL）
 cache_ttl() {
-  _ct=${HINT_CACHE_TTL:-120}
+  _ct=${HINT_CACHE_TTL:-300}
   _ct_f="${STATE_DIR:-/data/adb/github-sni-bypass}/hint.ttl"
   if [ -s "$_ct_f" ]; then
     _ct_v=$(cat "$_ct_f" 2>/dev/null)

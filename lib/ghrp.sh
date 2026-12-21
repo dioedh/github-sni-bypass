@@ -44,7 +44,7 @@ ghrp_start() {
   # 启动路径不许重建快照（v5.3.1 根因修）：hint_build 是 18 域 × 每域最多 HINT_POOL_MAX
   # 条候选的真连探活，每条至少「1 次 TCP 预筛 + 2 次 TLS」，两次 TLS 之间还强制 sleep 2s
   # 限流，并发只有 HINT_PARA=5 路 → 实测这一段 270–284 秒（stage.log「反代启动 283810ms」）。
-  # 而 hint-all 的缓存周期只有 HINT_CACHE_TTL=120 秒，几乎每次启动都已过期，必走全量重建。
+  # 而 hint-all 的缓存周期是 HINT_CACHE_TTL=300 秒（5 分钟），启动时若已过期就要走全量重建。
   # 后果是 ghrp 还没监听、18 个受管域全部打不开，用户看到的就是"装个模块要等四五分钟"。
   # 改为：启动只读上一轮快照（纯文件读，毫秒级）立刻拉起 ghrp；重建丢后台，结果写回
   # hint-all 后 cp 到 -hintfile，由二进制 watchHint（20s 周期内容比对）原地换池。

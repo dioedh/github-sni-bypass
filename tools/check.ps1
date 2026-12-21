@@ -1755,6 +1755,41 @@ if (-not (Test-Path -LiteralPath $svcSh)) {
     }
 }
 
+# 31) 时长常量必须带单位：裸数字交给 context.WithTimeout 会被当成「纳秒」
+#     现场（2026-12-21）：fastProbeMs = 800 是 const 块里的无类型整数，被隐式转成
+#     time.Duration(800) = 800 纳秒，预试一进去就过期 —— 日志 `0ms 未建好` 1319 条、
+#     直取成功 0 条，缓存等于不存在，每条新连接都重新竞速。
+$goDir = Join-Path $Root 'src\ghrp'
+$goFiles = @(Get-ChildItem -LiteralPath $goDir -Filter '*.go' -File -ErrorAction SilentlyContinue)
+$bareConst = @{}
+foreach ($gf in $goFiles) {
+    foreach ($ln in [IO.File]::ReadAllLines($gf.FullName, [Text.Encoding]::UTF8)) {
+        if ($ln -match '^\s+([A-Za-z_]\w*)\s*=\s*\d+\s*$') { $bareConst[$Matches[1]] = $true }
+    }
+}
+$timeApiPat = 'context\.WithTimeout|context\.WithDeadline|time\.Sleep|time\.After|time\.Tick|NewTicker|NewTimer'
+$durBad = @()
+if ($goFiles.Count -eq 0) {
+    Add-Result 'WARN' '找不到 src\ghrp\*.go，跳过时长常量单位核对'
+} else {
+    foreach ($gf in $goFiles) {
+        $ln = 0
+        foreach ($line in [IO.File]::ReadAllLines($gf.FullName, [Text.Encoding]::UTF8)) {
+            $ln++
+            if ($line -match $timeApiPat) {
+                foreach ($k in $bareConst.Keys) {
+                    if ($line -match ('\b' + [regex]::Escape($k) + '\b')) { $durBad += ("{0}:{1} {2}" -f $gf.Name, $ln, $k) }
+                }
+            }
+        }
+    }
+    if ($durBad.Count -gt 0) {
+        Add-Result 'FAIL' ('时长常量写成裸数字（会被当成纳秒）：' + ($durBad -join '、') + '；写成 N * time.Millisecond')
+    } else {
+        Add-Result 'OK' ("时长常量带单位：{0} 个裸数字常量都没有喂给时间 API" -f $bareConst.Count)
+    }
+}
+
 # 28) 输出
 $out | ForEach-Object { Write-Output $_ }
 Write-Output ("--- 检查结束: {0} 项失败, {1} 项警告 ---" -f $script:fail, $script:warn)

@@ -3,4 +3,4 @@ name=GitHub SNI Bypass (ciadpi)
 version=5 系最终预览版
 versionCode=363
 author=Delete&
-description=5 系最终预览版（build 363）。回环反代接管受管 GitHub 域，ciadpi 分片绕 SNI 阻断；自签 CA 同步进系统库。五项终极验收是唯一判据，见 验收.md。502 留结构化记录，日志轮转留 .1；动态规则回收已生效。
+description=5 系最终预览版（build 363）。回环反代接管受管 GitHub 域，ciadpi 分片绕 SNI 阻断；自签 CA 同步进系统库。五项终极验收是唯一判据，见 验收.md。502 留结构化记录，日志轮转留 .1；缓存复用 5 分钟。
