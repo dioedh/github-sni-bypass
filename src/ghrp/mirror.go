@@ -145,6 +145,13 @@ func isFingerprinted(p string) bool {
 
 var headerPass = []string{
 	"Content-Type", "Content-Length", "Content-Encoding", "Content-Range",
+	// Content-Disposition 决定浏览器存盘时的文件名与「附件/内联」语义。
+	// release 资产的上游 URL 是 /github-production-release-asset/<id>/<uuid>，
+	// 路径本身没有任何扩展名，文件名只存在于这个头里（实测镜像站原样返回
+	// `attachment; filename=jq-linux-amd64`）。漏掉它，浏览器只能按路径末段
+	// 猜名，用户看到的就是「下的不是 zip / 不是原格式」——字节其实是完整的
+	// （实测 2,319,424B、ELF 头 7f454c46、sha256 与官方发布值一致）。
+	"Content-Disposition",
 	"Cache-Control", "ETag", "Last-Modified", "Expires", "Vary",
 	"Accept-Ranges", "Access-Control-Allow-Origin", "Cross-Origin-Resource-Policy",
 }

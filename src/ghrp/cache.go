@@ -49,6 +49,10 @@ const (
 var cachePassHeader = []string{
 	"Content-Type",
 	"Content-Encoding",
+	// 下载类响应的文件名只存在于 Content-Disposition（上游路径没有扩展名），
+	// 落盘时不留下它，命中存储的那一刻就会退回「按路径猜名」，同一个资产
+	// 第一次是对的、第二次从存储出来就变成无名文件。与 mirror.headerPass 同口径。
+	"Content-Disposition",
 	"Content-Language",
 	"Etag",
 	"Last-Modified",
