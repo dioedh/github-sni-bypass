@@ -400,6 +400,25 @@ func looksLikePagesNoSite(body string) bool {
 	sl := strings.ToLower(body)
 	return strings.Contains(sl, "site not found") || strings.Contains(sl, "github pages site here")
 }
+
+// looksLikeEmptyAck 认「共享前置接住请求但不服务本域」的空壳应答：
+// 状态 200、正文只有 OK 这类几个字节的占位，且没有该域任何真实内容。
+// 这是与 looksLikePagesNoSite 同一类的判定——都在回答「这条边缘到底在不在服务这个前端」，
+// 只是一种给 HTML 错误页，一种给空壳。
+// 只留字母再判：探针读的是裸流，chunked 应答会把长度行带进正文（实测 "4 OK 0"，
+// 即 chunk 4 + OK + 结束块），直接比字符串会漏判——2026-12-21 现场 avatars 20.207.73.89
+// 就是以 "4 OK 0" 被判成可用。真实资源域的任何答案（README、头像、包体、404 文本）
+// 去字母后都远不止 "ok"，误杀面为零。
+func looksLikeEmptyAck(body string) bool {
+	var b strings.Builder
+	for _, r := range strings.ToLower(body) {
+		if r >= 'a' && r <= 'z' {
+			b.WriteRune(r)
+		}
+	}
+	sl := b.String()
+	return sl == "" || sl == "ok"
+}
 // probeHTTPS 是 HttpsScanMiddleware 的 Go 版：
 // 建 TLS（SNI/front 口径与出站一致）→ 按域探针路径发 GET 且 `Host: host` → 读状态行与 Server 头。
 // 判据与 FastGithub 对齐，并按本模块的域语义收敛：
@@ -455,7 +474,7 @@ func (p *proxy) probeHTTPS(ctx context.Context, host, ip string) bool {
 	// 它对「这条具体请求」的业务答案，拿它们判死会把整表扫空——v5.5.0 掉到 22 通
 	// 就是这套判据被当成扫描判据用出来的。
 	if isFastlyFamily(host) {
-		if code == 0 || looksLikePagesNoSite(body) {
+		if code == 0 || looksLikePagesNoSite(body) || (code == http.StatusOK && looksLikeEmptyAck(body)) {
 			logProbeOnce("判死", host, ip, fmt.Sprintf("状态码=%d 路径=%s 正文=%q", code, probePathFor(host), body))
 			return false
 		}
@@ -516,9 +535,13 @@ func readStatusAndServer(r io.Reader) (int, string, string) {
 			server = strings.TrimSpace(h[7:])
 		}
 	}
-	// 非 2xx/3xx 时再读一小段正文：400 的来源只有靠正文能区分
+	// 2xx 也要读一小段正文：共享前置「接住但不服务本域」时，状态行与响应头全正常
+	// （连 x-github-request-id 都有），只有正文能认出来。实测 2026-12-21：
+	// 20.205.243.169 对 raw 的探针路径回 200 + "OK" 4 字节，照旧判据把它当活位，
+	// 直连竞速选中后浏览器永远拿 4 字节 "OK"，raw 内容一条都取不到。
+	// 非 2xx/3xx 时读正文的另一半用途不变：400 的来源只有靠正文能区分
 	// （Fastly「unknown domain」/ 前端拒 SNI / 本地代理回错都会给 400，头可能一模一样）。
-	if code >= 400 {
+	if code >= 400 || code == http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(br, 700))
 		cleaned := strings.Join(strings.Fields(string(raw)), " ")
 		if cleaned != "" {

@@ -1727,11 +1727,16 @@ func familyOf(host string) string {
 //
 // 与「跨域借边缘直接用」的区别必须写明：这里出的只是候选，本域的开关仍是
 // upstreamTLS 的真实握手 + 证书按本域校验；借错的地址当场失败，不会进 scan 表。
-// 只对通配证书的资源族生效：githubassets.com / githubusercontent.com 的证书都是
-// *.域名 一张，兄弟域之间天然互相认；github.com 系（api/codeload/gist…）不是，
-// 那条路已在 2026-12-21 00:34 被 x509 拒握手证伪，故不在此列。
+// 只对 githubassets.com 一族生效：该族是同一个静态前端（一张 *.githubassets.com
+// 证书、同一套 tile/asset 后端），兄弟域活位在本域就是同一批边缘。
+// githubusercontent.com 明确不在借用范围：2026-12-21 实测该族各子域前端不同——
+// 把 avatars 的 20.x 活位借给 raw，握手与证书都过（同族通配证书），但那条边缘
+// 对 raw 只回 200 + "OK" 空壳，raw 的内容永远取不到。证书能过不等于在服务本域，
+// 这一层的判据在 scanner 的 looksLikeEmptyAck，不靠借用面收敛来兜。
+// github.com 系（api/codeload/gist…）同理更不借，那条路已在 2026-12-21 00:34
+// 被 x509 拒握手证伪。
 func (p *proxy) familyCandidates(host string) []string {
-	if !strings.HasSuffix(host, ".githubassets.com") && !strings.HasSuffix(host, ".githubusercontent.com") {
+	if !strings.HasSuffix(host, ".githubassets.com") {
 		return nil
 	}
 	fam := familyOf(host)
@@ -2732,8 +2737,35 @@ func isNotFoundEdgePage(resp *http.Response) bool {
 		strings.Contains(string(head), "GitHub Pages")
 }
 
-// forwardResponse 把上游响应原样回写给前台：复制响应头、状态码并转发 body，返回已写字节数与错误。
-// 非蜂窝出口走这里（原 io.Copy 语义，WiFi/有线的既有行为一点都不动）。
+// emptyAckMax 是「空壳应答」的正文上限：状态 200、正文只有 OK 这类几个字节的占位。
+const emptyAckMax = 64
+
+// isAckOnlyEdge 判「这条边缘接住了请求但不服务本域」：资源族回 200，正文却是占位空壳。
+// 与 isNotFoundEdgePage 是同一类判据的两种壳——一种给 HTML「Site not found」，
+// 一种给 200 + "OK"。现场（2026-12-21）：GitHub 共享前置对 raw 的任意路径
+// （含不存在的路径）都回 200 + 4 字节 "OK"，头里 x-github-request-id 齐全。
+// 这条判据必须同时存在于扫描线与请求线：扫描偶发漏一次，用户这一枪就会拿到 4 字节
+// OK —— 页面资源缺件的直接原因，不能等下一轮扫描。
+// 只对小响应读正文：ContentLength 已知且大于上限的对象一律不读，正常资源零开销。
+func isAckOnlyEdge(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	if resp.ContentLength > emptyAckMax {
+		return false
+	}
+	head := make([]byte, emptyAckMax)
+	m, err := io.ReadFull(resp.Body, head)
+	head = head[:m]
+	resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(head), resp.Body))
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		// 读取出错不判坏边缘，原样放行（与 isNotFoundEdgePage 同一口径）
+		return false
+	}
+	return looksLikeEmptyAck(string(head))
+}
+
+// forwardResponse 把上游响应原样回写给前台：复制响应头、状态码并转发 body，返回已写字节数与错误。// 非蜂窝出口走这里（原 io.Copy 语义，WiFi/有线的既有行为一点都不动）。
 // forwardResponse 是快链路下的直连回吐：照抄上游头、把 body 一次性读进内存
 // （上限 cacheMaxObj）后同时写回与落盘；不可缓存的对象仍走 io.Copy 流式。
 // 指纹资源/`/assets/` 的 Cache-Control 在这里统一提升为一年 immutable——
@@ -3473,6 +3505,30 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				log.Printf("换边缘后仍是 Site not found（%s），再降级一条后原样返回", host)
 				p.markBadEdge(host)
 			}
+		}
+	}
+
+	// 资源族回 200 但正文是「OK」这类占位空壳：这条边缘不服务本域（实测 GitHub 共享前置
+	// 对 raw 任意路径都这样回）。它与上面 Site not found 是同一件事的另一种壳，
+	// 处理也照同一口径：换一条边缘重放一次；重放仍是空壳就回 502 让浏览器重试，
+	// 绝不把占位当内容交给前台——那正是页面缺件、看起来「白屏」的直接来源。
+	if replayable && r.Method == http.MethodGet && isFastlyFamily(host) && isAckOnlyEdge(resp) {
+		log.Printf("边缘对 %s 只回空壳 OK（不服务该前端），换边缘重放一次", host)
+		resp.Body.Close()
+		resp2, err2 := p.replayOut(out, r) // replayOut 内部 markBadEdge → 按域降级该边缘
+		if err2 != nil {
+			log.Printf("[req] 502 host=%s stage=replayack wait=%dms url=%s err=%v",
+				host, time.Since(t0).Milliseconds(), r.URL.Path, err2)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		resp = resp2
+		tReady = time.Now()
+		if isAckOnlyEdge(resp) {
+			log.Printf("换边缘后仍是空壳 OK（%s），回 502 让浏览器重试，不把占位当内容", host)
+			resp.Body.Close()
+			w.WriteHeader(http.StatusBadGateway)
+			return
 		}
 	}
 

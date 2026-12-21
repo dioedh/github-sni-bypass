@@ -1812,6 +1812,7 @@ if (-not (Test-Path -LiteralPath $mainGo)) {
     # 清单外/弱解析资源域的正路：同族候选只进候选面，验活仍按本域自己的证书判据。
     if ($mg -notmatch 'func \(p \*proxy\) familyCandidates\(') { $leaseBad += '没有 familyCandidates（同族资源域的 v6 活位补不进候选面）' }
     if ($mg -notmatch 'HasSuffix\(host, "\.githubassets\.com"\)') { $leaseBad += 'familyCandidates 没限定通配证书的资源族（github.com 系跨 host 借用已被证伪）' }
+    if ($mg -match 'HasSuffix\(host, "\.githubusercontent\.com"\)') { $leaseBad += '同族候选把 githubusercontent 也纳入借用（各子域前端不同，实测借来只回空壳 OK）' }
     $ixFam2 = $mg.IndexOf('for _, ip := range p.familyCandidates(host)')
     $ixHint = $mg.IndexOf('func (p *proxy) poolFor(')
     if ($ixFam2 -lt 0 -or $ixHint -lt 0 -or $ixFam2 -lt $ixHint) { $leaseBad += '同族候选没接在候选池 poolFor 里（或接到了拨号直连路径上）' }
@@ -1858,6 +1859,36 @@ if ($storeBad.Count -gt 0) {
     Add-Result 'FAIL' ('资源存储口径回退了：' + ($storeBad -join '；'))
 } else {
     Add-Result 'OK' '资源字节落存储：启动参数显式 -cache /data/adb/<id>/http，属主降权用户，开机自证可写'
+}
+
+# 34) 资源族探针必须认「空壳应答」，不许把共享前置当活位
+#     现场（2026-12-21）：20.205.243.169 这类 GitHub 共享前置对 raw 的真实探针路径
+#     回 200 + "OK" 4 字节，头里 x-github-request-id 齐全，只有正文能认出来。旧判据
+#     「状态码非 0 且不是 Pages 无站点页就算活」把它写进 raw 的可用位，直连竞速选中后
+#     浏览器永远拿 4 字节 OK，raw 内容一条都取不到。条判三件事：2xx 也读正文、
+#     有空壳判死、空壳判死接在资源族分支上。
+$scanGo = Join-Path $Root 'src\ghrp\scanner.go'
+$ackBad = @()
+if (-not (Test-Path -LiteralPath $scanGo)) {
+    $ackBad += '缺 src/ghrp/scanner.go'
+} else {
+    $sg = [IO.File]::ReadAllText($scanGo, [Text.Encoding]::UTF8)
+    if ($sg -notmatch 'func looksLikeEmptyAck\(') { $ackBad += '没有 looksLikeEmptyAck（空壳应答判据）' }
+    if ($sg -notmatch 'code >= 400 \|\| code == http\.StatusOK') { $ackBad += 'readStatusAndServer 只在 4xx/5xx 读正文，200 的空壳认不出来' }
+    if ($sg -notmatch 'looksLikeEmptyAck\(body\)') { $ackBad += '空壳判据没接进探活（扫完还会把前置当活位）' }
+    if ($sg -notmatch 'isFastlyFamily\(host\)[\s\S]{0,200}looksLikeEmptyAck') { $ackBad += '空壳判死没挂在资源族分支上（判据跑不到该族）' }
+}
+if ($ackBad.Count -gt 0) {
+    Add-Result 'FAIL' ('资源族探针口径回退了：' + ($ackBad -join '；'))
+} else {
+    Add-Result 'OK' '资源族探针认空壳：2xx 读正文，200+OK 的共享前置判死，不再写进可用位'
+}
+# 同一条判据在请求期也要有：扫描偶发漏一次，用户这一枪不能拿到 4 字节 OK。
+if (Test-Path -LiteralPath $mainGo) {
+    $mg2 = [IO.File]::ReadAllText($mainGo, [Text.Encoding]::UTF8)
+    if ($mg2 -notmatch 'func isAckOnlyEdge\(') { Add-Result 'FAIL' '请求路径缺 isAckOnlyEdge（空壳应从这一枪就挡住，而不是等下一轮扫描）' }
+    elseif ($mg2 -notmatch 'stage=replayack') { Add-Result 'FAIL' '空壳应答没有「换边缘重放 + 仍是空壳回 502」的收口（会把 OK 当内容交给前台）' }
+    else { Add-Result 'OK' '请求期也认空壳：换边缘重放一次，仍空壳回 502，占位不进前台' }
 }
 
 # 28) 输出
