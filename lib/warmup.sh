@@ -40,9 +40,21 @@ _wu_list=$(printf '%s' "${GHRP_DOMAINS}" | tr ',' ' ')
 # 落盘快照复用（v5.9.1）：ghrp 每次建连都会把「域 → 好 IP」写进 /data/local/tmp/ghsni/hint。
 # 上一轮留下的快照只要新鲜且覆盖面够，开机/热重启就该直接接管，不该再联网重扫一遍——
 # 重扫是逐域 GET 全正文（github.com 首页 533KB × 35 域 ≈ 15MB/次），在蜂窝上是纯浪费。
-# 只有「首次安装（无快照）」「快照过期」「快照缺域」三种情况才真去建池。
+#
+# v5.9.7 根因修（2026-12-21 22:04 现场）：旧实现快照新鲜就 `exit 0`，把两件本来就不同的事
+# 当成了一件——
+#   ① 要不要重建 IP 池（贵，看快照）；
+#   ② 要不要给 ciadpi 撞出分片参数表（便宜，与快照无关）。
+# ciadpi 的 `-A` 参数按目标 IP 缓存、且 `-y` 那份表启动时被截断、退出也不回写（现场实测：
+# 优雅 TERM 停掉后 /data/adb/github-sni-bypass/ciadpi.params 仍是 0 字节、mtime 不变），
+# 所以每次重启它都是冷表。快照一新鲜就跳过预热，等于每次开机都没人替用户撞第一枪，
+# 首枪必然落在「这条 IP 还没试过参数、静默丢包等超时」上——bootprobe.log 记的就是
+# `up=3s..up=16s` 全 000，直到某个请求碰巧把参数学出来才 200。
+# 因此：快照只决定「建不建池」，撞参数表这一轮永远要跑，且用 `-r 0-0` 只要 1 字节正文，
+# 36 域 6 路并发的代价是几秒、几百字节，换来开机后第一枪就可点。
 HINT=/data/local/tmp/ghsni/hint
 HINT_TTL=${ST_HINT_TTL:-86400}
+_wu_light=0
 _wu_need=$(printf '%s\n' $_wu_list | grep -c .)
 if [ -f "$HINT" ] && [ "$_wu_need" -gt 0 ]; then
   _hint_t=$(date -r "$HINT" +%s 2>/dev/null || echo 0)
@@ -53,11 +65,11 @@ if [ -f "$HINT" ] && [ "$_wu_need" -gt 0 ]; then
     grep -q "^$_wd " "$HINT" 2>/dev/null && _have=$((_have + 1))
   done
   if [ "$_age" -lt "$HINT_TTL" ] && [ "$_have" -ge $(( _wu_need * 9 / 10 )) ]; then
-    printf '%s %s\n' "$(date +%s 2>/dev/null)" "$_have" > /data/adb/github-sni-bypass/warm.stamp 2>/dev/null
-    log "预热跳过：复用落盘快照（$_have/$_wu_need 域，${_age}s 前），不联网"
-    exit 0
+    _wu_light=1
+    log "预热：快照可用（$_have/$_wu_need 域，${_age}s 前），跳过建池，只撞分片参数表"
+  else
+    log "预热建池：快照不可用（覆盖 $_have/$_wu_need 域，${_age}s 前，TTL ${HINT_TTL}s）"
   fi
-  log "预热建池：快照不可用（覆盖 $_have/$_wu_need 域，${_age}s 前，TTL ${HINT_TTL}s）"
 fi
 
 # 并发预热（v5.9.7 根因修）。旧实现 36 个域串行、每域最多 -m 8s：现场 bootprobe.log
@@ -75,9 +87,14 @@ case "$_WU_PARA" in ''|*[!0-9]*) _WU_PARA=6 ;; esac
 [ "$_WU_PARA" -lt 1 ] 2>/dev/null && _WU_PARA=1
 [ "$_WU_PARA" -gt 12 ] 2>/dev/null && _WU_PARA=12
 _wu_n=0
+# 只有 1 字节正文（-r 0-0）：预热要的是「真实 TLS 握手 + 首响应头」这一次往返，
+# ciadpi 就在这一趟里把分片参数学下来；正文多少它不关心。取 1 字节既触发同样的
+# 握手路径，又不会像旧实现那样把 533KB 首页在开机窗口里再拖一遍。
+_wu_rr=""
+[ "$_wu_light" = "1" ] && _wu_rr="-r 0-0"
 for _wd in $_wu_list; do
   (
-    _wc=$(su 2000 -c "curl -s -o /dev/null -m $_wu_t -w '%{http_code}' https://$_wd/" 2>/dev/null)
+    _wc=$(su 2000 -c "curl -s -o /dev/null -m $_wu_t $_wu_rr -w '%{http_code}' https://$_wd/" 2>/dev/null)
     case "$_wc" in
       2*|3*|4*) echo "OK $_wd -" >> "$_WU_OUT" 2>/dev/null ;;
       *) echo "NO $_wd ${_wc:-000}" >> "$_WU_OUT" 2>/dev/null ;;
