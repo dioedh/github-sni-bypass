@@ -1790,6 +1790,32 @@ if ($goFiles.Count -eq 0) {
     }
 }
 
+# 32) 选路必须按「域级租约」判活，不许按连接重算；清单外的域不许直接 502
+#     现场（2026-12-21 搜索页白屏）：同一 IP 相隔两秒，前一条 114ms 建连成功、
+#     后一条被判 `800ms 未建好` —— 判死的不是网络，是「每条新连接都预试一次」这套口径。
+#     并发十几条连接就十几倍握手，全挤 dialMax=12 令牌闸，排过预算就 dropPref + kickScan，
+#     下一条再从零探，越挤越慢，页面骨架亮着、内容永远不来。
+#     这条判据盯三件事：租约在、超预算不判死、清单外域走系统解析。
+$mainGo = Join-Path $Root 'src\ghrp\main.go'
+if (-not (Test-Path -LiteralPath $mainGo)) {
+    Add-Result 'FAIL' '缺 src\ghrp\main.go，无法核对选路口径'
+} else {
+    $mg = [IO.File]::ReadAllText($mainGo, [Text.Encoding]::UTF8)
+    $leaseBad = @()
+    if ($mg -notmatch 'edgeLease\s*=\s*\d+\s*\*\s*time\.Second') { $leaseBad += '没有 edgeLease 常量（域级租约有效期）' }
+    if ($mg -notmatch 'func \(p \*proxy\) leaseFresh\(') { $leaseBad += '没有 leaseFresh（租约判定）' }
+    if ($mg -notmatch 'p\.leaseFresh\(host, good\)') { $leaseBad += '快速通道没先查租约，仍在按连接预试' }
+    if ($mg -match '未建好：%v，立即竞速重选') { $leaseBad += '仍在预试超时后判死换路（旧口径）' }
+    if ($mg -notmatch '超预算，不判死') { $leaseBad += '预试超时没有「不判死、保留偏好」的分支' }
+    if ($mg -notmatch 'func \(p \*proxy\) dnsEdges\(') { $leaseBad += '没有 dnsEdges（清单外域按需解析）' }
+    if ($mg -match '扫描表里该域暂无可用边缘') { $leaseBad += '清单外的域仍直接报无边缘（应走系统解析）' }
+    if ($leaseBad.Count -gt 0) {
+        Add-Result 'FAIL' ('选路口径回退了：' + ($leaseBad -join '；'))
+    } else {
+        Add-Result 'OK' '选路按域级租约判活：edgeLease 内的连接不再逐条预试，超预算不判死，清单外域走系统解析'
+    }
+}
+
 # 28) 输出
 $out | ForEach-Object { Write-Output $_ }
 Write-Output ("--- 检查结束: {0} 项失败, {1} 项警告 ---" -f $script:fail, $script:warn)

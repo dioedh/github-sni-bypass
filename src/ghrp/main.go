@@ -168,6 +168,18 @@ type proxy struct {
 	edgeMu sync.Mutex
 	edges  map[string]*edgeState
 	pref   map[string]string
+	// lease 记「该 (域,IP) 最近一次握手成功」的时刻，键同 edges（host|ip）。
+	//
+	// 为什么必须有这一层（2026-12-21 搜索页白屏根因，v5.9.6 重构）：
+	// 旧实现每条新连接都要先做一次预试（fastProbeMs），等于把「这条边缘还能不能用」
+	// 按连接重算一遍。浏览器开一个搜索页并发十几条连接，就是十几次握手全挤在
+	// dialMax=12 的令牌闸上排队；排队一超预算就判「未建好」，接着 dropPref + kickScan，
+	// 下一条连接又从头探——自己把自己打成雪崩。现场证据（同一 IP、相隔两秒）：
+	//   14:34:10 已知好 IP 20.27.177.113 在 github.com 上 801ms 未建好：context deadline exceeded
+	//   14:34:11 上游 20.27.177.113:443 建连（github.com，竞速 4 条取最快 114ms）
+	// 一条刚用 114ms 建好的边缘，两秒后又被判死，说明判死的不是网络，是这套按连接重算的口径。
+	// 租约把「刚验证过」变成域级事实：edgeLease 内所有新连接直接拨，不再各自预试。
+	lease map[string]time.Time
 	// verified 记「该 (域,IP) 已验过首响应」的时刻（v5.8.6 返工）。
 	// 旧实现每建一条新连接都要另开一条连接做 verifyEdgeFirstResponse（预算 2s），
 	// 页面一次开 24-30 个并发请求就变成 24-30 次额外探测 + 双倍拨号，
@@ -398,7 +410,13 @@ const (
 	// 现场（2026-12-21）：`已知好 IP … 0ms 未建好` 1319 条、`直取成功` **0** 条、
 	// `偏慢` 0 条 —— 缓存里刚验过的 IP 一次都没被复用，每条新连接都重新竞速，
 	// 这就是「每次上 GitHub 都要拼速」和 200MB/天 流量的唯一来源。
-	fastProbeMs = 800 * time.Millisecond
+	fastProbeMs = 1200 * time.Millisecond
+	// edgeLease 是「刚握手成功」这条事实的有效期：期内该域的新连接直接拨，不再预试。
+	//
+	// 取值依据（实测，不是拍的）：一次成功的 TLS 握手在现场是 100–600ms，
+	// 浏览器同页并发连接都落在同一两秒内，15 秒足够覆盖整页的所有连接，
+	// 又短到「边缘真挂了」最多只影响这 15 秒里的一次预试。
+	edgeLease = 15 * time.Second
 )
 
 // ---------- 候选来源：官方精确地址 + 运行期解析 ----------
@@ -519,7 +537,7 @@ func main() {
 	log.SetFlags(log.LstdFlags)
 
 	p := &proxy{allowed: splitList(*allow), seed: splitList(*seed), direct: splitList(*fdirect), cliHint: parseHint(*hint), mirrorOK: parseMirrorHint(*hint), hintPath: strings.TrimSpace(*hintFile), edgePath: strings.TrimSpace(*edgeFail), scanPath: strings.TrimSpace(*scanState),
-		certs: map[string]*tls.Certificate{}, resCache: map[string]resEntry{}, pref: map[string]string{}, edges: map[string]*edgeState{}, verified: map[string]time.Time{}}
+		certs: map[string]*tls.Certificate{}, resCache: map[string]resEntry{}, pref: map[string]string{}, edges: map[string]*edgeState{}, verified: map[string]time.Time{}, lease: map[string]time.Time{}}
 	// 扫描层要在降权之前建好（补扫时读状态目录是 root 权限），但扫描本身在后台线程跑。
 	p.scan = newScanIndex()
 	p.kickAt = map[string]time.Time{}
@@ -1142,6 +1160,36 @@ func (p *proxy) noteEdgeOK(host, ip string, ms int64) {
 	}
 	st.deadAt = time.Time{}
 	p.edgeMu.Unlock()
+	p.noteLease(host, ip)
+}
+
+// leaseFresh 报告该 (域,IP) 的握手成功是否还在租约期内。
+func (p *proxy) leaseFresh(host, ip string) bool {
+	p.edgeMu.Lock()
+	defer p.edgeMu.Unlock()
+	t, ok := p.lease[edgeKey(host, ip)]
+	return ok && time.Since(t) < edgeLease
+}
+
+// noteLease 记一次该 (域,IP) 的握手成功时刻（租约起点）。
+func (p *proxy) noteLease(host, ip string) {
+	if host == "" || ip == "" {
+		return
+	}
+	p.edgeMu.Lock()
+	if p.lease == nil {
+		p.lease = map[string]time.Time{}
+	}
+	p.lease[edgeKey(host, ip)] = time.Now()
+	p.edgeMu.Unlock()
+}
+
+// clearLease 作废租约：边缘被判死、偏慢或拨号失败时必须清，否则下一条连接
+// 还会按「刚验证过」直接拨一条已经坏掉的链路。
+func (p *proxy) clearLease(host, ip string) {
+	p.edgeMu.Lock()
+	delete(p.lease, edgeKey(host, ip))
+	p.edgeMu.Unlock()
 }
 
 // noteEdgeSpeed 记一次「这条边缘实际把正文传完了」的吞吐（字节/秒，EWMA）。
@@ -1640,6 +1688,34 @@ func (p *proxy) isDirectHost(host string) bool {
 	return false
 }
 
+// dnsEdges 用系统解析给「不在扫描清单里」的域取候选地址。
+//
+// 只给清单外的域用（清单内的域仍以扫描实测为准，单一真源不变）：
+// 这类域的候选没有预置的必要，系统解析给出的就是它真实的落地地址，
+// 取回来照样要经 upstreamTLS 真实拨号才算数，不引入任何旁路判据。
+func (p *proxy) dnsEdges(host string) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, a := range addrs {
+		if a.IP == nil || a.IP.IsLoopback() || a.IP.IsUnspecified() {
+			continue // 回环/未指定：那是本机 hosts 屏蔽的结果，拿去拨只会自环
+		}
+		s := a.IP.String()
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
 func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, string, error) {
 	ips := p.resolve(host)
 	if f := frontFor(host); f != host {
@@ -1690,7 +1766,18 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 			time.Sleep(100 * time.Millisecond)
 		}
 		if len(ips) == 0 {
-			return nil, "", fmt.Errorf("扫描表里该域暂无可用边缘: %s（已触发后台补扫）", host)
+			// 清单外的域（如 opengraph.githubassets.com 这类资源子域）扫描永远不会给边缘，
+			// 旧实现到这里直接 502，而每次 502 之前还要在冷启动窗口空等 10 秒、
+			// 之后连同 30 秒的重试一起占着连接——仓库页因此每次都白拖一截。
+			// 根因是拿「扫描表」回答「这个域现在能不能上」，可扫描表的输入本来只有 -domains 清单。
+			// 清单外的域属于按需解析：用系统解析取真实地址，再照常经真实拨号验证，不预置清单。
+			if dns := p.dnsEdges(host); len(dns) > 0 {
+				log.Printf("该域不在扫描清单，改用系统解析取候选（%s → %d 条）", host, len(dns))
+				ips = dns
+			}
+		}
+		if len(ips) == 0 {
+			return nil, "", fmt.Errorf("该域既不在扫描清单也无系统解析结果: %s", host)
 		}
 	}
 	// 候选排序只走这一个入口：按 (域,IP) 实测历史升序、按域过滤判死、hint 层优先。
@@ -1714,43 +1801,65 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 	// 现在给它 fastProbeMs 的独立预算，超时即放弃并立刻并行竞速，且超时本身不判死
 	// （可能只是慢），只是撤掉这次的预试位。
 	if !directHost && good != "" && !p.edgeDead(host, good) {
-		// 在块内遮蔽 ctx，而不是另起一个变量名：快速通道仍然走那一个
-		// p.upstreamTLS(ctx, good, host, false, 0) 调用点，只是把它的预算压到
-		// fastProbeMs——超时就当这次预试不存在，立刻去竞速，绝不吃满拨号超时。
-		parentCtx := ctx
-		ctx, probeCancel := context.WithTimeout(ctx, fastProbeMs)
-		tFast := time.Now()
-		tc, err := p.upstreamTLS(ctx, good, host, false, 0)
-		fastMs := time.Since(tFast).Milliseconds()
-		if err == nil {
-			p.noteEdgeOK(host, good, fastMs)
-			if fastMs <= fastMaxMs {
-				log.Printf("上游 %s:443 建连（%s，已知好 IP 直取 %dms）", good, host, fastMs)
-				// 握手已完成，这个 ctx 只作用于拨号与握手阶段；释放它是为了让 vet
-				// 的 lostcancel 通过，已建立的 net.Conn 不随 ctx 取消而关闭。
-				probeCancel()
+		if p.leaseFresh(host, good) {
+			// 租约期内：这条边缘刚在 edgeLease 内握手成功过，直接拨，不做预试。
+			// 一页十几条并发连接共用这一次成功，令牌闸不再被 N 倍握手塞满。
+			tc, err := p.upstreamTLS(ctx, good, host, false, 0)
+			if err == nil {
+				p.noteEdgeOK(host, good, 0)
+				log.Printf("上游 %s:443 建连（%s，租约内直连）", good, host)
 				return tc, good, nil
 			}
-			// 成功但明显偏慢（实测同一 v6 边缘连用 5 次会从 190ms 退化到 3.5s，
-			// 随后 i/o timeout）：本次照用这条已建好的连接，但撤掉选中位，
-			// 让下一次新连接去竞速换一条更快的边缘，不让自己锁死在劣化链路上。
-			probeCancel()
-			log.Printf("已知好 IP %s 在 %s 上偏慢（%dms），本次照用、下次重选", good, host, fastMs)
-			p.dropPref(host, good)
-			// 即时探测：既然这条在本次链路上偏慢，就让后台按当前链路把该域重测一遍，
-			// 下次请求直接用实测最快的那条。这就是「操作 GitHub 时才探测」的落点，
-			// 没有周期任务，不访问就不测。
-			p.kickScan(host)
-			return tc, good, nil
-		}
-		timedOut := ctx.Err() == context.DeadlineExceeded
-		probeCancel()
-		if !timedOut && parentCtx.Err() == nil {
+			// 租约内仍拨不通：这条边缘确实出问题了，按硬失败处理，不能留着继续骗下一条连接。
 			p.markEdgeDead(host, good, edgeFailTTL(err))
+			p.dropPref(host, good)
+			p.clearLease(host, good)
+			log.Printf("已知好 IP %s 在 %s 上租约内拨号失败：%v，立即竞速重选", good, host, err)
+		} else {
+			// 租约过期后的第一次（每个域每 edgeLease 只跑一次）：做一次预试，判断这条边缘还值不值得用。
+			parentCtx := ctx
+			ctx, probeCancel := context.WithTimeout(ctx, fastProbeMs)
+			tFast := time.Now()
+			tc, err := p.upstreamTLS(ctx, good, host, false, 0)
+			fastMs := time.Since(tFast).Milliseconds()
+			if err == nil {
+				p.noteEdgeOK(host, good, fastMs)
+				if fastMs <= fastMaxMs {
+					log.Printf("上游 %s:443 建连（%s，已知好 IP 直取 %dms）", good, host, fastMs)
+					// 握手已完成，这个 ctx 只作用于拨号与握手阶段；释放它是为了让 vet
+					// 的 lostcancel 通过，已建立的 net.Conn 不随 ctx 取消而关闭。
+					probeCancel()
+					return tc, good, nil
+				}
+				// 成功但明显偏慢（实测同一 v6 边缘连用 5 次会从 190ms 退化到 3.5s，
+				// 随后 i/o timeout）：本次照用这条已建好的连接，但撤掉选中位，
+				// 让下一次新连接去竞速换一条更快的边缘，不让自己锁死在劣化链路上。
+				probeCancel()
+				log.Printf("已知好 IP %s 在 %s 上偏慢（%dms），本次照用、下次重选", good, host, fastMs)
+				p.dropPref(host, good)
+				p.clearLease(host, good)
+				// 即时探测：既然这条在本次链路上偏慢，就让后台按当前链路把该域重测一遍，
+				// 下次请求直接用实测最快的那条。这就是「操作 GitHub 时才探测」的落点，
+				// 没有周期任务，不访问就不测。
+				p.kickScan(host)
+				return tc, good, nil
+			}
+			timedOut := ctx.Err() == context.DeadlineExceeded
+			probeCancel()
+			if timedOut || parentCtx.Err() != nil {
+				// 预试超预算只说明「这次没赶上」，不构成「这条边缘坏了」的证据：
+				// 并发高峰时握手在 dialSem 上排队，排过 fastProbeMs 就超时，与边缘质量无关。
+				// 旧实现在这里 dropPref + kickScan，等于把刚验证过的好边缘踢掉、再拉起重扫，
+				// 而高峰里每条连接都会触发一次——这是白屏雪崩的第二个推手，必须止住。
+				log.Printf("已知好 IP %s 在 %s 上预试 %dms 未完成（超预算，不判死），本次竞速、保留偏好", good, host, fastMs)
+			} else {
+				p.markEdgeDead(host, good, edgeFailTTL(err))
+				p.dropPref(host, good)
+				p.clearLease(host, good)
+				p.kickScan(host)
+				log.Printf("已知好 IP %s 在 %s 上 %dms 建连失败：%v，判死并竞速重选", good, host, fastMs, err)
+			}
 		}
-		log.Printf("已知好 IP %s 在 %s 上 %dms 未建好：%v，立即竞速重选", good, host, fastMs, err)
-		p.dropPref(host, good)
-		p.kickScan(host)
 	}
 	// 并发竞速：一波内多条候选同时握手，首个成功者胜出。
 	// 旧的串行口径（3 条 × 3s）里，若前几条正落在当刻死位，整个域就判死，
@@ -2789,6 +2898,7 @@ func (p *proxy) resetLinkState(domains []string) {
 	p.edges = map[string]*edgeState{}
 	p.pref = map[string]string{}
 	p.verified = map[string]time.Time{}
+	p.lease = map[string]time.Time{}
 	p.edgeMu.Unlock()
 	if p.edgePath != "" {
 		os.Remove(p.edgePath) // 坏边缘表落盘也清，否则重启后旧网的记忆又回来
