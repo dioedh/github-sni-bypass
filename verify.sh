@@ -191,12 +191,14 @@ for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
   case "$_code" in
     2*|3*) _ok=0
       # 归档域要真下到字节：握手成功、空壳 200 都不算通。
-      # 现场（2026-12-21）：20.x 共享前置对归档路径回 301/200，一个字节都不出；
-      # 只有自有段的归档前端回 200 + 真 gzip。判据落在使用路径上（§24.1）。
+      # 现场（2026-12-21 17:53）：octocat/Hello-World 是只有一份 README 的仓库，
+      # 它的真 tar.gz 恰好 258 字节；按体积阈值判会把这唯一的正确路径判死。
+      # 判据落在「是不是真归档字节」上：gzip 魔数 1f 8b。
       if [ "$_d" = "codeload.github.com" ]; then
         _bsz=$(wc -c < "$_body" 2>/dev/null | tr -d ' ')
         case "$_bsz" in ''|*[!0-9]*) _bsz=0 ;; esac
-        [ "$_bsz" -ge 500 ] || _ok=1
+        _bmag=$(head -c 2 "$_body" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+        [ "$_bsz" -ge 100 ] && [ "$_bmag" = "1f8b" ] || _ok=1
       fi
       ;;
     4*) case "$_d" in

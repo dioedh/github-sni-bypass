@@ -433,8 +433,8 @@ hint_tls_once() {
   # 按头判就永远拿不到尺寸、退回「不判」，空壳照样进池。
   # size 放在 `|` 之后单独剥，redirect_url 为空时不会顶掉字段（空字段会被 set -- 吞掉）。
   _ho_o=$(/system/bin/curl $_ho_flag -s -o "$_ho_bd" -r 0-1023 -m "$_ho_to" --connect-timeout 3 -w '%{http_code} %{time_total} %{ssl_verify_result} %{redirect_url}|%{size_download}' --resolve "$_ho_d:443:$_ho_ip" "https://$_ho_d$_ho_path" 2>/dev/null)
-  _ho_sz=${_ho_o##*|}
-  _ho_o=${_ho_o%|*}
+  _ho_sz=$(printf '%s' "$_ho_o" | cut -d'|' -f2)
+  _ho_o=$(printf '%s' "$_ho_o" | cut -d'|' -f1)
   set -- $_ho_o
   # 判据全部先落到 _ho_pass 上，出口统一清临时文件再返回：分成五段 return 1 的话，
   # 每个失败分支都要记得 rm，漏一个就在 /data/local/tmp 留一份垃圾。
@@ -482,7 +482,15 @@ hint_tls_once() {
         if [ "$_ho_sz" -le 64 ]; then
           _ho_tx=$(head -c 64 "$_ho_bd" 2>/dev/null | tr -c -d 'A-Za-z' | tr 'A-Z' 'a-z')
           case "$_ho_tx" in
-            ''|ok) _ho_pass=0 ;;
+            ''|ok)
+              _ho_pass=0
+              # 记进空壳黑名单（带时间戳）：池行输出前按它剔除，
+              # 否则 _hb_rest（降级不剔除）与 _hb_carry（沿用旧快照）会把空壳收回来。
+              case "${HINT_ACK_FILE:-}" in
+                '') ;;
+                *) printf '%s %s %s\n' "$_ho_d" "$_ho_ip" "$(date +%s 2>/dev/null)" >> "$HINT_ACK_FILE" 2>/dev/null ;;
+              esac
+              ;;
           esac
         fi
         ;;
@@ -584,6 +592,19 @@ hint_build() {
   # 单域补位就靠这条路——某域上游全死时只重测它，不把整张表重跑一遍。
   _hb_doms=${_hb_doms_arg:-$(echo "${GHRP_DOMAINS:-}" | tr ',' ' ')}
   _hb_dir=${STATE_DIR:-/data/adb/github-sni-bypass}/.hb.$$
+  # 空壳黑名单：每行「域 IP 时间戳」，TTL 与负缓存一致（NEG_TTL，默认 300s）。
+  # 只记确定性证据（2xx + ≤64 字节 + 正文是 OK），不记超时/丢包这类软失败——
+  # 软失败仍走 neg 缓存、候选仍按「降级不剔除」垫后，蜂窝丢包场景不受影响。
+  # 为什么必须跨轮：共享前置对本域是稳定不服务，不是抖动；它一旦被 neg 缓存跳过
+  # （5 分钟内不再探），单轮黑名单就落空，_hb_rest 又把它们收回池里
+  # （现场 2026-12-21：单域重建 gist 池仍回 20.27.177.121 三条）。
+  HINT_ACK_FILE=${HINT_ACK_FILE:-${STATE_DIR:-/data/adb/github-sni-bypass}/hint.ack}
+  if [ -s "$HINT_ACK_FILE" ]; then
+    _hb_now=$(date +%s 2>/dev/null); case "$_hb_now" in ''|*[!0-9]*) _hb_now=0 ;; esac
+    awk -v now="$_hb_now" -v ttl="${NEG_TTL:-300}" 'NF >= 3 && $3 ~ /^[0-9]+$/ && (now - $3) <= ttl' \
+      "$HINT_ACK_FILE" > "$HINT_ACK_FILE.$$" 2>/dev/null \
+      && mv -f "$HINT_ACK_FILE.$$" "$HINT_ACK_FILE" 2>/dev/null
+  fi
   # 被 kill -9 中断的那一轮会把 .hb.<pid> 留在原地，久了堆一堆垃圾目录。
   # 只清一天前的（不碰本次自己的和正在跑的），成本一次 find。
   find "${STATE_DIR:-/data/adb/github-sni-bypass}" -maxdepth 1 -name '.hb.*' -type d -mmin +1440 -exec rm -rf {} + 2>/dev/null
@@ -851,6 +872,17 @@ hint_build() {
         BEGIN { n = split(best, b, " "); for (i = 1; i <= n; i++) if (b[i] != "") inbest[b[i]] = 1 }
         $1 == d && !($2 in inbest) && !seen[$2]++ { print $2 }
       ' "$_hb_dir/cand" 2>/dev/null | head -n "$((${HINT_POOL_MAX:-10} - $(printf '%s' "$_hb_best" | grep -c .)))")
+    # 本轮实测判死的候选不再垫后：负缓存里的地址（超时、双枪失败、空壳）已经被证死，
+    # 写进池只会让 ghrp 再失败一次，用户侧看到的是等待与 502。候选不够时宁可留空、
+    # 走下面的「沿用快照 / 族内互借」，借的是同族本轮已证明可用的地址。
+    # 现场（2026-12-21）：gist.content 族 auth_pool 头部三条 20.x 空壳按原序占满 HINT_POOL_MAX，
+    # 后面的 185.199.108–111 真边缘根本没进池，整域 502。
+    if [ -n "$_hb_rest" ]; then
+      _hb_rest=$(printf '%s\n' "$_hb_rest" | while read -r _hb_r1; do
+        [ -n "$_hb_r1" ] || continue
+        neg_is_bad "$_hb_x $_hb_r1" || printf '%s\n' "$_hb_r1"
+      done)
+    fi
     _hb_sel=$(printf '%s\n%s\n' "$_hb_best" "$_hb_rest" | awk 'NF && !seen[$0]++')
     # 说明：探针结果只决定顺序（通过的在前），不再决定生死——见上方 _hb_rest 的根因注释。
     # 每域一行、行尾带换行：整池一行时，任何 `while read` 的消费方都会把
@@ -899,6 +931,26 @@ hint_build() {
         fi
       fi
     }
+    # 空壳黑名单统一过滤：best / rest / 沿用快照 / 族内互借四条来源都在这里过一遍。
+    # 只剔 TTL 内实测「200 + OK」的地址；超时、丢包这类软失败仍按原口径垫后（降级不剔除不变）。
+    if [ -n "$_hb_line" ] && [ -s "${HINT_ACK_FILE:-/nonexistent}" ]; then
+      _hb_now2=$(date +%s 2>/dev/null); case "$_hb_now2" in ''|*[!0-9]*) _hb_now2=0 ;; esac
+      _hb_line=$(printf '%s\n' "$_hb_line" | awk -v lf="$HINT_ACK_FILE" -v now="$_hb_now2" -v ttl="${NEG_TTL:-300}" '
+        BEGIN { while ((getline ln < lf) > 0) {
+                  split(ln, x, " ")
+                  if (x[1] != "" && x[2] != "" && x[3] ~ /^[0-9]+$/ && (now - x[3]) <= ttl) bad[x[1] " " x[2]] = 1
+                } }
+        {
+          d = $1; rest = $0; sub(/^[^ ]* /, "", rest)
+          n = split(rest, a, ";"); out = ""
+          for (i = 1; i <= n; i++) {
+            ip = a[i]; gsub(/[ ,]/, "", ip)
+            if (ip == "" || ((d " " ip) in bad)) continue
+            out = out ip ";"
+          }
+          if (out != "") print d " " out
+        }' 2>/dev/null)
+    fi
     [ -n "$_hb_line" ] || continue
     if [ -z "$_hb_out" ]; then
       _hb_out=$_hb_line

@@ -1113,6 +1113,18 @@ func (p *proxy) poolFor(host string) []string {
 		return nil
 	}
 
+	// Fastly 族（资源域 / 静态域）有实测池时只认实测池，不掺内置段族与系统解析。
+	// 与归档域同一条理由：这些域的「活」必须由对本域资源路径真出内容证明（证书自证 + 非空壳），
+	// 而内置段族里大量 Azure 共享前置对它们回 200 + "OK"，握手 200ms、比真边缘快一个量级，
+	// 竞速必然先把首波给空壳，请求期只能一次次判空壳换边（现场 2026-12-21 17:51–17:52：
+	// gist.githubusercontent.com 连打 5 枪全是 502，日志里全是「换边缘后仍是空壳 OK」）。
+	// 池为空时保持原逻辑（内置族兜底仍在），避免把没测过池的域直接打成无候选。
+	if isFastlyFamily(host) {
+		if ips := p.hintFor(host); len(ips) > 0 {
+			return append([]string{}, ips...)
+		}
+	}
+
 	seen := map[string]bool{}
 	var out []string
 	add := func(ip string) {
@@ -1340,6 +1352,11 @@ func (p *proxy) markEdgeDead(host, ip string, ttl time.Duration) {
 	st.deadAt = now
 	st.ttl = ttl
 	p.edgeMu.Unlock()
+	// 判死的边缘必须同时撤掉域级租约：租约的语义是「刚验证过、期内直接拨」，
+	// 一条已被证死（空壳 / 协议级错误）的边缘留在租约里，后续请求会跳过竞速继续用它。
+	// 现场（2026-12-21 17:52）：52.140.63.241 被判坏并写进 10 分钟失败表，
+	// 紧接着三枪仍是「租约内直连」打它、回空壳 502——失败表在，租约把它盖住了。
+	p.dropPref(host, ip)
 	p.saveEdgeFail(host, ip, now, ttl)
 }
 
