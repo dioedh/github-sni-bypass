@@ -3124,11 +3124,27 @@ func (p *proxy) noteLinkSpeed(bps int64) {
 }
 
 // resetLinkSample 链路一换就清档位与计数：旧链路的样本不代表新链路。
+//
+// 为什么切网后落到慢档而不是快档（根因修复，2026-12-21 第 5 项现场）：
+// 切网那一瞬对新链路一条样本都没有。旧实现这里写死 0（快档），等于拿上一张网
+// （绝大多数时候是 WiFi）的预算去赌新链路——dialPerIP 3s、edgeVerifyTo 2s。
+// 而蜂窝上分片 ClientHello 的握手常态就超 3s、首字节 4–6s（见 headerSlow 处的现场注释）。
+// 后果：切网后 16 条候选两波全灭 → forget + 丢弃解析缓存 → 后台补扫 → 同一请求只能
+// 等满 15s 超时或吐 502。而翻档要等一次 ≥32KB 的成功传输，成功又必须先过 3s 握手，
+// 鸡生蛋。2026-12-21 19:31 / 19:33 两次实测：WiFi→蜂窝后三枪 15.0s / 14.9s / 15.0s
+// 全废，直到靠一次 532KB 的重放成功才判成慢档。
+//
+// 两个方向的代价不对称：误判慢只是把预算放大（预算是上限，不是延迟——正常边缘
+// 200–500ms 照样立刻出结果）；误判快就是整域 15 秒白屏加 502。所以无样本的缺省
+// 必须取宽容的一侧。有两次实测快样本（bpsFastEnough × 2）就翻回快档，
+// WiFi 首屏几百毫秒内自然纠正，不影响原本的快链路体验。
 func (p *proxy) resetLinkSample() {
 	p.linkMu.Lock()
-	p.linkStreak = 0
+	// 记一次慢向：noteLinkSpeed 要连续两次快样本（-1 → 0 → 1 → 2）才翻回快档，
+	// 避免切网后第一条恰好快的样本就把预算收紧、第二条再撞慢。
+	p.linkStreak = -1
 	p.linkMu.Unlock()
-	atomic.StoreInt32(&p.linkSlow, 0)
+	atomic.StoreInt32(&p.linkSlow, 1)
 }
 
 // linkSettleWindow：链路切换后视为「网络仍在换手」的时长。
