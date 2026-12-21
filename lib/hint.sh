@@ -428,7 +428,13 @@ hint_tls_once() {
   # 两条线必须同口径：2xx、Content-Length ≤ 64、正文去非字母后为空或只剩 "ok" 判死。
   _ho_bd=$(mktemp -u /data/local/tmp/.hba.XXXXXX 2>/dev/null)
   [ -n "$_ho_bd" ] || _ho_bd=/data/local/tmp/.hba.$$.$RANDOM
-  _ho_o=$(/system/bin/curl $_ho_flag -s -o "$_ho_bd" -D "$_ho_bd.h" -r 0-1023 -m "$_ho_to" --connect-timeout 3 -w '%{http_code} %{time_total} %{ssl_verify_result} %{redirect_url}' --resolve "$_ho_d:443:$_ho_ip" "https://$_ho_d$_ho_path" 2>/dev/null)
+  # 空壳判定要看「这一枪实际收到多少字节」，不能只看 Content-Length：GitHub 共享前置
+  # 回的是 Transfer-Encoding: chunked，头里根本没有 Content-Length（现场实测 2026-12-21），
+  # 按头判就永远拿不到尺寸、退回「不判」，空壳照样进池。
+  # size 放在 `|` 之后单独剥，redirect_url 为空时不会顶掉字段（空字段会被 set -- 吞掉）。
+  _ho_o=$(/system/bin/curl $_ho_flag -s -o "$_ho_bd" -r 0-1023 -m "$_ho_to" --connect-timeout 3 -w '%{http_code} %{time_total} %{ssl_verify_result} %{redirect_url}|%{size_download}' --resolve "$_ho_d:443:$_ho_ip" "https://$_ho_d$_ho_path" 2>/dev/null)
+  _ho_sz=${_ho_o##*|}
+  _ho_o=${_ho_o%|*}
   set -- $_ho_o
   # 判据全部先落到 _ho_pass 上，出口统一清临时文件再返回：分成五段 return 1 的话，
   # 每个失败分支都要记得 rm，漏一个就在 /data/local/tmp 留一份垃圾。
@@ -466,15 +472,14 @@ hint_tls_once() {
       *)  case "$_ho_ok" in *"${1%??}"*) ;; *) _ho_pass=0 ;; esac ;;
     esac
   fi
-  # 空壳判据：2xx、Content-Length ≤ 64、正文去非字母后为空或只剩 "ok" 判死。
+  # 空壳判据：2xx、实际只收到 ≤ 64 字节、正文去非字母后为空或只剩 "ok" 判死。
   # 与 ghrp 的 looksLikeEmptyAck（src/ghrp/scanner.go）同一口径：只对小响应读正文，
   # 正常对象（README 324B、favicon.svg、/u/1?s=64）都大于上限，零额外开销。
   if [ "$_ho_pass" = "1" ]; then
     case "${1:-000}" in
       2*)
-        _ho_cl=$(tr -d '\r' < "$_ho_bd.h" 2>/dev/null | awk 'tolower($1) == "content-length:" { print $2; exit }')
-        case "$_ho_cl" in ''|*[!0-9]*) _ho_cl=999999 ;; esac
-        if [ "$_ho_cl" -le 64 ]; then
+        case "$_ho_sz" in ''|*[!0-9]*) _ho_sz=999999 ;; esac
+        if [ "$_ho_sz" -le 64 ]; then
           _ho_tx=$(head -c 64 "$_ho_bd" 2>/dev/null | tr -c -d 'A-Za-z' | tr 'A-Z' 'a-z')
           case "$_ho_tx" in
             ''|ok) _ho_pass=0 ;;

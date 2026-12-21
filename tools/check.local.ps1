@@ -1370,7 +1370,7 @@ $mg39 = Join-Path $Root 'src\ghrp\main.go'
 $b39 = @()
 if (Test-Path -LiteralPath $hk39) {
     $tx39 = [IO.File]::ReadAllText($hk39, [Text.Encoding]::UTF8)
-    if ($tx39 -notmatch '_ho_cl') { $b39 += 'hint.sh 的 hint_tls_once 没读 Content-Length（空壳判据不在扫描线）' }
+    if ($tx39 -notmatch '_ho_sz') { $b39 += 'hint.sh 的 hint_tls_once 没量实际字节数（空壳判据不在扫描线）' }
     if ($tx39 -notmatch '_ho_tx') { $b39 += 'hint.sh 的 hint_tls_once 没读正文（判不了 200+OK 空壳）' }
 } else { $b39 += '缺 lib/hint.sh' }
 if (Test-Path -LiteralPath $vf39) {
