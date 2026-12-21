@@ -619,6 +619,9 @@ hint_build() {
   : > "$_hb_dir/cand"
   : > "$_hb_dir/score"
   : > "$_hb_dir/ttl"
+  # tried：本轮真正上过探针的「域 IP」（无论成败）。_hb_rest 只许从这里垫后——
+  # 池里每一条都必须是「本轮真测过」的地址，未被测到的候选一律不进池。
+  : > "$_hb_dir/tried"
   HINT_TTL_FILE=$_hb_dir/ttl
 
   # v4 / v6 同一个候选池，族别不设门槛也不分配名额：
@@ -801,6 +804,9 @@ hint_build() {
           # 限流拒绝只跳过、不判死：本轮不探也不把旧记录写进 score，下一轮候选仍在池里再打。
           continue
         fi
+        # 上探针前先落 tried：这一条无论成败都算「测过」，供 _hb_rest 垫后判断。
+        # 必须写在 hint_score 调用之前——写在后面对失败分支就漏了，空壳又从 rest 钻回池。
+        printf '%s %s\n' "$_hb_x" "$_hb_ip" >> "$_hb_dir/tried"
         ( if _hb_t=$(hint_score "$_hb_x" "$_hb_ip"); then
             printf '%s %s %s\n' "$_hb_x" "$_hb_ip" "$_hb_t" >> "$_hb_dir/score"
             neg_clear "$_hb_k"
@@ -837,6 +843,7 @@ hint_build() {
       awk -v d="$_hb_x" -v i="$_hb_ip" '$1 == d && $2 == i { f = 1 } END { exit f ? 0 : 1 }' "$_hb_dir/cand" 2>/dev/null && continue
       printf '%s %s\n' "$_hb_x" "$_hb_ip" >> "$_hb_dir/cand"
       neg_is_bad "$_hb_x $_hb_ip" && continue
+      printf '%s %s\n' "$_hb_x" "$_hb_ip" >> "$_hb_dir/tried"
       ( if _hb_t=$(hint_score "$_hb_x" "$_hb_ip"); then
           printf '%s %s %s\n' "$_hb_x" "$_hb_ip" "$_hb_t" >> "$_hb_dir/score"
             neg_clear "$_hb_x $_hb_ip"
@@ -874,10 +881,18 @@ hint_build() {
     # 现在：探针通过的按耗时升序在前（这些是「稳定的好的」），没通过的原序垫后，
     # 总数封顶 HINT_POOL_MAX。取用时 ghrp 逐条真握手 + 实测吞吐排序，失败的边缘
     # 会自然沉底、并在失败表里待 10 分钟，不会再出现「整域只有 1 条可试」。
+    # 垫后来源是 tried（本轮真上过探针的地址），不是 cand（候选面全量）。
+    # 根因（2026-12-21 gist 502）：cand 里含「从没被测到」的地址——本域凑够
+    # HINT_CAND_MAX 条成功就 break，后面的候选根本没上秤，既不在 score 也不在
+    # 负缓存，拿 cand 垫后等于把未经任何验证的地址直接写进池。gist 的 content 族
+    # 头部正是 140.82.113.22 / 140.82.114.21 / 140.82.114.22 这三条共享前置
+    # （对 gist 只回 200 + "OK"），它们握手比真边缘快，一进池就抢跑 → 整域 502。
+    # 换成 tried 之后：池里每一条都必须是本轮真测过的；测过且失败仍按原口径垫后，
+    # 蜂窝丢包场景「整域只剩 1 条可试」的意图不变。
     _hb_rest=$(awk -v d="$_hb_x" -v best="$(printf '%s' "$_hb_best" | tr '\n' ' ')" '
         BEGIN { n = split(best, b, " "); for (i = 1; i <= n; i++) if (b[i] != "") inbest[b[i]] = 1 }
         $1 == d && !($2 in inbest) && !seen[$2]++ { print $2 }
-      ' "$_hb_dir/cand" 2>/dev/null | head -n "$((${HINT_POOL_MAX:-10} - $(printf '%s' "$_hb_best" | grep -c .)))")
+      ' "$_hb_dir/tried" 2>/dev/null | head -n "$((${HINT_POOL_MAX:-10} - $(printf '%s' "$_hb_best" | grep -c .)))")
     # 本轮实测判死的候选不再垫后：负缓存里的地址（超时、双枪失败、空壳）已经被证死，
     # 写进池只会让 ghrp 再失败一次，用户侧看到的是等待与 502。候选不够时宁可留空、
     # 走下面的「沿用快照 / 族内互借」，借的是同族本轮已证明可用的地址。
@@ -925,15 +940,36 @@ hint_build() {
       fi
     }
     # 族内互借：本域本轮全灭、上一份快照里也没有它的行时，从同族其它域已入池的地址借。
-    # 典型场景是内容族：官方 meta 没有域级精确地址，实时解析一被投毒这个域就成了空池；
-    # 同族 22 个域本来就压在同一个 /22 上，借的是本轮已过证书自证 + 双枪的地址。
+    # 典型场景是内容族：官方 meta 没有域级精确地址，实时解析一被投毒这个域就成了空池。
+    #
+    # 借来的地址必须对本域实测通过才采用（2026-12-21 gist 502 的根因就在这一步）：
+    # 旧写法直接把同族域的池值写进本域池，一条探针都不打。而「证书同族」不等于
+    # 「前端同族」——gist.content 族的兄弟域池里是 140.82.112.21 / 140.82.114.21 /
+    # 140.82.113.22 这类共享前置，它们对 gist 只回 `200 + 4 字节 "OK"`（实测原始
+    # 返回 `200 0.826 0 |4`），对本域等于空壳；可它们握手比 185.199 真边缘快，
+    # 一进池就抢跑，ghrp 请求期判空壳换边后仍空壳，整域稳定 502。
+    # 这与已撤销的 Go 侧 familyCandidates 是同一类错误，只是发生在 shell 层：
+    # 修法统一成「池里每条都必须对本域真测过」，借来的照样过 hint_score。
     [ -n "$_hb_line" ] || {
       _hb_fam=$(hint_family_of "$_hb_x")
       if [ -n "$_hb_fam" ]; then
         _hb_borrow=$(hint_family_borrow "$_hb_fam" "$_hb_x")
         if [ -n "$_hb_borrow" ]; then
-          _hb_line="$_hb_x $_hb_borrow"
-          _hb_borrowed=$((_hb_borrowed + 1))
+          _hb_bl=
+          for _hb_bi in $(printf '%s' "$_hb_borrow" | tr ';' ' '); do
+            [ -n "$_hb_bi" ] || continue
+            printf '%s %s\n' "$_hb_x" "$_hb_bi" >> "$_hb_dir/tried"
+            if _hb_bt=$(hint_score "$_hb_x" "$_hb_bi"); then
+              printf '%s %s %s\n' "$_hb_x" "$_hb_bi" "$_hb_bt" >> "$_hb_dir/score"
+              _hb_bl="$_hb_bl$_hb_bi;"
+            else
+              neg_mark "$_hb_x $_hb_bi"
+            fi
+          done
+          if [ -n "$_hb_bl" ]; then
+            _hb_line="$_hb_x $_hb_bl"
+            _hb_borrowed=$((_hb_borrowed + 1))
+          fi
         fi
       fi
     }
