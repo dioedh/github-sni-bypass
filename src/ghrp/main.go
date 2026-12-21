@@ -40,18 +40,16 @@ import (
 	"time"
 )
 
-// rotLog 是带尺寸上限的日志写入器：到上限就原地清零，继续写同一个 fd。
+// rotLog 是带尺寸上限的日志写入器：到上限就改名让位（当前文件变成 .1），再写新文件。
 //
-// 为什么是"原地清零"而不是旧实现的"改名留 .1 再重开"：
-// ghrp 以 -uid 2000 降权运行，日志路径只要落在 /data/adb/<id> 下就打不开——
-// /data/adb 是 0700 的 root 目录，uid2000 连穿过都不行（实测 EACCES），
-// 与文件自己的 SELinux 标签无关（chcon 成 shell_data_file 照样打不开）。
-// 旧实现在轮转时先 Close、再 Rename（要目录写权限）、再 open：Rename 必然失败，
-// 重开被目录权限挡住，r.f 变成 nil，此后每一行都 return os.ErrClosed，
-// 日志永久静默。现场就是 ghrp.log 停在 8388555 字节（距 8MB 上限差 53 字节）、
-// mtime 冻结、进程 fd 里没有任何日志句柄。
-// 原地清零只用已有的可写 fd，不需要目录写权限、也不需要重新 open；
-// 与 hosts-conf.sh 里 log_rotate 对 ghrp.log 的口径（pb_log_cap_open 原地截断）一致。
+// 历史上这里是「原地 Truncate(0)」，起因是日志当时放在 /data/adb/<id> 下：那是 0700
+// 的 root 目录，ghrp 以 -uid 2000 降权运行，连穿过都不行（实测 EACCES），改名要的
+// 目录写权限必然失败，重开也被挡住，r.f 变 nil，此后每行 return os.ErrClosed，
+// 日志永久静默。原地清零只用已有的可写 fd，绕过了权限问题，但也把历史全部抹掉了。
+//
+// 现在日志落在 /data/local/tmp（属主 shell=uid 2000，drwxrwx--x）：ghrp 就是目录属主，
+// 改名与重开都在权限内（2026-12-21 以 uid 2000 实测 rename 成功）。所以改回改名轮转：
+// 换代边界即新文件第一行，旧内容留在 .1，外部读数不会凭空跳变。
 type rotLog struct {
 	mu   sync.Mutex
 	path string
@@ -77,15 +75,28 @@ func (r *rotLog) open() {
 	r.f = f
 }
 
-// rotateLocked 把当前日志原地清零，然后继续写同一个 fd。
+// rotateLocked 满上限时改名让位：当前文件改成 <path>.1（覆盖上一份），再重开新文件。
+//
+// 就地 Truncate(0) 的问题不是「省空间」而是「抹证据」：文件长度瞬间归零，之前的行
+// 全部消失，任何外部读数（钩子的 dwait/d502 增量、故障后的现场回看）跨这一下必然
+// 跳变或凭空多出一段，而且没有任何标记说明这里发生过一次换代。
+// 改名保留最近两份，换代的边界就是新文件的第一行，天然可判。
+// 前提已实测：日志在 /data/local/tmp（属主 shell，uid 2000），ghrp 以 uid 2000 运行，
+// 对该目录有写权限，rename 成功。
 func (r *rotLog) rotateLocked() {
 	if r.f == nil {
 		return
 	}
-	if err := r.f.Truncate(0); err != nil {
+	r.f.Close()
+	r.f = nil
+	if err := os.Rename(r.path, r.path+".1"); err != nil {
+		// 改名失败就没有「两份」，但绝不能因此停写：重开原文件继续追加，并把这件事
+		// 直接写到 stderr（此刻日志句柄本身不可信，stderr 由 logcat/adb 收）。
+		os.Stderr.WriteString("[log] 轮转改名失败: " + err.Error() + "\n")
+		r.open()
 		return
 	}
-	r.size = 0
+	r.open()
 }
 
 func (r *rotLog) Write(p []byte) (int, error) {
@@ -97,16 +108,20 @@ func (r *rotLog) Write(p []byte) (int, error) {
 			return 0, os.ErrClosed
 		}
 	}
-	// 以文件真实大小为唯一判据，不拿内部计数当闸门。外部守卫（hosts-conf.sh 的
-	// pb_log_cap_open）会直接截断这个文件，别处也可能把它灌大，内部计数随时是错的。
-	// 只在「计数接近上限」时才 Stat，等于用一个错值去判断要不要纠正它——实测把文件
-	// 灌到 8.5MB、内部还记着 1.7 万，闸门永不触发，文件一路涨，上限形同失效。
+	// 以文件真实大小为唯一判据，不拿内部计数当闸门：别处也可能把这个文件灌大
+	// （历史快照、手工追加、改名后的 .1 被写回），内部计数随时是错的。
 	// 每行一次 Stat 是微秒级，日志行本身已经要一次 write 系统调用。
 	if st, err := r.f.Stat(); err == nil {
 		r.size = st.Size()
 	}
 	if r.size+int64(len(p)) > r.max {
 		r.rotateLocked()
+	}
+	if r.f == nil {
+		r.open()
+		if r.f == nil {
+			return 0, os.ErrClosed
+		}
 	}
 	n, err := r.f.Write(p)
 	r.size += int64(n)
@@ -2863,6 +2878,10 @@ func (p *proxy) forwardResponseMobile(w http.ResponseWriter, out *http.Request, 
 		}
 		if len(body) == 0 {
 			if rerr != nil {
+				// 502 必须留一行：这条分支是「换边重放过、仍一个字节都没读到」，用户看到的
+				// 就是坏页面。旧版这里直接写头返回、不写任何日志，事后无法指认是哪个域、
+				// 走的哪条出口 IP、错在什么阶段。
+				log.Printf("[req] 502 host=%s stage=firstbody ip=%s err=%v", host, ip, rerr)
 				w.WriteHeader(http.StatusBadGateway)
 				return 0, rerr
 			}
@@ -3210,6 +3229,9 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		coldOK:
 		if err != nil {
+			// 上游彻底失败（含冷启动补枪、换边重放仍失败）：这是最常见的 502 来源。
+			log.Printf("[req] 502 host=%s stage=upstream wait=%dms url=%s err=%v",
+				host, time.Since(t0).Milliseconds(), r.URL.Path, err)
 			p.kickScan(host)
 			w.WriteHeader(http.StatusBadGateway)
 			return
@@ -3227,6 +3249,9 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		resp.Body.Close()
 		resp2, err2 := p.replayOut(out, r)
 		if err2 != nil {
+			// 上游先回了 400 错误页、换边重放也失败：用户拿到 502。
+			log.Printf("[req] 502 host=%s stage=replay400 wait=%dms url=%s err=%v",
+				host, time.Since(t0).Milliseconds(), r.URL.Path, err2)
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
@@ -3248,6 +3273,9 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if replayable {
 			resp2, err2 := p.replayOut(out, r) // replayOut 内部 markBadEdge → 按域降级该边缘
 			if err2 != nil {
+				// Fastly 坏边缘（回 Pages Site not found）换边重放也失败：用户拿到 502。
+				log.Printf("[req] 502 host=%s stage=replayfastly wait=%dms url=%s err=%v",
+					host, time.Since(t0).Milliseconds(), r.URL.Path, err2)
 				w.WriteHeader(http.StatusBadGateway)
 				return
 			}

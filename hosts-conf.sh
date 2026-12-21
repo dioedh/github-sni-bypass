@@ -353,24 +353,11 @@ pb_log_cap() {
   return 0
 }
 
-# v4.3.6：长驻进程持有的日志单独处理。ghrp 把 -log 指向 ghrp.log 并长期持有该 fd，
-# 走上面的 mv 轮转会让它继续写旧 inode（新文件不涨、旧文件白占空间），所以只能原地截断。
-# 由 log_rotate 统一驱动，哨兵与 service 既有的调用点不需要新增。
-# 路径来自 lib/state.sh 的 GHLOG_PATH（唯一真源）：/data/adb 是 0700 root，
-# 降权到 uid2000 的 ghrp 打不开，所以日志在 /data/local/tmp。
-pb_log_cap_open() {
-  _gf=${GHLOG_PATH}
-  [ -n "$_gf" ] && [ -f "$_gf" ] || return 0
-  _gmax=${GHLOG_MAX:-8388608}
-  _gsz=$(wc -c < "$_gf" 2>/dev/null || echo 0)
-  [ "${_gsz:-0}" -le "$_gmax" ] 2>/dev/null && return 0
-  : > "$_gf" 2>/dev/null || return 0
-  chown 2000:2000 "$_gf" 2>/dev/null
-  chmod 0600 "$_gf" 2>/dev/null
-  echo "$(date '+%F %T') [log] ghrp.log 达 ${_gsz} 字节（上限 ${_gmax}），已原地截断" >> "${LOG:-/data/adb/github-sni-bypass/log}"
-  return 0
-}
-
+# ghrp.log 的容量只由写它的那个进程自己管（src/ghrp 的 rotLog：满 8MB 改名轮转，
+# 保留 <path>.1 一份）。这里不再插第二个轮转者：
+# 旧实现在这里 `: >` 原地截断同一个文件，抹掉全部历史行，且不留任何换代标记，
+# 外部增量读数跨这一下必然跳变；而改名轮转又必须由持有 fd 的进程自己做（否则它继续
+# 写旧 inode）。单一轮转者、单一真源，避免两处抢同一个文件。
 # 兼容既有调用点（哨兵/服务里的 log_rotate 都并到同一实现）
-log_rotate() { pb_log_cap; pb_log_cap_open; }
+log_rotate() { pb_log_cap; }
 

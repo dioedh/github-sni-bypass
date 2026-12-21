@@ -1,3 +1,15 @@
+## 5 系最终预览版（build 362）：502 有据可查，日志换代不再抹证据
+
+- **现象**：模块日志 `/data/adb/github-sni-bypass/log` 里含 `502` **0 行**、含 `code=` **0 行**、含 `上游失败` **0 行**；`ghrp.log` 18213 行里 `code=` 1114 行全部来自慢请求记录，`ip=` **0 行**。也就是说：用户看到坏页面（502）时，日志里没有任何一行能说出「哪个域、哪一步、等了多久、什么错」。
+- **证据**：`src/ghrp/main.go` 的四处 `StatusBadGateway`（首块空、上游失败、400 错误页重放失败、Fastly 坏边缘重放失败）前后没有一行 `log.Printf`；`rotLog.rotateLocked()` 是 `f.Truncate(0)`，`hosts-conf.sh` 的 `pb_log_cap_open` 又是对同一个文件 `: >`——两处都在原地清零，界线无标记。
+- **根因**：记录层只写了「慢请求」一条路径，失败分支全部静默返回；轮转用原地截断，只保住可写 fd、丢掉了全部历史，换代的时刻对外不可见（外部增量读数跨这一下必然跳变，或拿总量冒充增量）。
+- **修法**：
+  - 四处 502 各加一行结构化记录：`[req] 502 host=… stage=firstbody|upstream|replay400|replayfastly wait=…ms url=… err=…`。只在失败分支多一次 write，任何判断、阈值、返回值不变。
+  - `rotLog.rotateLocked()` 改为**改名轮转**：关闭当前 fd → `rename(ghrp.log → ghrp.log.1)` → 重开新文件；换代界线就是新文件第一行，旧内容留在 `.1`（最多两份，上限 8MB 时最坏 16MB）。
+  - 删掉 `hosts-conf.sh` 的 `pb_log_cap_open`（含 `GHLOG_MAX`），`log_rotate` 只再管模块自己的 `log`：**一个文件只许一个轮转者**，避免两处抢同一个文件。`Write()` 补 `r.f` 空值重开，改名失败写 stderr 后继续追加，不许静默停写。
+- **权限前提（实测，不是推断）**：日志在 `/data/local/tmp`（`drwxrwx--x shell shell`，shell 即 uid 2000），ghrp 以 `-uid 2000` 运行、就是目录属主；`su 2000 -c "touch … && mv …"` 实测 `rename-ok`，`ghsni/` 下建文件 `write-ok`。历史上「改名必然失败」是因为当年日志落在 `/data/adb`（0700 root），已随落点迁移失效。
+- **影响面**：只动记录层与轮转策略；转发、选路、竞速、令牌闸、iptables、证书、并发池 72 一行未改。`go vet` 通过，`bin/ghrp` 重编为 7405728 字节（sha256 `bd5b5145…`）。
+
 ## 5 系最终预览版（build 361）：缓存与存储物理分层，存储写入改原子替换
 
 - **定性**：模块里此前被叫「缓存」的东西分两类，物理上不该混。存储 = `/data/adb/github-sni-bypass/`，root 独占、重启不丢、重装模块不丢、丢了就是真丢；缓存 = `/data/local/tmp/ghsni/`，派生可重建，被系统清掉或重测几分钟就能长回来。
