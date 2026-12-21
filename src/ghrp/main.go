@@ -2022,7 +2022,14 @@ func (p *proxy) dialUpstreamRace(ctx context.Context, host string) (net.Conn, st
 	// 慢档由实测速率判定（noteLinkSpeed），不看出口是 wlan 还是 rmnet。
 	width := raceN
 	maxWaves := raceWaves
-	if p.slowLink() {
+	// 收窄并发面只在「慢档已被实测确认」之后做，不在切网瞬间做。
+	// 收窄的本意是给真慢链路省拨号令牌，但切网起步时档位只是「暂定慢档」——
+	// 新链路一条样本都没有（resetLinkSample 现在落到慢档）。这时还收窄到 3 条 × 2 波，
+	// 16 个候选只试到 6 条：2026-12-21 19:40 蜂窝→WiFi 现场，前 6 条恰好都不在当下可用位，
+	// 慢档每条要等满 5s，13s 后整域判「全部候选失败」再靠补扫救回，首枪就绪 11.7s。
+	// 而预算该不该放宽与「能并行试几条」是两件事：前者要一次成功传输才能纠，
+	// 后者只要并起来跑几百毫秒就知道。所以预算立即宽松、并发面照常铺开。
+	if p.slowConfirmed() {
 		width = 3
 		maxWaves = 2
 	}
@@ -3088,6 +3095,15 @@ func (p *proxy) purgeSoftEdges() {
 
 // slowLink 读链路档位（1=慢档）。缺省快档，就是原本 WiFi 那一套参数。
 func (p *proxy) slowLink() bool { return atomic.LoadInt32(&p.linkSlow) == 1 }
+
+// slowConfirmed 报告慢档是否已被实测确认（linkStreak 已到 -2 及以下）。
+// 切网后 resetLinkSample 把档位暂定成慢档、linkStreak = -1：预算先放宽（预算是上限，
+// 放宽不花钱），但并发面不收窄——收窄要等真正确认了慢再收（见 raceUpstream 的 width）。
+func (p *proxy) slowConfirmed() bool {
+	p.linkMu.Lock()
+	defer p.linkMu.Unlock()
+	return p.linkStreak <= -2
+}
 
 // noteLinkSpeed 用一次「有实质字节」的传输样本更新链路档位。
 //
