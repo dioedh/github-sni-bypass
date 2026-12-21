@@ -164,6 +164,10 @@ _res_path() {
     raw.githubusercontent.com) echo "/github/gitignore/main/README.md" ;;
     avatars.githubusercontent.com) echo "/u/1?s=64" ;;
     github.githubassets.com) echo "/favicons/favicon.svg" ;;
+    # 归档域必须打真实归档路径：codeload 的根路径对任何边缘都 301 → github.com，
+    # 拿它当探针等于只验「边缘能握手」，前台点 Download ZIP 走的是这条路径。
+    # 路径形式是 /<owner>/<repo>/tar.gz/<分支>（refs/heads/ 形式会被 301 再 404，实测）。
+    codeload.github.com) echo "/octocat/Hello-World/tar.gz/master" ;;
     *) echo "/" ;;
   esac
 }
@@ -185,7 +189,16 @@ for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
   _rc=$(printf '%s' "$_out" | sed -n 's/.*rc=\([0-9]*\)$/\1/p')
   _code=$(printf '%s' "$_r" | awk '{print $1}')
   case "$_code" in
-    2*|3*) _ok=0 ;;
+    2*|3*) _ok=0
+      # 归档域要真下到字节：握手成功、空壳 200 都不算通。
+      # 现场（2026-12-21）：20.x 共享前置对归档路径回 301/200，一个字节都不出；
+      # 只有自有段的归档前端回 200 + 真 gzip。判据落在使用路径上（§24.1）。
+      if [ "$_d" = "codeload.github.com" ]; then
+        _bsz=$(wc -c < "$_body" 2>/dev/null | tr -d ' ')
+        case "$_bsz" in ''|*[!0-9]*) _bsz=0 ;; esac
+        [ "$_bsz" -ge 500 ] || _ok=1
+      fi
+      ;;
     4*) case "$_d" in
           # central.github.com 是带认证的接口域：根路径回 401 Unauthorized 就是它的业务答案，
           # 能拿到 GitHub 自己的 401 说明边缘在服务该前端，判通。

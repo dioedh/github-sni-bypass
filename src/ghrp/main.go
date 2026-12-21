@@ -2738,8 +2738,28 @@ func (p *proxy) transportFor(host string, slow bool) *http.Transport {
 // 例如私有仓要登录，那种要原样返回）。它与资源族的「空壳 OK」「Site not found」同源，
 // 处理也照同一口径：换一条边缘重放一次，仍不服务就回 502 让浏览器重试，
 // 绝不把「301 到主站」透传给前台——那等于把用户送到一个 404 页。
-func isArchiveMissEdge(resp *http.Response, host string) bool {
+// isArchiveFetchPath 判这条请求路径是不是归档下载形态
+// （/owner/repo/{tar.gz,zip,tarball,zipball,legacy.tar.gz,legacy.zip}/<ref>）。
+//
+// 只有这些路径才存在「3xx 弹到别域 = 这条边缘不服务归档」的语义。codeload 的其它路径
+// （根路径 / 是最常被直接打开的一条）对任何边缘都回 301 → github.com，那是它的正常业务：
+// 现场（2026-12-21 验收）codeload 请求 / 被自有段边缘正常 301，旧判据不看路径一律当
+// 「不服务归档」，把合法 301 打成 502。路径不落在归档形态上就原样透传。
+func isArchiveFetchPath(p string) bool {
+	lp := strings.ToLower(p)
+	for _, seg := range []string{"/tar.gz/", "/zip/", "/tarball/", "/zipball/", "/legacy.tar.gz/", "/legacy.zip/"} {
+		if strings.Contains(lp, seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func isArchiveMissEdge(resp *http.Response, host, path string) bool {
 	if len(archiveSet) == 0 || !archiveSet[strings.ToLower(hostOnly(host))] {
+		return false
+	}
+	if !isArchiveFetchPath(path) {
 		return false
 	}
 	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
@@ -3674,7 +3694,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 归档域被 3xx 弹到别的主机：这条边缘不服务归档（实测 20.x 共享前置对 codeload
 	// 归档路径一律 301→github.com→404，而它握手更快、竞速会优先选它）。
 	// 透传给前台等于把用户送进 404，所以换边重放一次；仍不服务就回 502 让浏览器重试。
-	if replayable && r.Method == http.MethodGet && isArchiveMissEdge(resp, host) {
+	if replayable && r.Method == http.MethodGet && isArchiveMissEdge(resp, host, r.URL.Path) {
 		log.Printf("边缘不服务归档（%s 把 %s 弹到 %s），换边缘重放一次",
 			host, r.URL.Path, resp.Header.Get("Location"))
 		resp.Body.Close()
@@ -3687,7 +3707,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		resp = resp2
 		tReady = time.Now()
-		if isArchiveMissEdge(resp, host) {
+		if isArchiveMissEdge(resp, host, r.URL.Path) {
 			log.Printf("换边缘后仍不服务归档（%s），回 502 让浏览器重试，不把 301 透传给前台", host)
 			resp.Body.Close()
 			w.WriteHeader(http.StatusBadGateway)

@@ -420,43 +420,80 @@ hint_tls_once() {
   # 资源域（游标 10s）按各自预算判定，避免把国内到 Fastly 的慢握手一律判死。
   _ho_max=$HINT_STABLE_TO
   [ "${_ho_to:-0}" -gt "${_ho_max:-0}" ] 2>/dev/null && _ho_max=$_ho_to
-  _ho_o=$(/system/bin/curl $_ho_flag -s -o /dev/null -r 0-1023 -m "$_ho_to" --connect-timeout 3 -w '%{http_code} %{time_total} %{ssl_verify_result} %{redirect_url}' --resolve "$_ho_d:443:$_ho_ip" "https://$_ho_d$_ho_path" 2>/dev/null)
+  # 空壳判据：池里写进的必须是「前台真能拿到内容」的边缘。
+  # 扫描线旧写法只判状态码（200 就算活），把 GitHub 共享前置写进了池：它对任意路径
+  # 都回 200 + 4 字节 "OK"，ghrp 请求期照 looksLikeEmptyAck（src/ghrp/scanner.go）判空壳、
+  # 换边后仍空壳 → 整域 502。现场（2026-12-21 验收）：gist.githubusercontent.com 池里
+  # 20.27.177.121 / 20.85.130.105 / 20.207.73.89 三条全是这种前置，raw 直连同一地址同样 200+OK。
+  # 两条线必须同口径：2xx、Content-Length ≤ 64、正文去非字母后为空或只剩 "ok" 判死。
+  _ho_bd=$(mktemp -u /data/local/tmp/.hba.XXXXXX 2>/dev/null)
+  [ -n "$_ho_bd" ] || _ho_bd=/data/local/tmp/.hba.$$.$RANDOM
+  _ho_o=$(/system/bin/curl $_ho_flag -s -o "$_ho_bd" -D "$_ho_bd.h" -r 0-1023 -m "$_ho_to" --connect-timeout 3 -w '%{http_code} %{time_total} %{ssl_verify_result} %{redirect_url}' --resolve "$_ho_d:443:$_ho_ip" "https://$_ho_d$_ho_path" 2>/dev/null)
   set -- $_ho_o
+  # 判据全部先落到 _ho_pass 上，出口统一清临时文件再返回：分成五段 return 1 的话，
+  # 每个失败分支都要记得 rm，漏一个就在 /data/local/tmp 留一份垃圾。
+  _ho_pass=0
   # 第一判据：证书自证（ssl_verify_result=0 表示证书链由系统 CA 验过、域名匹配）。
   # 这一条替代原来的「IP 落在哪个 CIDR 段」判定：投毒/伪造地址拿不出 GitHub 官方证书，
   # 在这一步直接出局；Fastly 承载 GitHub 的边缘（151.101/185.199）证书同样是官方签发，
   # 因而不会被「段不属于 GitHub」误杀。段表此后只做成本粗筛，不再决定生死。
   case "${3:-99}" in
-    0) ;;
-    *) return 1 ;;
+    0) _ho_pass=1 ;;
   esac
   # 资产回源域专用判据：3xx 若跨域跳走，就是 GitHub AFD 的假活口。
   # 2026-12-17 现场：release-assets 被解析到 20.205.243.166（github.com 自己的 AFD 段），
   # 对签名路径回 301 → github.com/github-production-release-asset/…，主站无此路径，
   # 前台 404；而它 0.3s 的耗时会让竞速把它排到第一。Location 主机必须是本域才算通。
-  for _ho_ad in ${HINT_ASSET_EDGE_DOMAINS:-}; do
-    [ "$_ho_d" = "$_ho_ad" ] || continue
-    case "${1:-000}" in
-      3*)
-        _ho_lh=$(printf '%s' "${4:-}" | sed -E 's#^[a-zA-Z]+://([^/?#]+).*#\1#')
-        [ "$_ho_lh" = "$_ho_d" ] || return 1
-        ;;
-    esac
-    break
-  done
+  if [ "$_ho_pass" = "1" ]; then
+    for _ho_ad in ${HINT_ASSET_EDGE_DOMAINS:-}; do
+      [ "$_ho_d" = "$_ho_ad" ] || continue
+      case "${1:-000}" in
+        3*)
+          _ho_lh=$(printf '%s' "${4:-}" | sed -E 's#^[a-zA-Z]+://([^/?#]+).*#\1#')
+          [ "$_ho_lh" = "$_ho_d" ] || _ho_pass=0
+          ;;
+      esac
+      break
+    done
+  fi
   # 响应码判据（v5.0.3 按域族化）：主域（github/api/codeload/uploads/gist）必须真能出 2xx/3xx——
   # 旧口径把「对主域回 400 的坏边缘」（20.205.243.168）判成可用并排到第一，前台整站 400。
   # 资源域（*.githubusercontent.com / githubassets）根路径本来就 404，接受 2xx/3xx/4xx；
   # 5xx 一律不采（CDN 回 500 说明这一跳没拿到内容，不是活口证据）。
-  case "${1:-000}" in
-    '') return 1 ;;
-    *)  case "$_ho_ok" in *"${1%??}"*) ;; *) return 1 ;; esac ;;
-  esac
-  case "${2:-99}" in
-    ''|*[!0-9.]*) return 1 ;;
-  esac
-  awk -v t="${2:-99}" -v max="$_ho_max" 'BEGIN { exit (t+0 <= max+0) ? 0 : 1 }' \
-    || return 1
+  if [ "$_ho_pass" = "1" ]; then
+    case "${1:-000}" in
+      '') _ho_pass=0 ;;
+      *)  case "$_ho_ok" in *"${1%??}"*) ;; *) _ho_pass=0 ;; esac ;;
+    esac
+  fi
+  # 空壳判据：2xx、Content-Length ≤ 64、正文去非字母后为空或只剩 "ok" 判死。
+  # 与 ghrp 的 looksLikeEmptyAck（src/ghrp/scanner.go）同一口径：只对小响应读正文，
+  # 正常对象（README 324B、favicon.svg、/u/1?s=64）都大于上限，零额外开销。
+  if [ "$_ho_pass" = "1" ]; then
+    case "${1:-000}" in
+      2*)
+        _ho_cl=$(tr -d '\r' < "$_ho_bd.h" 2>/dev/null | awk 'tolower($1) == "content-length:" { print $2; exit }')
+        case "$_ho_cl" in ''|*[!0-9]*) _ho_cl=999999 ;; esac
+        if [ "$_ho_cl" -le 64 ]; then
+          _ho_tx=$(head -c 64 "$_ho_bd" 2>/dev/null | tr -c -d 'A-Za-z' | tr 'A-Z' 'a-z')
+          case "$_ho_tx" in
+            ''|ok) _ho_pass=0 ;;
+          esac
+        fi
+        ;;
+    esac
+  fi
+  if [ "$_ho_pass" = "1" ]; then
+    case "${2:-99}" in
+      ''|*[!0-9.]*) _ho_pass=0 ;;
+    esac
+  fi
+  if [ "$_ho_pass" = "1" ]; then
+    awk -v t="${2:-99}" -v max="$_ho_max" 'BEGIN { exit (t+0 <= max+0) ? 0 : 1 }' \
+      || _ho_pass=0
+  fi
+  rm -f "$_ho_bd" "$_ho_bd.h" 2>/dev/null
+  [ "$_ho_pass" = "1" ] || return 1
   printf '%s' "${2}"
 }
 

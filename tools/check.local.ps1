@@ -1357,3 +1357,34 @@ if (-not (Test-Path -LiteralPath $bin38)) {
 } else {
     Add-Result 'OK' 'bin\ghrp 不含 VCS 戳（可字节核对等于源码）'
 }
+# 39) 空壳判据两条线同口径 + 归档探针落在使用路径（v5.9.6 根治）
+#     现场（2026-12-21 装机真重启后五项验收）：codeload 与 gist.githubusercontent.com 两个域 502。
+#     根因一：扫描线 hint_tls_once 只判状态码，GitHub 共享前置对任意路径回 200 + 4 字节 "OK"
+#     被当成活边缘写进池；ghrp 请求期照 looksLikeEmptyAck 判空壳、换边后仍空壳 → 整域 502。
+#     根因二：isArchiveMissEdge 不看路径，codeload 根路径的正常 301 被打成 502。
+#     根因三：verify.sh 用 "/" 探归档域，判据不在使用路径上，测不出也测不准。
+#     三条各留一条静态判据，防回退。
+$hk39 = Join-Path $Root 'lib\hint.sh'
+$vf39 = Join-Path $Root 'verify.sh'
+$mg39 = Join-Path $Root 'src\ghrp\main.go'
+$b39 = @()
+if (Test-Path -LiteralPath $hk39) {
+    $tx39 = [IO.File]::ReadAllText($hk39, [Text.Encoding]::UTF8)
+    if ($tx39 -notmatch '_ho_cl') { $b39 += 'hint.sh 的 hint_tls_once 没读 Content-Length（空壳判据不在扫描线）' }
+    if ($tx39 -notmatch '_ho_tx') { $b39 += 'hint.sh 的 hint_tls_once 没读正文（判不了 200+OK 空壳）' }
+} else { $b39 += '缺 lib/hint.sh' }
+if (Test-Path -LiteralPath $vf39) {
+    $vt39 = [IO.File]::ReadAllText($vf39, [Text.Encoding]::UTF8)
+    if ($vt39 -notmatch 'tar\.gz/master') { $b39 += 'verify.sh 归档域仍在打 "/"（必须打 /owner/repo/tar.gz/<分支>）' }
+    if ($vt39 -notmatch '_bsz') { $b39 += 'verify.sh 归档域没校验字节数（只握手成功不算通）' }
+} else { $b39 += '缺 verify.sh' }
+if (Test-Path -LiteralPath $mg39) {
+    if ([IO.File]::ReadAllText($mg39, [Text.Encoding]::UTF8) -notmatch 'func isArchiveFetchPath') {
+        $b39 += 'main.go 归档判据不看路径（非归档路径的 301 会被打成 502）'
+    }
+} else { $b39 += '缺 src/ghrp/main.go' }
+if ($b39.Count -gt 0) {
+    Add-Result 'FAIL' ('空壳判据不同口径：' + ($b39 -join '；'))
+} else {
+    Add-Result 'OK' '空壳判据两条线同口径：扫描线读正文判 200+OK，请求期换边；归档探针走真实 tar.gz 路径并校验字节'
+}
