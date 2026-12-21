@@ -64,30 +64,28 @@ else
   p "模块在位|FAIL|" "$MOD/module.prop 缺失"
 fi
 
-# 2) 常驻进程（用快照再筛，避免把自己的命令行数进去）
-ps -A -o PID,PPID,ARGS > /data/local/tmp/.vf.$$ 2>/dev/null
-# 只认含模块完整路径的那一行，避免并发的 adb/su/grep 命令行里出现同名被误计
+# 2) 常驻进程：真源是 /proc/<pid>/cmdline，不用 ps 的输出。
+#    根因（2026-12-21 18:03 真重启后现场）：`ps -A -o PID,PPID,ARGS` 在 toybox 下按列宽截断，
+#    `sh /data/adb/modules/github-sni-bypass/sentinel.sh` 被截成 `sh /data/adb/modules/github-…`，
+#    路径判据匹配不到，哨兵明明在跑（PID 27122）却被判「实例数 0」。cmdline 是 argv 原文，不截断。
+#    计数口径只认「解释器直接起本体」（argv[0]=sh/mksh 且 argv[1]=模块内的脚本）或二进制本体，
+#    排除 `su -c` / `sh -c` 里出现的同名字符串，避免把检测命令自己数进去。
 for p in sentinel.sh ciadpi; do
-  if [ "$p" = "ciadpi" ]; then
-    # ciadpi 的 argv[0] 是裸名（不带路径），按「行内独立出现 ciadpi」匹配
-    _pat='(^|[\/ ])ciadpi([ ]|$)'
-  else
-    _pat="/github-sni-bypass/$p"
-  fi
-  # 只数「自己就是主进程」的那些（PPID=1）。脚本里 fork 出来的子 shell 命令行与父进程一模一样，
-  # 全量计数会把 1 个实例数成 3 个（实测同链 10658→23478→24020），误报成「多个实例在连打」。
-  n=$(awk -v k="$_pat" '$0 ~ k && $0 !~ /sh -c|su -c|grep|awk/ && $2 == 1 {c++} END{print c+0}' /data/local/tmp/.vf.$$)
-  if [ "$n" = "0" ]; then
-    # 启动窗口里父进程还没退出、PPID 不是 1：退回全量计数，保持旧判据
-    n=$(awk -v k="$_pat" '$0 ~ k && $0 !~ /sh -c|su -c|grep|awk/ {c++} END{print c+0}' /data/local/tmp/.vf.$$)
-  fi
+  n=0
+  for d in /proc/[0-9]*; do
+    [ -r "$d/cmdline" ] || continue
+    _cl=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
+    case "$p" in
+      ciadpi) case "$_cl" in *"/github-sni-bypass/ciadpi"*|"ciadpi "*|"ciadpi") n=$((n+1)) ;; esac ;;
+      *)      case "$_cl" in *"/github-sni-bypass/$p"*) case "$_cl" in *" -c "*) ;; *) n=$((n+1)) ;; esac ;; esac ;;
+    esac
+  done
   if [ "$n" = "1" ]; then
     ck "进程 $p" 0 "1 个实例"
   else
     ck "进程 $p" 1 "实例数 $n（应为 1）"
   fi
 done
-rm -f /data/local/tmp/.vf.$$
 
 # 3) 分片入口在听 1081
 if awk 'NR>1{split($2,a,":"); if (a[2]=="0439" && $4=="0A") c++} END{print c+0}' /proc/net/tcp 2>/dev/null | grep -q '^[1-9]'; then

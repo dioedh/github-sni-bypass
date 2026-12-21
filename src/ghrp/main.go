@@ -1121,7 +1121,15 @@ func (p *proxy) poolFor(host string) []string {
 	// 池为空时保持原逻辑（内置族兜底仍在），避免把没测过池的域直接打成无候选。
 	if isFastlyFamily(host) {
 		if ips := p.hintFor(host); len(ips) > 0 {
-			return append([]string{}, ips...)
+			out := append([]string{}, ips...)
+			// 本域实测池往往只有 2–4 条边缘，且这类 Fastly 边缘会被一段段 QoS 掉
+			// （现场 2026-12-21 18:03：gist 的 185.199.108/109/111.133 各 1.1–4.4s、
+			// .110 直接超时，四条同时慢时竞速只能报 502）。
+			// 同族候选是兄弟域的实测活位（raw/avatars 等，通常还带 v6），
+			// 它们照样要用本域 SNI 与证书真握手才进可用集，判据一点没放宽——
+			// 只是把「已验证过的地址」这张网铺大，避免四条边缘同时被限速就没有备选。
+			out = append(out, p.familyCandidates(host)...)
+			return out
 		}
 	}
 
