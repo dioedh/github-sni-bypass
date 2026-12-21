@@ -184,8 +184,9 @@ for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
     continue
   fi
   _body=/data/local/tmp/_vbody_$$
+  _hdrs=/data/local/tmp/_vhdr_$$
   _p=$(_res_path "$_d")
-  _out=$(su 2000 -c "curl -s -o $_body -w '%{http_code} %{time_total}' -m 12 'https://$_d$_p'; echo rc=\$?" 2>/dev/null)
+  _out=$(su 2000 -c "curl -s -o $_body -D $_hdrs -w '%{http_code} %{time_total}' -m 12 'https://$_d$_p'; echo rc=\$?" 2>/dev/null)
   # curl -w 不换行，rc 紧贴在 time_total 后面（形如 "200 0.75rc=0"），按这个形态剥。
   _r=$(printf '%s' "$_out" | sed 's/rc=[0-9]*$//; s/ *$//')
   _rc=$(printf '%s' "$_out" | sed -n 's/.*rc=\([0-9]*\)$/\1/p')
@@ -219,12 +220,18 @@ for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
           elif [ "${_rc:-1}" = "0" ] && ! grep -q "Site not found" "$_body" 2>/dev/null; then
             if [ "$_code" = "404" ]; then _ok=0
             elif [ "$_code" = "403" ] && grep -q "<Code>AccessDenied</Code>" "$_body" 2>/dev/null; then _ok=0
+            # 405 Method Not Allowed：根路径本身不接受 GET，是前端对该资源的业务答案。
+            # 2026-12-21 实测 objects.githubusercontent.com/ → `405` + `Server: github.com`
+            # + 空体，证书校验通过（rc=0）、隧道通，说明这条链路把请求送到了 GitHub
+            # 自己的前端。只认 404/403 会把这种真答案判成故障（验收里占掉一个假 FAIL）。
+            # 收紧条件：必须同时是官方 Server 头，镜像站/中转的 405 不在此列。
+            elif [ "$_code" = "405" ] && grep -qi '^Server: github\.com' "$_hdrs" 2>/dev/null; then _ok=0
             else _ok=1; fi
           else _ok=1; fi
         ;; *) _ok=1 ;; esac ;;
     *) _ok=1 ;;
   esac
-  rm -f "$_body" 2>/dev/null
+  rm -f "$_body" "$_hdrs" 2>/dev/null
   if [ "$_ok" = "0" ]; then
     _alive=$((_alive + 1))
     p "连通 $_d|OK|http=$_r rc=$_rc path=$_p（hosts 反代路径）"
