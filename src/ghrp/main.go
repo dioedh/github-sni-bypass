@@ -1119,17 +1119,14 @@ func (p *proxy) poolFor(host string) []string {
 	// 竞速必然先把首波给空壳，请求期只能一次次判空壳换边（现场 2026-12-21 17:51–17:52：
 	// gist.githubusercontent.com 连打 5 枪全是 502，日志里全是「换边缘后仍是空壳 OK」）。
 	// 池为空时保持原逻辑（内置族兜底仍在），避免把没测过池的域直接打成无候选。
-	if isFastlyFamily(host) {
+	// host 参数可能带端口（"gist.githubusercontent.com:443"），族判定必须用裸域。
+	// 现场（2026-12-21 18:14）：isFastlyFamily 直接拿 host 精确匹配，带端口时整个分支
+	// 被跳过，gist 一路落回内置段族候选（20.x/4.x Azure 前置，对本前端只回 200+"OK"），
+	// 池子里明明写着四条 185.199.x 也没用——竞速永远先给空壳。
+	_fastly := isFastlyFamily(hostOnly(host))
+	if _fastly {
 		if ips := p.hintFor(host); len(ips) > 0 {
-			out := append([]string{}, ips...)
-			// 本域实测池往往只有 2–4 条边缘，且这类 Fastly 边缘会被一段段 QoS 掉
-			// （现场 2026-12-21 18:03：gist 的 185.199.108/109/111.133 各 1.1–4.4s、
-			// .110 直接超时，四条同时慢时竞速只能报 502）。
-			// 同族候选是兄弟域的实测活位（raw/avatars 等，通常还带 v6），
-			// 它们照样要用本域 SNI 与证书真握手才进可用集，判据一点没放宽——
-			// 只是把「已验证过的地址」这张网铺大，避免四条边缘同时被限速就没有备选。
-			out = append(out, p.familyCandidates(host)...)
-			return out
+			return append([]string{}, ips...)
 		}
 	}
 
@@ -1147,7 +1144,7 @@ func (p *proxy) poolFor(host string) []string {
 	// （首波全死时还有第二波；旧串行口径才是前几条死位就把整域判死）。
 	// Fastly 族（资源域/静态域）v4 呈间歇可用、v6 为稳态活位：两者都进首波，各占一半。
 	// 因此这两族「内置 v6 家族起头、hint 后置」，其余域维持「hint（本轮实测）优先」。
-	if !isFastlyFamily(host) {
+	if !_fastly {
 		for _, ip := range p.hintFor(host) {
 			add(ip)
 		}
@@ -1155,12 +1152,12 @@ func (p *proxy) poolFor(host string) []string {
 	for _, ip := range p.candidates(host) {
 		add(ip)
 	}
-	if isFastlyFamily(host) {
+	if _fastly {
 		for _, ip := range p.hintFor(host) {
 			add(ip)
 		}
 	}
-	if isGitHubWeb(host) {
+	if isGitHubWeb(hostOnly(host)) {
 		for _, ip := range p.seed {
 			add(ip)
 		}
@@ -3053,6 +3050,39 @@ func (p *proxy) setMobile(v bool) {
 		}
 		log.Printf("出口类型变化：%s（档位仍由实测速率决定，不跟随出口类型）", kind)
 		p.resetEdgeSpeed()
+		// 链路一换，可达性结论同样作废，不只是吞吐样本：WiFi 下被 QoS 掉的边缘
+		// 换到蜂窝可能是唯一活路，反之亦然。旧口径只清速率、不清失败表与租约，
+		// 现场（2026-12-21 18:12）WiFi→流量→WiFi 之后，gist 在池子仍指向 185.199.x 的情况下
+		// 连打六枪全 502——上一段链路记下的判死与租约还压在新链路上。
+		// 只清「软失败」（超时/RST 这类证明不了边缘坏的记录，TTL 60s）与租约；
+		// 证书错误、协议级错误是边缘自身的确定性事实，跨链路仍然成立，必须留着。
+		p.purgeSoftEdges()
+	}
+}
+
+// purgeSoftEdges 在链路切换时作废软失败与租约（硬判死保留）。
+func (p *proxy) purgeSoftEdges() {
+	var dropped int
+	p.edgeMu.Lock()
+	for k, st := range p.edges {
+		if st == nil {
+			delete(p.edges, k)
+			continue
+		}
+		if !st.deadAt.IsZero() && st.ttl > 0 && st.ttl <= ipFailTTLSoft {
+			delete(p.edges, k)
+			dropped++
+		}
+	}
+	p.pref = map[string]string{}
+	p.lease = map[string]time.Time{}
+	p.edgeMu.Unlock()
+	// 候选缓存也是按旧链路算出来的结论，一并作废
+	p.resMu.Lock()
+	p.resCache = map[string]resEntry{}
+	p.resMu.Unlock()
+	if dropped > 0 {
+		log.Printf("链路切换：作废 %d 条软失败记录与全部域级租约", dropped)
 	}
 }
 
