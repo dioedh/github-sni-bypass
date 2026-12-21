@@ -600,15 +600,28 @@ hint_build() {
     for _hb_ad in ${HINT_ASSET_EDGE_DOMAINS:-}; do
       [ "$_hb_x" = "$_hb_ad" ] && { _hb_ae=1; break; }
     done
+    # 归档域不取系统 DNS、也不取权威表族地址（DOM_ARCHIVE 判据在下面派生块）。
+    # 现场（2026-12-21 真重启后）：codeload 的 A 记录是 20.6.7.16 / 20.205.243.165 这类
+    # 共享前置，它们对 /owner/repo/tar.gz/<ref> 统一 301→github.com→404，一个字节都不出；
+    # 掺进候选面只会让「握手快但不服务归档」的边缘挤掉自有段的前端。归档域的地址
+    # 只能来自官方 /meta web 段派生的自有段，且必须过归档路径探针。
+    _hb_isar=0
+    for _hb_az in ${DOM_ARCHIVE:-}; do
+      [ "$_hb_az" = "$_hb_x" ] && { _hb_isar=1; break; }
+    done
     _hb_du=
     [ "$_hb_ae" = "1" ] && _hb_du=union
-    _hb_d4=$(hint_sysdns "$_hb_x" A "$_hb_du")
-    _hb_d6=$(hint_sysdns "$_hb_x" AAAA "$_hb_du")
+    _hb_d4=; _hb_d6=
+    [ "$_hb_isar" = "1" ] || {
+      _hb_d4=$(hint_sysdns "$_hb_x" A "$_hb_du")
+      _hb_d6=$(hint_sysdns "$_hb_x" AAAA "$_hb_du")
+    }
     # 候选来源只有两处，都是“官方/现场给的原值”，模块侧不造地址、不扫段、不攒经验：
     # ① 权威表里该族地址（官方 meta 点名的精确地址 / 段内已声明地址）；
     # ② 本域当轮系统 DNS 解析值（被投毒则由证书自证淘汰）。
     # 官方对某族没给域级地址时，这一族就没有表内地址，只靠解析值——这是官方口径，不补。
-    _hb_ap=$(hint_auth_pool "$_hb_x")
+    _hb_ap=
+    [ "$_hb_isar" = "1" ] || _hb_ap=$(hint_auth_pool "$_hb_x")
     # 归档域候选（DOM_ARCHIVE）：不走系统 DNS，从官方 /meta 的 web 段动态派生。
     # 现场（2026-12-21 真重启后复核）：codeload 的 DNS 值是 20.x 共享前置，那批对
     # /owner/repo/tar.gz/<ref> 统一 301→github.com→404（连 git/git 都 404，一个字节都下不来）；
@@ -636,7 +649,8 @@ hint_build() {
     [ "$_hb_ae" = "1" ] && _hb_bal=1
     _hb_list=$(printf '%s\n' "$_hb_list" | hint_balance "$_hb_bal")
     # DoH 投毒/空解析导致清单为空时，核心域从 meta 自有段取代表地址补位，不靠公共 DNS 猜。
-    [ -z "$_hb_list" ] && _hb_list=$(hint_cover_fallback "$_hb_x")
+    # 归档域不补位：自有段里的普通地址（非归档前端）会被归档探针判死，补进来只是白测。
+    [ -z "$_hb_list" ] && [ "$_hb_isar" != "1" ] && _hb_list=$(hint_cover_fallback "$_hb_x")
     # 入口不再按 HINT_CAND_MAX / HINT_POOL_MAX 截断：这两个值管的是「入池几条」，
     # 不是「测几条」。旧写法（v5.7.1 候选面收敛）在探针之前就把队列截到 4~10 条，
     # 等于用官方 JSON 的排列顺序决定谁能被测到——content 族 53 条官方 /32 里只有前 8 条
@@ -957,6 +971,27 @@ hint_fast() {
         else
           _hf_out=$(printf '%s\n%s' "$_hf_out" "$_hf_line")
         fi
+      fi
+      continue
+    fi
+    # 归档域（DOM_ARCHIVE）走独立分支：fast 阶段零联网，不能做归档探针，
+    # 但绝不能拿系统 DNS 的 20.x 共享前置顶上来——那批地址对归档路径一律
+    # 301→github.com→404（2026-12-21 真重启后实测池被写成 20.6.7.16 / 20.205.243.165，
+    # 前台点 Download ZIP 直接 502）。这里只认上一轮实测过的行；没有就用官方 /meta
+    # web 段派生（离线可算），派生值留给 hint_build 的归档探针与请求期收口去裁定。
+    _hf_isar=0
+    for _hf_az in ${DOM_ARCHIVE:-}; do
+      [ "$_hf_az" = "$_hf_x" ] && { _hf_isar=1; break; }
+    done
+    if [ "$_hf_isar" = "1" ]; then
+      _hf_arold=$(awk -v d="$_hf_x" '$1 == d { sub(/^[^ ]* /, ""); print; exit }' "${STATE_DIR:-/data/adb/github-sni-bypass}/hint-all" 2>/dev/null | tr ';' '\n' | grep -v '^mirror:' | grep -v '^$' | grep -v '^20\.' | grep -v '^4\.' | head -n "${HINT_POOL_MAX:-10}" | tr '\n' ';')
+      [ -n "$_hf_arold" ] || _hf_arold=$(hint_archive_cands "$_hf_x" 2>/dev/null | head -n 4 | tr '\n' ';')
+      [ -n "$_hf_arold" ] || continue
+      _hf_line="$_hf_x $_hf_arold"
+      if [ -z "$_hf_out" ]; then
+        _hf_out=$_hf_line
+      else
+        _hf_out=$(printf '%s\n%s' "$_hf_out" "$_hf_line")
       fi
       continue
     fi

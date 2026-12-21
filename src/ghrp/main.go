@@ -234,6 +234,13 @@ type proxy struct {
 	// 不低于才降回快档，避免一次抖动就翻档。
 	linkMu     sync.Mutex
 	linkStreak int
+	// linkAt：最近一次链路切换的时刻（UnixNano，0 表示从未切换）。
+	// 用来给「切网稳定窗」定性：WiFi 刚关、蜂窝还没附着完的那几秒里，
+	// 上游会回被插入的假响应或直接 reset，此时判「边缘首响应不合格」再吐 502，
+	// 等于把运营商切换的空窗期算成模块故障（2026-12-21 17:22:59 现场：
+	// 关门 WiFi 瞬间连发三次链路切换，16 条候选全不合格，18.4s 后 502，
+	// 而 6 秒后同一条边缘 200）。窗内的失败只重试、不判死、不写进坏边缘表。
+	linkAt int64
 	// 扫描层（v5.4.3）：探测全在后台，请求侧只查表。移植自 FastGithub 的
 	// GithubScanService + GithubContextCollection，结构见 scanner.go。
 	scan *scanIndex
@@ -1310,6 +1317,15 @@ func (p *proxy) markEdgeDead(host, ip string, ttl time.Duration) {
 	if ip == "" {
 		return
 	}
+	// 换手期不记坏边缘：链路正在换，这时候的超时/重置证明不了边缘坏。
+	// 现场（2026-12-21 17:30:17）：关 WiFi 后 3 秒，20.27.177.113 报
+	// `timeout awaiting response headers` 被按满额降级 10 分钟，而它在新链路上
+	// 4 秒后就是唯一能用的边缘（17:30:34 200/3.9s）——一次换手等于把自己手上
+	// 唯一的好地址封了 10 分钟，之后每枪都「全部候选失败」。
+	if p.linkSettling() {
+		log.Printf("换手期失败不记坏边缘：%s @ %s（链路切换后 %.0fs 内）", ip, host, linkSettleWindow.Seconds())
+		return
+	}
 	if ttl <= 0 {
 		ttl = ipFailTTL
 	}
@@ -2119,6 +2135,41 @@ func isNetDown(err error) bool {
 	}
 	var en syscall.Errno
 	return errors.As(err, &en) && (en == syscall.ENETUNREACH || en == syscall.ENETDOWN || en == syscall.EHOSTUNREACH)
+}
+
+// isLinkHandoverErr 判「这次失败是链路换手造成的，不是边缘坏」。
+//
+// 与 isNetDown 的分工：isNetDown 只认内核明确报 unreachable/down；
+// 而关 WiFi、开飞行、切运营商的那几秒，内核往往还留着默认路由，
+// 于是错误落在三种形态上——连接超时、全部候选都失败、边缘回了插入页
+// （判据判它「首响应不合格」）。这三种在换手期一律不该算作模块故障：
+//   2026-12-21 17:26:17 现场：关 WiFi 后 1 秒发请求，16 条候选全不合格，
+//   18.2s 后 502；同一条边缘在蜂窝附着的第 3 秒就 200/1.2s。
+// 换手期能做的只有等新链路可用，因此这几种错误都进「等网络」分支重试。
+func isLinkHandoverErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isNetDown(err) {
+		return true
+	}
+	s := err.Error()
+	for _, kw := range []string{
+		"全部候选失败",
+		"边缘首响应不合格",
+		"context deadline exceeded",
+		"i/o timeout",
+		"timeout awaiting response headers",
+		"TLS handshake timeout",
+		"connection reset by peer",
+		"connection refused",
+		"unexpected EOF",
+	} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *proxy) prefOf(host string) string {
@@ -3005,6 +3056,22 @@ func (p *proxy) resetLinkSample() {
 	atomic.StoreInt32(&p.linkSlow, 0)
 }
 
+// linkSettleWindow：链路切换后视为「网络仍在换手」的时长。
+// 依据：2026-12-21 17:22 与 17:26 两次现场——关 WiFi 后 1 秒发请求，接口还没拆完，
+// 16 条候选在 t+11s 起陆续全不合格，18.2s 吐出 502；而同一域在 t+17s 起 1.2s 就拿 200。
+// 换手期运营商侧会回插入页/RST，内核还留着默认路由，这不是边缘坏，是链路没好。
+// 30 秒覆盖「接口拆除 → 蜂窝附着 → 首批握手可成功」的完整跨度。
+const linkSettleWindow = 30 * time.Second
+
+// linkSettling 报告当前是否处在切网稳定窗内。
+func (p *proxy) linkSettling() bool {
+	t := atomic.LoadInt64(&p.linkAt)
+	if t == 0 {
+		return false
+	}
+	return time.Since(time.Unix(0, t)) < linkSettleWindow
+}
+
 // watchLink 盯「本地网卡地址集合」的变化：WiFi↔蜂窝互切、换 AP、数据开关都算链路切换。
 //
 // 缺陷（v5.8.7 现场）：链路换了，记忆没换。上一张网里验活的边缘、选中的优边、解析缓存、
@@ -3024,6 +3091,7 @@ func (p *proxy) watchLink(domains []string, every time.Duration) {
 		log.Printf("链路切换：%s → %s，清空连接池与选路记忆并重新选路", last, cur)
 		last = cur
 		p.resetLinkState(domains)
+		atomic.StoreInt64(&p.linkAt, time.Now().UnixNano())
 	}
 }
 
@@ -3479,10 +3547,15 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// 开机窗口按 25s 等（首枪要等到第 11s 才有网），运行中切网按 8s 等：
 		// 用户宁可早失败让浏览器重试，也不要白屏半分钟。
 		_tries := netWaitTries
-		if time.Since(procStart) < bootWindowInside {
+		// 三种情况按开机口径等满 25 秒，其余维持 8 秒：
+		//   ① 进程启动 150s 内（开机窗口）；② 链路切换后 30s 内（换手期）；
+		//   ③ 冷启动（本链路还没有一条验活的边缘）。
+		// ③ 是 2026-12-21 17:26 那一枪 502 的落点：关 WiFi 后 1 秒发请求时接口还没拆完，
+		// linkAt 尚未置位，此时只有 coldStart 能证明「没有可用边缘」而不是「边缘全坏」。
+		if time.Since(procStart) < bootWindowInside || p.linkSettling() || coldStart {
 			_tries = netWaitBootTries
 		}
-		for _t := 0; _t < _tries && isNetDown(err) && r.Context().Err() == nil; _t++ {
+		for _t := 0; _t < _tries && err != nil && isLinkHandoverErr(err) && r.Context().Err() == nil; _t++ {
 			log.Printf("上游 %s 暂不可达（本机网络未就绪，%v 后重试第 %d 次）", host, netWaitStep, _t+1)
 			select {
 			case <-r.Context().Done():
