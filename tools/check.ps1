@@ -1337,15 +1337,18 @@ if ($null -eq $selfTest) {
     }
 }
 # 27) dist 包命名检查（R31）
-#     认不出 -v<主>.<次>.<修>.zip 或封版名 -<主> 系最终版.zip 的包点名，逼人改名或删掉，不设兼容分支。
+#     认得出 -v<主>.<次>.<修>[-<versionCode>].zip 或封版名 -<主> 系最终[预览]版[-<versionCode>].zip
+#     的包名；认不出就 FAIL，逼人改名或删掉，不设兼容分支。
 #     封版名：version 字段已允许「<主> 系最终版」（见上文封版名规则），dist 命名必须同一口径，
 #     否则封版包一出就被判 FAIL，两条规则自相矛盾。
+#     尾部 -<versionCode> 是 build.ps1 的必带项（§18 历史留存）：封版名不含数字，只按 version
+#     命名会让每次构建同名互相覆盖。这里两种形态都认，老包不必改名。
 $distDir2 = Join-Path $Root 'dist'
 if (Test-Path -LiteralPath $distDir2) {
     $odd2 = @(Get-ChildItem -LiteralPath $distDir2 -Filter *.zip -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notmatch '(-v\d+\.\d+\.\d+|-\d+\s*系最终(?:预览)?版)\.zip$' })
+        Where-Object { $_.Name -notmatch '(-v\d+\.\d+\.\d+|-\d+\s*系最终(?:预览)?版)(-\d+)?\.zip$' })
     if ($odd2.Count -gt 0) {
-        Add-Result 'FAIL' ("dist 里有认不出命名的 zip：" + (($odd2 | Select-Object -First 6 | ForEach-Object { $_.Name }) -join '、') + "；改成 <id>-v<主>.<次>.<修>.zip 或 <id>-<主> 系最终版.zip / <id>-<主> 系最终预览版.zip，或删掉")
+        Add-Result 'FAIL' ("dist 里有认不出命名的 zip：" + (($odd2 | Select-Object -First 6 | ForEach-Object { $_.Name }) -join '、') + "；改成 <id>-v<主>.<次>.<修>-<versionCode>.zip 或 <id>-<主> 系最终[预览]版-<versionCode>.zip，或删掉")
     }
 }
 

@@ -111,7 +111,10 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 if (-not (Test-Path -LiteralPath $DistDir)) { New-Item -ItemType Directory -Path $DistDir | Out-Null }
-$zipPath = Join-Path $DistDir ("{0}-{1}.zip" -f $id, $ver)
+# 包名必须带 versionCode：封版名「5 系最终预览版」不含数字，只按 version 命名时每次构建都同名，
+# 下一行就会把上一版包删掉——与「dist 历史版本一律全保留」正好相反（build 362 实测踩到：
+# 361 的包被打包过程直接覆盖）。versionCode 是唯一键，钉在文件名里，同名只可能同版本重打。
+$zipPath = Join-Path $DistDir ("{0}-{1}-{2}.zip" -f $id, $ver, $code)
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
 
 # 排除按"规则"来，不靠文件名清单：清单法漏一个名字，那个文件就会跟着包上手机。
