@@ -1891,6 +1891,74 @@ if (Test-Path -LiteralPath $mainGo) {
     else { Add-Result 'OK' '请求期也认空壳：换边缘重放一次，仍空壳回 502，占位不进前台' }
 }
 
+# 35) 归档域口径：codeload 走直连、候选从官方 /meta 的 web 段动态派生，不进镜像、不写死地址
+#     现场（2026-12-21 真重启后复核三遍）：
+#       ① 系统 DNS 给该域只有 20.x 共享前置，对 /owner/repo/tar.gz/<ref> 一律 301→github.com→404，
+#          连 git/git 都 404，一个字节下不来；
+#       ② GitHub 自有段每段的归档前端在固定位置：140.82.112/113/114/116 的 .9 位全部
+#          200 + 真 gzip 4,525,570B，3.1–4.2s；同段 .3 位是主站边缘，用归档 SNI 打它 301→404；
+#       ③ 归档路径是 tar.gz/<分支> 或 zip/<分支>，写成 tar.gz/refs/heads/<分支> 会被
+#          301 到 github.com 同路径再 404（路径口径，不是链路故障）。
+#     所以口径是「直连 + 段表动态派生」，不是「交给镜像」，也不是「写死几个 IP」——
+#     写死的话地址一死整域报废，段表更新也不会自动换。
+#     判据同时锁四处，任一被改回去即 FAIL。
+$cf2 = Join-Path $Root 'config.conf'
+if (-not (Test-Path -LiteralPath $cf2)) {
+    Add-Result 'FAIL' '缺 config.conf，无法核对归档域口径'
+} else {
+    $cft2 = [IO.File]::ReadAllText($cf2, [Text.Encoding]::UTF8)
+    $bad2 = @()
+    if ($cft2 -match 'RS_MIRROR="[^"]*codeload\.github\.com=') {
+        $bad2 += 'codeload 又进了 RS_MIRROR（归档交给镜像只是转第三方，且本地已有真边缘可派生）'
+    }
+    if ($cft2 -notmatch 'DOM_ARCHIVE="[^"]*codeload\.github\.com') {
+        $bad2 += 'DOM_ARCHIVE 里没有 codeload（归档域候选就不会走段表派生）'
+    }
+    if ($cft2 -match 'GHRP_FIXED_CAND="[^"]*codeload\.github\.com') {
+        $bad2 += 'codeload 又写成固定候选（地址一死整域报废，必须走段表动态派生）'
+    }
+    $hs2 = Join-Path $Root 'lib\hint.sh'
+    if (Test-Path -LiteralPath $hs2) {
+        $hst2 = [IO.File]::ReadAllText($hs2, [Text.Encoding]::UTF8)
+        if ($hst2 -notmatch 'hint_archive_cands') {
+            $bad2 += 'hint.sh 缺 hint_archive_cands（配置写了也不生效）'
+        } elseif ($hst2 -notmatch 'META_RAW|meta\.raw\.json') {
+            $bad2 += 'hint_archive_cands 没从官方 meta 读段（等于凭空造地址）'
+        }
+    }
+    if ($bad2.Count -gt 0) {
+        Add-Result 'FAIL' ('归档域口径被改回去了：' + ($bad2 -join '；'))
+    } else {
+        Add-Result 'OK' '归档域走直连 + 段表动态派生：codeload 不进镜像、不写死地址，候选由官方 web 段每 /24 的归档位现算，仍过证书自证与双枪探针'
+    }
+}
+
+# 36) 归档域请求期收口：3xx 弹到别的主机 = 该边缘不服务归档，必须换边重放
+#     现场（2026-12-21 真重启后）：池里已经有 140.82.x.9（直连 200 + 4,525,570B 真 gzip），
+#     但请求仍回 301→github.com→404 ——因为 20.x 共享前置握手更快（0.2s 对 0.78s），
+#     竞速优先选了它。扫描期判据再好也拦不住竞速选快的坏边缘，必须在请求期收口：
+#     归档域收到 3xx 且 Location 主机不是本域 → 判该边缘不服务归档 → 换边重放一次；
+#     仍不服务回 502 让浏览器重试，绝不把 301 透传给前台（那等于把用户送进 404）。
+$mg2 = Join-Path $Root 'src\ghrp\main.go'
+$gs2 = Join-Path $Root 'lib\ghrp.sh'
+$bad3 = @()
+if (Test-Path -LiteralPath $mg2) {
+    $mgt2 = [IO.File]::ReadAllText($mg2, [Text.Encoding]::UTF8)
+    if ($mgt2 -notmatch 'func isArchiveMissEdge') { $bad3 += 'main.go 缺 isArchiveMissEdge' }
+    if ($mgt2 -notmatch 'archiveSet') { $bad3 += 'main.go 缺 archiveSet（-archive 没接进判据）' }
+    if ($mgt2 -notmatch 'stage=replayarch') { $bad3 += 'main.go 缺请求期收口（换边后仍不服务要回 502，不能透传 301）' }
+} else { $bad3 += '缺 src\ghrp\main.go' }
+if (Test-Path -LiteralPath $gs2) {
+    if ([IO.File]::ReadAllText($gs2, [Text.Encoding]::UTF8) -notmatch '\-archive') {
+        $bad3 += 'lib/ghrp.sh 启动没传 -archive（判据拿不到归档域清单）'
+    }
+} else { $bad3 += '缺 lib/ghrp.sh' }
+if ($bad3.Count -gt 0) {
+    Add-Result 'FAIL' ('归档请求期收口缺件：' + ($bad3 -join '；'))
+} else {
+    Add-Result 'OK' '归档请求期收口：3xx 弹别域判坏边缘并换边重放，仍不服务回 502，301 不透传前台'
+}
+
 # 28) 输出
 $out | ForEach-Object { Write-Output $_ }
 Write-Output ("--- 检查结束: {0} 项失败, {1} 项警告 ---" -f $script:fail, $script:warn)

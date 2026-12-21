@@ -297,7 +297,38 @@ hint_auth_pool() {
   ' "$HINT_TAB" 2>/dev/null
 }
 
-# hint_balance [noorigin] → 候选按段前缀组轮转入探，避免「前几段占满入探配额、后段 PoP 整组被挤出」。
+# hint_archive_cands <域名> → 归档域候选地址：官方 /meta 的 web 段里 GitHub 自有前缀，
+# 按 /24 展开后取每段的归档前端位。
+#
+# 为什么不能只靠 DNS：系统 DNS 对 codeload 只给 20.x 共享前置，那批对归档路由
+# （/owner/repo/tar.gz/<ref>）统一 301→github.com→404，连 git/git 都 404，一个字节下不来。
+# 而 GitHub 自有段每段的归档前端在固定位置：实测 140.82.112/113/114/116 的 .9 位
+# 全部 200 + 真 gzip 4,525,570B（3.1–4.2s），同段 .3 位是主站边缘，用归档 SNI
+# 打它只会 301→github.com→404（这也是曾经把 github.com 的地址误当 codeload 边缘的来源）。
+#
+# 动态性：段从 meta.raw.json（官方 meta，12h 一更）现读，段表变了候选跟着变；
+# 地址失效由既有证书自证（SAN 必须是本域）+ 双枪探针当场淘汰，不写死任何单个地址。
+# 拿不到 meta 时返回空——宁可这一轮回落 DNS，也不用过期段凭空造地址。
+hint_archive_cands() {
+  _ha_raw=${META_RAW:-${META_DIR:-${STATE_DIR:-/data/adb/github-sni-bypass}}/meta.raw.json}
+  [ -s "$_ha_raw" ] || return 0
+  # /meta 是 200KB 级单行 JSON：先把 ']' 换行让每行只含一个数组，正则退化成线性。
+  tr ']' '\n' < "$_ha_raw" 2>/dev/null \
+    | grep '"web":\[' 2>/dev/null | sed 's/.*\[//' | tr ',' '\n' | tr -d '" ' \
+    | grep -E '^(140\.82|143\.55|192\.30)\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2}$' \
+    | awk -F'[./]' '
+        {
+          bits = $5 + 0
+          if (bits < 16 || bits > 24) next
+          n = 1
+          for (i = bits; i < 24; i++) n *= 2
+          # 段起点按 /24 对齐后再展开，段里给的非对齐值也不会错位
+          c0 = $3 - ($3 % n)
+          for (i = 0; i < n; i++) print $1 "." $2 "." (c0 + i) "." 9
+        }' 2>/dev/null | awk '!seen[$0]++' | head -n 16
+}
+
+
 # noorigin=1 时不把自有段（20./140.82.）抬成优先组：资产回源域的 AFD 段只会跨域 301，
 # 抬优先等于把它们占满槽位、把真正承载对象的 Fastly 位挡在探针之外。
 # 根因（2026-12-16）：候选清单按 DoH + 模板生成顺序排列，HINT_POOL_MAX 顺序截断时，
@@ -357,6 +388,14 @@ hint_balance() {
 #      旧 3s 稳定阈会把它们全判死；这类域的价值是「能出内容」，稳定性靠 ghrp 竞速 4 条 + 失败表。
 #   ③ github.githubassets.com 的裸根路径对 CDN 是 500（不是活口证据），必须打真实资源路径。
 hint_probe_spec() {
+  # 归档域（DOM_ARCHIVE_PROBE）：必须打真实归档路径。
+  # 现场：20.x 共享前置对 "/" 回 301/200（看起来活），对归档路径却 301→github.com→404；
+  # 只有自有段的归档前端对归档路径直接 200 出字节。探针打根路径等于把不可用的地址
+  # 写进池子，前台点 Download ZIP 就 404。这里 2xx 才算通，301/404 当场出局。
+  _hps_p=$(for _hps_c in ${DOM_ARCHIVE_PROBE:-}; do
+      [ "${_hps_c%%=*}" = "$1" ] && printf '%s' "${_hps_c#*=}"
+    done 2>/dev/null)
+  [ -n "$_hps_p" ] && { printf '%s' "$_hps_p 6 2"; return; }
   case "$1" in
     github.githubassets.com) printf '%s' "/favicons/favicon.svg 4 23" ;;
     # 资源族超时 10s → 4s（v5.7.6）：进到 TLS 这一步的候选都已经过 TCP 443 预筛，
@@ -570,7 +609,25 @@ hint_build() {
     # ② 本域当轮系统 DNS 解析值（被投毒则由证书自证淘汰）。
     # 官方对某族没给域级地址时，这一族就没有表内地址，只靠解析值——这是官方口径，不补。
     _hb_ap=$(hint_auth_pool "$_hb_x")
-    _hb_list=$( { echo "$_hb_d6"; echo "$_hb_d4"; printf '%s\n' "$_hb_ap"; } | awk 'NF && !seen[$0]++' )
+    # 归档域候选（DOM_ARCHIVE）：不走系统 DNS，从官方 /meta 的 web 段动态派生。
+    # 现场（2026-12-21 真重启后复核）：codeload 的 DNS 值是 20.x 共享前置，那批对
+    # /owner/repo/tar.gz/<ref> 统一 301→github.com→404（连 git/git 都 404，一个字节都下不来）；
+    # 而 GitHub 自有段每段的归档前端在固定位置（112/113/114/116 的 .9 位全部
+    # 200 + 真 gzip 4,525,570B；同段 .3 位是主站边缘，用归档 SNI 打它只会 301→404）。
+    # 段来自 meta.raw.json（12h 一更），位是 GitHub 的部署形态；地址死了由证书自证与
+    # 双枪探针当场淘汰，段表更新后自动换新——不写死任何单个地址。
+    _hb_ar=
+    if ! hint_skip_mirror "$_hb_x"; then
+      for _hb_ay in ${DOM_ARCHIVE:-}; do
+        [ "$_hb_ay" = "$_hb_x" ] && { _hb_ar=$(hint_archive_cands "$_hb_x"); break; }
+      done
+    fi
+    # 固定候选（GHRP_FIXED_CAND）：config 里显式给的原值，与 DNS、权威表同一口径——
+    # 都是「别人给的原值」，照样过证书自证与双枪探针，配置项不免检。
+    _hb_fx=$(for _hb_fc in ${GHRP_FIXED_CAND:-}; do
+        [ "${_hb_fc%%=*}" = "$_hb_x" ] && printf '%s\n' "${_hb_fc#*=}" | tr ',' '\n'
+      done 2>/dev/null)
+    _hb_list=$( { echo "$_hb_d6"; echo "$_hb_d4"; printf '%s\n' "$_hb_ap"; printf '%s\n' "$_hb_ar"; printf '%s\n' "$_hb_fx"; } | awk 'NF && !seen[$0]++' )
     # 段间轮转入探：Fastly 共享段按 /24 分桶交错，避免后段 PoP 被顺序截断挤出配额；
     # 自有段（20./140.82.）在 balance 内保持优先，不参与轮换。
     # 资产回源域例外（参数 1）：那两个 host 的自有段（AFD）只会回跨域 301，

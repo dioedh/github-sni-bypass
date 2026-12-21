@@ -283,6 +283,11 @@ var (
 	// 客户端全程只面对 GitHub 原域（实现在 mirror.go 的 serveMirror）。
 	// 这两个下载域在本网络直连边缘不可用（Fastly 家族），镜像站是唯一可用上游。
 	mirrorMap = map[string]string{}
+	// archiveSet 是归档域集合（-archive，真源 config.conf 的 DOM_ARCHIVE）。
+	// 这些域的请求若被上游 3xx 弹到别的主机，就是「这条边缘不服务归档」——
+	// 实测 20.x 共享前置对 codeload 归档路径一律 301→github.com→404，而它握手更快，
+	// 竞速会优先选它；不在这里换边，前台点 Download ZIP 必然落到 404。
+	archiveSet map[string]bool
 	socksAdr string
 	upALPN   = []string{"http/1.1"}
 	leafKey  *ecdsa.PrivateKey
@@ -473,6 +478,7 @@ func main() {
 	scanState := flag.String("scanstate", "", "扫描结果的落盘文件（留空则只在内存）。重启是重启、不是换网，上一轮验过的名单必须读回来，不能每次开机都全量重扫")
 	storeDir := flag.String("cache", "", "资源存储目录（存储，不是缓存）：落在 /data/adb/<id>/http，root 独占、重建不丢。必填")
 	domains := flag.String("domains", "", "受管域名清单（逗号分隔），真源是 config.conf 的 GHRP_DOMAINS")
+	archiveDomains := flag.String("archive", "", "归档域清单（逗号分隔），真源是 config.conf 的 DOM_ARCHIVE：这些域请求若被 3xx 弹到别的主机，判该边缘不服务归档并换边")
 	utcOffset := flag.Int("utcoffset", -1, "日志时间的本地时区偏移（秒，东八区=28800）；-1 表示沿用 time.Local")
 	flag.Parse()
 
@@ -499,6 +505,16 @@ func main() {
 	upALPN = splitList(*alpn)
 	frontMap = parseFront(*ffront)
 	mirrorMap = parseMirror(*fmirror)
+	// 归档域（-archive，真源 config.conf 的 DOM_ARCHIVE）：这些域的请求只认「本域直接出字节」。
+	// 现场（2026-12-21 真重启后）：系统 DNS 给 codeload 的 20.x 共享前置对归档路径一律
+	// 301→github.com→404，而竞速偏偏选它（0.2s 比真边缘 0.78s 快），前台点 Download ZIP
+	// 就落到 404。所以请求期必须把「3xx 弹到别的主机」当成该边缘不服务归档，换边重放。
+	archiveSet = map[string]bool{}
+	for _, h := range splitList(*archiveDomains) {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			archiveSet[h] = true
+		}
+	}
 	socksAdr = strings.TrimSpace(*fsocks)
 
 	// 自检口：把受管域的权威候选表打印出来，用于核对「族 × 段」有没有落进二进制。
@@ -1076,6 +1092,19 @@ func (p *proxy) poolFor(host string) []string {
 		return ips
 	}
 	p.resMu.Unlock()
+
+	// 归档域只认「本轮实测过的池」，不掺内置段族与系统解析的候选。
+	// 现场（2026-12-21 真重启后）：池里 140.82.x.9 直连归档 200 + 4,525,570B 真 gzip，
+	// 但竞速把 4.208.26.197 / 48.204.201.5 这类握手更快的 Azure 边缘排到第一，它们对
+	// 归档路径一律 301→github.com→404；请求期收口只能一次次换边再 502。
+	// 归档域的判据必须是「对归档路径出字节」，而这只由扫描线验证过——
+	// 把没验过的地址塞进竞速，等于让快的坏边缘挤掉慢的好边缘。
+	if archiveSet[strings.ToLower(hostOnly(host))] {
+		if ips := p.hintFor(host); len(ips) > 0 {
+			return append([]string{}, ips...)
+		}
+		return nil
+	}
 
 	seen := map[string]bool{}
 	var out []string
@@ -2647,6 +2676,43 @@ func (p *proxy) transportFor(host string, slow bool) *http.Transport {
 	return tr
 }
 
+// isArchiveMissEdge 判「这条边缘不服务归档」：归档域的请求被 3xx 弹到别的主机。
+//
+// 现场（2026-12-21，真重启后，三处对照）：
+//   - 20.x 共享前置对 /owner/repo/tar.gz/<ref> 一律 301 → github.com/<同路径> → 404；
+//   - 140.82.x.9（GitHub 自有段的归档前端）同路径直接 200 + 4,525,570B 真 gzip；
+//   - 同段 .3 位是主站边缘，用归档 SNI 打它也只会 301 → 404。
+//
+// 所以「3xx 且 Location 的主机不是本域」就是该边缘不服务归档的确证（同域 302 是正常业务，
+// 例如私有仓要登录，那种要原样返回）。它与资源族的「空壳 OK」「Site not found」同源，
+// 处理也照同一口径：换一条边缘重放一次，仍不服务就回 502 让浏览器重试，
+// 绝不把「301 到主站」透传给前台——那等于把用户送到一个 404 页。
+func isArchiveMissEdge(resp *http.Response, host string) bool {
+	if len(archiveSet) == 0 || !archiveSet[strings.ToLower(hostOnly(host))] {
+		return false
+	}
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return false
+	}
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if loc == "" {
+		return false
+	}
+	// 不引 net/url：这里只要主机段，剥掉 scheme 再截到第一个 /?# 即可，
+	// 少了 URL 解析的各种容错分支，判断更直白（伪造 Location 也骗不过证书自证）。
+	if i := strings.Index(loc, "://"); i >= 0 {
+		loc = loc[i+3:]
+	}
+	if i := strings.IndexAny(loc, "/?#"); i >= 0 {
+		loc = loc[:i]
+	}
+	loc = hostOnly(loc)
+	if loc == "" {
+		return false
+	}
+	return !strings.EqualFold(loc, hostOnly(host))
+}
+
 // coreHost 判断是否「主域」并返回裸域名（去掉可能的 :port，Host 头里带端口时也要认得）。
 // 这几族根路径本就该出 2xx/3xx，回 400/405 只可能是边缘不对，不是业务答案。
 func coreHost(h string) (string, bool) {
@@ -3526,6 +3592,30 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		tReady = time.Now()
 		if isAckOnlyEdge(resp) {
 			log.Printf("换边缘后仍是空壳 OK（%s），回 502 让浏览器重试，不把占位当内容", host)
+			resp.Body.Close()
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+	}
+
+	// 归档域被 3xx 弹到别的主机：这条边缘不服务归档（实测 20.x 共享前置对 codeload
+	// 归档路径一律 301→github.com→404，而它握手更快、竞速会优先选它）。
+	// 透传给前台等于把用户送进 404，所以换边重放一次；仍不服务就回 502 让浏览器重试。
+	if replayable && r.Method == http.MethodGet && isArchiveMissEdge(resp, host) {
+		log.Printf("边缘不服务归档（%s 把 %s 弹到 %s），换边缘重放一次",
+			host, r.URL.Path, resp.Header.Get("Location"))
+		resp.Body.Close()
+		resp2, err2 := p.replayOut(out, r) // replayOut 内部 markBadEdge → 按域降级该边缘
+		if err2 != nil {
+			log.Printf("[req] 502 host=%s stage=replayarch wait=%dms url=%s err=%v",
+				host, time.Since(t0).Milliseconds(), r.URL.Path, err2)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		resp = resp2
+		tReady = time.Now()
+		if isArchiveMissEdge(resp, host) {
+			log.Printf("换边缘后仍不服务归档（%s），回 502 让浏览器重试，不把 301 透传给前台", host)
 			resp.Body.Close()
 			w.WriteHeader(http.StatusBadGateway)
 			return

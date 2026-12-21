@@ -119,6 +119,7 @@ ghrp_start() {
     -log "$GHLOG_PATH" -uid 2000 \
     -allow "$(ghrp_allow_suffix)" \
     -domains "${GHRP_DOMAINS}" \
+    -archive "${DOM_ARCHIVE}" \
     -pass="${GHRP_PASSTHROUGH:-1}" \
     -hint "$_gp_hint" \
     -hintfile "$_gp_live" \
