@@ -4,7 +4,13 @@
 - **根因**：旧版 `bin/ciadpi` 的 `-y` 是半残废——二进制里搜不到任何 load 痕迹（无 `load_cache` / `cache ip count`），也搜不到信号处理（无 `on_cancel` / `on_hup` / `SIGHUP`）；实测开机把 `ciadpi.params` 截断为 0 字节、优雅退出也不回写。分片参数「关机不存、开机不读」，每次冷启动都从空表现场撞参。这正是 v6.1.2（warmLink 撞参）没覆盖的另一半：warmLink 只解决「切网后参数失效」，没解决「开机参数根本没存」。
 - **修法**：按 §3.3 直接搬上游 `hufrea/byedpi` 的 `9109d63`，该版 `-y` 已是双向——启动 `fopen("r")`+`load_cache` 读回、退出 `fopen("w")`+`dump_cache` 写盘、`SIGHUP→on_hup→dump_cache` 运行中写盘；且 `-L <0-3>`、`-T timeout`、`-y cache-dump` 与旧版完全一致，service.sh 启动参数一行不改。NDK r27c API35 clang 交叉编译 ARM64（旧版静态链接 146408 B，新版动态链接 77352 B，功能等价、只补 load/dump）。模块侧在 `lib/sentinel.sh` tick（60s）每轮 `kill -HUP` 一次触发运行中 dump，崩溃/断电最多丢一个 tick 周期；正常关机仍走 SIGTERM 退出 dump 保全部。
 - **影响面**：`bin/ciadpi`（替换）、`lib/sentinel.sh`（tick 内 +9 行）。service.sh 参数、nat 规则、证书链、镜像通道、竞速池未改。
-- **实测**：待真机验证后回填。
+- **实测（真重启，v6.1.3/380 装机运行）**：
+  - **读回链路自证**：把 `ciadpi.params` 复制一份喂给一个新起的同参实例（`-p 18081 -y <副本>`），启动后 `kill -HUP` 落盘，副本 **9 行进 → 6 行出**（3 行被 TTL/无效行剔除），证明「启动即读 + 运行中 HUP 落盘」双向生效；不动在线服务，做完即清理，端口/文件零残留。
+  - **自动落盘**：哨兵 tick（60s）自动 HUP 生效，`ciadpi.params` 时间戳连续推进 00:31:02 → 00:33:05 → 00:38:25，文件稳定 887 B / 19 行（新格式 `0 <IP> 443 <lu> <epoch> <d> <host>`）。
+  - **重启时序**：00:34:07 下发 reboot → adb 上线 23.1 s → `sys.boot_completed=1` 31.5 s；00:34:42 `ciadpi started pid=21508` / `ghrp started pid=21660`，00:34:46 预热判定「快照可用 36/36，跳过建池，只撞分片参数表」，00:34:58 规则就位（网段 165、nat443 343、quic 287、mss 353）。距 reboot **36.9 s** 首次 GitHub 200（首枪 4.40 s；此前 00:34:37 一次 000/3 ms 是 ghrp 尚未监听，属开机窗口正常态）。
+  - **五项终极检测**：① ciadpi/ghrp 在位、`-c 72`、443 监听 2、`uid-owner 2000` 分流 1、缺排除段规则 0、段规则 344；② 六入口 200/200/200/200/200/301（gist 根路径 301 属语义正常、raw LICENSE 18431 B 真下到字节）；③ 40 并发 40/40 全 200，ghrp fd 峰值 80（上限 130），静置 8 s established 回落到 25、无单调上涨；④ `-u 3600`、params 每 tick 刷新、hint 快照 3307 B 在位；⑤ 蜂窝 就绪 884/572/649 ms（body 2.9–3.3 s 为 532 KB @≈1.3 Mbps，属带宽非模块），回 WiFi 0.957 s → 0.091 s，全程规则 344 不掉、无 502。
+  - **唯一 502**：`verify.ps1` 功能项 `codeload.github.com` 一次 502（开机后 1 分钟内 ghrp 尚在建快照/选路），当场连打 5 次全 200（0.29–0.88 s），属预热窗口非稳定态。
+  - **两项非缺陷提示**：`verify.ps1` 第 3 项报「post-fs-data 本次未执行」是工具时间口径问题——`run/pfd.start`、`run/pfd.end` 均在，时间戳显示 1971 是因为该阶段跑在系统校时之前；开机日志「证书巡检缺项：fenix_pref_missing gecko_profile_absent」是火狐 profile 在 App 启动前不存在，随后巡检 900 s 周期复位。
 - **参照**：§3.3 直接搬上游（`hufrea/byedpi` @ `9109d63`）；§30 分片参数是 ciadpi 传输层参数（对目标 IP 用哪种 TLS 切包），不是模块分流判定（哪些域走 ciadpi 反代仍是随包显式规则），缓存它≈DNS TTL 缓存、不改判定。
 
 ## 6.1.2（build 379）：切网后立即撞 ciadpi 新链路分片参数，根治「切回 WiFi 15s/000」
