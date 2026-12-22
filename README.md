@@ -33,7 +33,7 @@ App / 浏览器
 
 **<https://api.github.com/meta>**
 
-`api.github.com` 是 GitHub 官方域名。点进去就是当前公布的网段原文，每次打开都是最新，仓库里不另存副本；模块 `lib/meta.sh` 拉的也是这个地址，12 小时一次。想按 web / api / git 分组读，官方文档页是 [GitHub IP 网段说明](https://docs.github.com/zh/authentication/keeping-your-account-and-data-secure/about-githubs-ip-addresses)。
+`api.github.com` 是 GitHub 官方域名。点进去就是当前公布的网段原文，每次打开都是最新，仓库里不另存副本；模块 `lib/meta.sh` 拉的也是这个地址，12 小时一次。
 
 那份 JSON 现在有 `web`、`api`、`git`、`pages`、`packages`、`hooks`、`actions`、`codespaces`、`copilot` 等分组，全量约 7800 条段，其中 `actions` 一个组就占 7475 条。模块不搬全量，只把网页访问会落到的部分归并落盘：
 
