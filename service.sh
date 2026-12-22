@@ -228,6 +228,12 @@ for _p in $_pids; do
   kill -9 "$_p" 2>/dev/null
 done
 
+# 上一轮被强杀时，hint_build 的 `.hb.<pid>` 工作目录来不及自删（函数末尾的 rm 走不到）：
+# 现场读数（2026-12-22 17:12，pid 1960）就是热重启打断建池留下的 3.4KB 目录。
+# 这里清是确定性的：此刻刚拿完锁、还没有任何 hint 在跑，不存在误删在途工作的可能。
+# 原来只靠 hint_build 自己按 mmin +1440 扫，等于让一次强杀在存储里躺满一天。
+rm -rf "${STATE_DIR:-/data/adb/github-sni-bypass}"/.hb.* 2>/dev/null
+
 # ---- 分层耗时观测的起点（只读时间，不改变任何分支）----
 # probe.sh 只定义函数，先载入才能用 pb_now_ms / stg
 [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
