@@ -152,10 +152,17 @@ prio_guard() {
   # 实测 63 秒一次、单日 76 次清插，白抢 xtables 锁（agh-coexist / gsnishaper 也在改 nat 表）并刷日志。
   # 而 v3.3.5 起 443 重定向全部带「! --uid-owner 0」，root 出站已不匹配本模块，这条 RETURN 只是双保险，
   # 位置无关紧要；真正要守的是「恰好一条 + 规格带 ! --dport 53」（否则 root 的 TCP DNS 会被一起 RETURN）。
-  _un=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--uid-owner 0' | grep -- '-j RETURN' | grep -c -- '! --dport 53')
+  # 判据：正向（不带 `!`）且带 `! --dport 53` 的 uid 0 RETURN 必须恰好一条。
+  # 166 条 443 规则都带 `! --uid-owner 0`，不排除负向就会把分流条数进来。
+  _un=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '-j RETURN' | grep -- '--uid-owner 0' | grep -v -- '! --uid-owner' | grep -c -- '! --dport 53')
   if [ "${_un:-0}" != "1" ]; then
-    # v3.0.5：改为调用公共实现（清光再插一条，带锁），不再自带一份删不掉的旧规格。
-    ipt_uid0_sync && log "优先级：uid 0 例外已重建为带 DNS(53) 放行的版本（原 ${_un:-0} 条）"
+    # v6.0.6：日志必须反映真实结果。旧写法 `ipt_uid0_sync && log "已重建"`，
+    # 而旧实现在拿不到锁时返回 0，于是每 60 秒打一条「已重建」、规则却一条没插（僵尸锁卡死现场）。
+    if ipt_uid0_sync; then
+      log "优先级：uid 0 例外已收敛为带 DNS(53) 放行的版本（原 ${_un:-0} 条）"
+    else
+      log "WARN 优先级：uid 0 例外收敛失败（iptables 不可用或被占用），原 ${_un:-0} 条"
+    fi
   fi
   # 判据只认「接管规则」。本模块自己那条出站进 ciadpi 的
   # `-m owner --uid-owner 2000 -p tcp --dport 443 -j REDIRECT --to-ports 1081`
@@ -350,6 +357,17 @@ hint_periodic_guard() {
   [ $((_hpg_now - _hpg_last)) -ge "$_hpg_every" ] || return 0
   # 单实例：上一轮全量还没跑完就不叠第二轮（锁目录由后台子 shell 收尾时删除）
   _hpg_lk=/data/local/tmp/ghsni/hintfull.lk
+  # v6.0.6：残留锁回收。后台子 shell 被 kill -9 / 断电时 rmdir 不执行，锁永久留下，
+  # 之后每轮 mkdir 都失败、静默 return 0 —— 周期全量刷新从此永远不再执行且没有任何日志。
+  # 与 lib/hint.sh 的 hint.refresh.lk 同一口径：按 30 分钟判过期（单轮实测约 5 分钟，远超）。
+  # stat 取不到（目录刚被收尾删除）时不判过期，避免误删正在用的锁。
+  if [ -d "$_hpg_lk" ]; then
+    _hpg_mt=$(stat -c %Y "$_hpg_lk" 2>/dev/null)
+    case "$_hpg_mt" in ''|*[!0-9]*) _hpg_mt=0 ;; esac
+    if [ "$_hpg_mt" -gt 0 ] && [ $(( $(date +%s) - _hpg_mt )) -gt 1800 ]; then
+      rmdir "$_hpg_lk"
+    fi
+  fi
   mkdir "$_hpg_lk" 2>/dev/null || return 0
   pr_set hint_last_full "$_hpg_now"
   log "候选池周期全量刷新（周期 ${_hpg_every}s）→ 后台执行"

@@ -1,3 +1,15 @@
+## 6.0.6（build 373）：uid 0 例外的锁把「没做成」当成功，规则缺了两天、日志还在报「已重建」
+
+- **uid 0 例外每 60 秒假报「已重建」，规则实际从 2026-12-20 起一条都没有**
+  - 现象：`log` 每 60 秒一条「优先级：uid 0 例外已重建为带 DNS(53) 放行的版本（原 0 条）」（18:02:16 / 18:03:16 / 18:04:17…），而 `iptables -t nat -S OUTPUT | grep -- '-j RETURN'` 为空、`--uid-owner 0 -j RETURN` 0 条；`log.1` 历史同类记录累计 1051 条。
+  - 根因：`probe.sh` 的 `ipt_uid0_sync` 用「mkdir 目录锁 → 清光所有 uid 0 RETURN → 插回链首」维护一条本来幂等的规则。锁目录 `/data/local/tmp/ghsni-ipt.lock.d` 没有属主、没有 pid、没有陈旧判定，`kill -9` / 断电时 `rmdir` 不执行就永久残留；而拿不到锁的分支写的是 `return 0`（当成「对方在改，交给它」）。2026-12-20 20:00 那一把锁残留之后，每次调用都 `mkdir` 失败 → `return 0`，`prio_guard` 里 `ipt_uid0_sync && log "已重建"` 见返回 0 就打日志——规则永远不插，日志永远说成功。**两个错叠加：把并发冲突当成功（失败不可见）；无主锁永不自愈（一次中断永久卡死）。**
+  - 修法：删掉整段锁与清空逻辑，改用 iptables 自己的幂等语义——`-C` 命中即存在、缺了才 `-I OUTPUT 1` 补一条、补不进去 `return 1` 交由调用方如实报错；同规格重复条修剪到一条（并发同时补插最多多一条等价规则，不影响匹配，下一轮自愈）。旧式无 `! --dport 53` 规格的残留先按精确规格清掉，否则与目标规格并存会让 `-D` 永远收敛不到一条。`sentinel.sh` 判据改为「正向且带 `! --dport 53`」计数（166 条 `! --uid-owner 0` 分流条不会被数进来），日志拆成成功与 `WARN 收敛失败` 两条，不再把失败写成成功。
+  - 同源一处：`ipt_uid0_pos` / `redir_anchor` / `ipt_uid0_ensure` 原来的 `/owner UID match 0/` 会命中 `!owner UID match 0`（166 条负向分流条的显示形式），取到的是分流条行号；改成精确排除 `!owner UID match`（不能写 `/!/{next}`——例外规则自身带 `! --dport 53`，显示为 `dpt:!53`）。
+  - 同源第二处：`sentinel.sh` 的 `hintfull.lk` 也是「mkdir + 后台子 shell 末尾 rmdir」，`kill -9` 后永久残留会让**周期全量刷新永远不再执行且无声**。按 `lib/hint.sh` 的 `hint.refresh.lk` 同口径补 30 分钟陈旧回收（`stat` 取不到时不判过期，避免误删活锁）。
+  - 实测：删残留锁后连调 `ipt_uid0_sync` 三次，`rc=0/0/0`、`ipt_uid0_cnt=1/1/1`（幂等）；`-L` 第 1 行为 `RETURN … tcp dpt:!53 owner UID match 0`，`ipt_uid0_pos=1`、`redir_anchor=2`、判据 `_un=1`；热重启后观察 130 秒（两个周期）「uid 0 例外」日志增量 **0**，规则稳定 1 条。
+  - 影响面：只本模块。`uninstall.sh` 增补回收 `/data/local/tmp/ghsni-ipt.lock.d`（`clean.sh` 的 `ghsni-*` 通配已覆盖）。
+  - 参照：`iptables -C` 幂等判存的序列见 macmyths「scripts can use it to avoid blindly adding duplicates」、simplified.guide 的 `--check` → `--insert` 两步；文件锁随进程死亡由内核释放、`mkdir` 锁 `kill -9` 必留残骸见 kindatechnical / interviewstack 的对照（本项目内正确范式早已存在于 `fallback.sh` 的 pid 判活 + 陈旧回收，`ipt_uid0_sync` 当年没跟上）。
+
 ## 6.0.5（build 372）：四处只在热重启/长跑下才暴露的缺陷
 
 这一轮全部是「功能其实没坏、但运维动作和长时运行会撞上」的缺陷，逐条从根因改，不加兜底。

@@ -62,7 +62,7 @@ pb_curl() { # url [超时] -> "响应码 字节数 耗时"
 # 443 重定向的唯一插入锚点：取 uid0 RETURN 行之后，行号用 -L --line-numbers。
 redir_anchor() {
   _ra=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '
-    /owner UID match 0/ && /RETURN/ { if ($1+0 > u) u = $1+0 }
+    $0 ~ /owner UID match 0/ && $0 !~ /!owner UID match/ && /RETURN/ { if ($1+0 > u) u = $1+0 }
     END { if (u == 0) u = 2; print u + 1 }')
   case "$_ra" in ''|*[!0-9]*) _ra=2 ;; esac
   echo "$_ra"
@@ -170,39 +170,36 @@ pb_logf() { # tag msg...   只写日志文件
 }
 
 # ---- 规则维护 ----
-# 保证 nat OUTPUT 里 uid 0 例外「恰好一条、且在链首」。
 # 这条规则让 root 自己的上游连接绕过 443 重定向（否则自环），但 53 要放行留 DNS 过滤。
-# 以前 service.sh / sentinel.sh 各写一份：-D 的规格漏了「! --dport 53」永远删不掉，
-# 判据又只看链首，被别的模块挤下去就再插一条，实测会堆成多条。
-# 现在只留这一份实现：按 -S 全规格清光 → 插回链首；mkdir 锁防两个进程同时清插。
-ipt_uid0_sync() {
-  _lk="${GHSNI_TMP:-/data/local/tmp}/ghsni-ipt.lock.d"
-  if ! mkdir "$_lk" 2>/dev/null; then
-    sleep 0.2 2>/dev/null || sleep 1
-    mkdir "$_lk" 2>/dev/null || return 0   # 对方正在改，交给它
+# v6.0.6：旧实现是「mkdir 目录锁 → 清光所有 uid 0 RETURN → 插回链首」。
+# 根因错在用破坏性序列维护一条本来幂等的规则：一旦要「先删光再插」，就必须靠互斥保证原子，
+# 而 mkdir 锁没有属主、kill -9 或断电时 rmdir 不执行，必然留下僵尸目录；拿不到锁的分支又被
+# 写成 return 0（当成成功），于是僵尸锁一出现就永久卡死——规则永远插不进去，调用方永远读到成功。
+# 实测 2026-12-20 20:00 的锁目录残留到 12-22，RETURN 0 条，日志每 60 秒假报「已重建」。
+# 现在不再需要锁：直接借用 iptables 自己的幂等语义（-C 命中即存在，缺了才 -I），
+# 没有删除窗口、没有互斥、没有可残留的东西；失败如实返回 1，由调用方报错。
+ipt_uid0_sync() { # 0=已收敛 1=iptables 操作失败（调用方必须如实报错）
+  _spec='-p tcp ! --dport 53 -m owner --uid-owner 0 -j RETURN'
+  # 旧式规格（不带 ! --dport 53）残留必须先清：它与目标规格并存时 -D 只删新规格，
+  # 永远收敛不到一条。这一步按无 dport 的规格精确匹配，不会碰到带 ! --dport 53 的新条。
+  while iptables -w 2 -t nat -C OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do
+    iptables -w 2 -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN || break
+  done
+  if ! iptables -w 2 -t nat -C OUTPUT $_spec 2>/dev/null; then
+    iptables -w 2 -t nat -I OUTPUT 1 $_spec || return 1
   fi
-  while :; do
-    _l=$(iptables -w 2 -t nat -S OUTPUT 2>/dev/null | grep -- '--uid-owner 0' | grep 'RETURN' | head -n 1)
-    [ -z "$_l" ] && break
-    set -- $_l
-    shift
-    iptables -w 2 -t nat -D "$@" 2>/dev/null || break
+  # 并发同时补插会留下同规格重复条（等价规则，不影响匹配结果）：修剪到恰好一条
+  while [ "$(ipt_uid0_cnt)" -gt 1 ]; do
+    iptables -w 2 -t nat -D OUTPUT $_spec || break
   done
-  # v3.3.6：必须 -w 且带重试。本机 gsnishaper / agh-coexist 也在改 nat 表，
-  # 不带 -w 时一旦撞上 xtables 锁，iptables 直接退出、插入静默失败，
-  # 而链上又确实存在一条旧的 uid0 RETURN（被压在 REDIRECT 之后），
-  # 判据以为「有就不用管」，结果 root 出站被拽进代理成自环（实测 uid0 在 37 行、34 条 REDIRECT 全在它上面）。
-  _ui=0
-  while [ $_ui -lt 3 ]; do
-    if iptables -w 2 -t nat -I OUTPUT 1 -p tcp ! --dport 53 -m owner --uid-owner 0 -j RETURN 2>/dev/null; then
-      break
-    fi
-    sleep 0.3 2>/dev/null || sleep 1
-    _ui=$((_ui + 1))
-  done
-  rmdir "$_lk" 2>/dev/null
-  ipt_uid0_pos >/dev/null 2>&1
   return 0
+}
+
+# 正向 uid 0 RETURN 的条数。必须排除 `! --uid-owner 0` 的负向分流条：
+# 166 条 443 REDIRECT 全部带 `! --uid-owner 0`，只用 grep '--uid-owner 0' 会全部命中。
+ipt_uid0_cnt() {
+  iptables -w 2 -t nat -S OUTPUT 2>/dev/null \
+    | grep -- '-j RETURN' | grep -- '--uid-owner 0' | grep -vc -- '! --uid-owner'
 }
 
 # v3.2.9：uid 0 例外「位置」的唯一守卫。
@@ -211,8 +208,12 @@ ipt_uid0_sync() {
 # root 自己的探测连接于是被本模块抓走 → 自环 → 代理全 000，而直连对照正常。
 # 根因不是某一次插入的序号写错，而是「链序」这件事从来没人负责收口。这里补上：
 # 规则重建完必须校验一次，RETURN 不在任何 REDIRECT 之前就地把链序拉正。
-ipt_uid0_pos() { # 返回 uid0 RETURN 的行号，没有则空
-  iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '/owner UID match 0/{print $1; exit}'
+ipt_uid0_pos() { # 返回正向 uid0 RETURN 的行号，没有则空
+  # v6.0.6：必须排除 `!owner UID match 0`。166 条 443 规则都是「! --uid-owner 0」，
+  # -L 显示成 `!owner UID match 0`，裸 /owner UID match 0/ 会先命中它们，取到的是分流条行号。
+  # 不能写成 /!/{next}：例外规则自身带 `! --dport 53`（显示为 dpt:!53），含 ! 但不是负向 uid 匹配。
+  iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null \
+    | awk '$0 ~ /owner UID match 0/ && $0 !~ /!owner UID match/ && $0 ~ /RETURN/ {print $1; exit}'
 }
 
 ipt_uid0_ensure() { # 0=链序正确 1=已纠正 2=无需处理（没有本模块规则）
@@ -227,7 +228,7 @@ ipt_uid0_ensure() { # 0=链序正确 1=已纠正 2=无需处理（没有本模�
   _sr=$(iptables -t nat -S OUTPUT 2>/dev/null)
   _r=$(printf '%s\n' "$_sr" | grep -n -- '-j REDIRECT' | grep -v -- "--uid-owner ${GHRP_UID:-2000}" | head -n 1 | cut -d: -f1)
   [ -z "$_r" ] && return 2
-  _u=$(printf '%s\n' "$_sr" | grep -n -- '--uid-owner 0' | grep -- '-j RETURN' | head -n 1 | cut -d: -f1)
+  _u=$(printf '%s\n' "$_sr" | grep -n -- '--uid-owner 0' | grep -- '-j RETURN' | grep -v -- '! --uid-owner' | head -n 1 | cut -d: -f1)
   if [ -n "$_u" ] && [ "$_u" -lt "$_r" ]; then return 0; fi
   ipt_uid0_sync
   return 1

@@ -41,6 +41,9 @@ done
 while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
 # v2.2.1：uid 0 例外已改为放过 53 的形式，卸载时两种规格都要清
 while iptables -t nat -D OUTPUT -p tcp ! --dport 53 -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
+# v6.0.6：v6.0.5 及更早的 ipt_uid0_sync 用 mkdir 目录锁，kill -9 后会残留，
+# 卸载必须收走，否则残留锁对后续任何版本都是「拿不到锁」状态（零残留口径，§32）
+rm -rf /data/local/tmp/ghsni-ipt.lock.d
 
 # v1.6.5：撤掉 MSS clamp 的 mangle 规则（按 comment 精确删，不动别的模块）
 n_mss=0
