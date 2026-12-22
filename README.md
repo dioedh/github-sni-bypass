@@ -1,6 +1,6 @@
 # github-sni-bypass
 
-在手机里自己给 GitHub 做一条回环反代：受管域名走 hosts 指回本机，本地自签 CA 终结 TLS，再由本机反代挑一条最快的 GitHub 边缘回源。不占 VPN 槽、不经第三方中转、不需要订阅或节点。
+**一个 Magisk 模块**：在手机里自己给 GitHub 做一条回环反代——受管域名走 hosts 指回本机，本地自签 CA 终结 TLS，再由本机反代挑一条最快的 GitHub 边缘回源。不占 VPN 槽、不经第三方中转、不需要订阅或节点。
 
 它不是“翻墙”，是**在手机内部搭了一个只服务 GitHub 的小型反代**。
 
@@ -99,11 +99,9 @@ zip 型模块，模块管理器里直接刷入，重启后生效。装完可在�
 
 **自测底座**：一加 PKR110（arm64-v8a），Android 15（SDK 35），ColorOS V15.0.2，面具用 Magisk。下面所有结论都出自这一台机器、这一个系统版本，别的组合没有实测。
 
-**面具**：Magisk / KernelSU / APatch 都能装。
+**面具** 只实测过 Magisk 一个 root 面具，其他的我们没有实测过。
 
-- Magisk：常规版本可用，27 及以上走 Atomic Mount 路径；
-- KernelSU：要求 v0.6.6+；
-- APatch：按 KernelSU 同一套处理。
+Magisk 常规版本能用，27 及以上走 Atomic Mount 路径，这是唯一实测通过的。KernelSU 和 APatch 没测过，不承诺能用，想试可以自己装，出问题就按不兼容算。
 
 **系统**：按 AOSP 证书体系设计。自签 CA 同时 bind 到 `/system/etc/security/cacerts` 与 `/apex/com.android.conscrypt/cacerts`，并给每个已启动应用的 mount namespace 单独挂一份，所以走系统 Conscrypt 的 Chrome、系统浏览器、WebView 都能信任。按 Android 14+ 设计，14 / 15 可用；Android 13 及以下证书库布局不同，未适配。自带独立 trust store 的浏览器与 App 仍可能报证书不受信任。
 
