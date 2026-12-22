@@ -24,6 +24,21 @@ _live=$1
 # 没有参数就直接退出——猜错路径等于把重建结果写到没人读的地方。
 [ -n "$_live" ] || exit 0
 
+# 单实例：重建一轮要跑几分钟，热重启时上一轮还没退、service.sh 又起一份，
+# 两份同 argv 并发写同一个池（verify [5] 现场：pid 5992 / 8117 两份 ghrp-snap.sh）。
+# 判活是唯一可靠口径：kill -9 不执行任何 trap，靠 trap 清锁必然留下死锁；
+# 这里只认「文件里的 pid 还在 /proc 里」，pid 已死就接管，不存在永久卡住。
+_lk="${GHSNI_TMP:-/data/local/tmp}/ghsni-snap.pid"
+if [ -f "$_lk" ]; then
+  _op=$(cat "$_lk" 2>/dev/null)
+  case "$_op" in ''|*[!0-9]*) _op=0 ;; esac
+  if [ "$_op" -gt 0 ] && [ "$_op" != "$$" ] && [ -d "/proc/$_op" ]; then
+    exit 0
+  fi
+fi
+echo $$ > "$_lk" 2>/dev/null
+trap 'rm -f "$_lk" 2>/dev/null' EXIT INT TERM HUP
+
 _rb_hint=$(hint_get 2>/dev/null)
 seed_get >/dev/null 2>&1
 if [ -n "$_rb_hint" ]; then

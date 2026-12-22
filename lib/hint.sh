@@ -216,8 +216,25 @@ hint_sysdns() {
   [ -x "$_hy_bin" ] || return 1
   _hy_srv=$(sysdns_servers 2>/dev/null | tr '\n' ' ')
   [ -n "$_hy_srv" ] || return 1
-  _hy_out=$($_hy_bin -t "$_hy_t" "$_hy_d" $_hy_srv 2>/dev/null \
-    | awk 'NF && !s[$0]++' | head -n 4 | tr '\n' ' ')
+  _hy_q_once() {
+    $_hy_bin -t "$_hy_t" "$_hy_d" $_hy_srv 2>/dev/null \
+      | awk 'NF && !s[$0]++' | head -n 4 | tr '\n' ' '
+  }
+  _hy_out=$(_hy_q_once)
+  # 只拿到 0/1 条时再问一次：DNS 缓存空、上游按轮询只回单个 A 是最常见的情形，
+  # 第二次一般命中系统缓存就是全集。单条地址的代价是实打实的——实测 17:40
+  # objects 整域 502，池里 mirror 行只带 1 个 IP，而该站另外 3 个地址当时都可连。
+  # 这里只做「再问一次并合并」，不内置任何地址，也不跨轮累积经验。
+  case "$_hy_out" in
+    *' '*) : ;;
+    *)
+      _hy_retry=$(_hy_q_once)
+      if [ -n "$_hy_retry" ]; then
+        _hy_out=$(printf '%s %s\n' "$_hy_out" "$_hy_retry" | tr ' ' '\n' \
+          | awk 'NF && !s[$0]++' | head -n 4 | tr '\n' ' ')
+      fi
+      ;;
+  esac
   _hy_out=${_hy_out% }
   [ -n "$_hy_out" ] && { printf '%s' "$_hy_out"; return 0; }
   return 1
@@ -1252,7 +1269,11 @@ hint_mirror_fill() {
     # 解析不到就不写这一行——没有 IP 的镜像条目在 ghrp 侧等于不可用，写进去只是假活。
     if [ "$_hmf_st" != "$_hmf_lastst" ]; then
       _hmf_lastst=$_hmf_st
-      _hmf_lastip=$(hint_sysdns "$_hmf_st" A 2>/dev/null | awk 'NF' | head -4 | awk '{printf "%s%s", (NR>1 ? "," : ""), $1}')
+      # hint_sysdns 的输出是「空格分隔的一行」，必须先去空格切行再取。
+      # 旧写法直接 `awk 'NF'` 按行处理，整行只有一个 $1 → 永远只取到第一个地址，
+      # 镜像行于是恒定单 IP（现场：objects 池内 mirror:gh-proxy.com@104.18.40.152 一条，
+      # 该站另有 3 个边缘同时可连，却一个都没进池；那一个抖掉就整域 502）。
+      _hmf_lastip=$(hint_sysdns "$_hmf_st" A 2>/dev/null | tr ' ' '\n' | awk 'NF' | head -4 | awk '{printf "%s%s", (NR>1 ? "," : ""), $1}')
     fi
     [ -n "$_hmf_lastip" ] || continue
     ( hint_mirror_probe "$_hmf_x" >/dev/null 2>&1 \

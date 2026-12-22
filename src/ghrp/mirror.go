@@ -34,11 +34,22 @@ import (
 // mirrorTransport 取连镜像站的出站 Transport（按站缓存，连接池跨请求复用）。
 // 每次请求都新建 Transport 会把 TLS 握手与连接池全部丢掉，98 个静态资源就是 98 次握手。
 func (p *proxy) mirrorTransport(station string, ips []string) *http.Transport {
-	key := "mirror|" + station
+	// key 必须带上这一轮的 IP 列表。旧写法只按 station 做 key，transport 里
+	// 捕获的是创建那一刻的 ips 切片——池刷新后哪怕拿到新地址，命中旧 key 也只会
+	// 继续往那批旧 IP 上 dial（实测：镜像行 4 个边缘都通，进程仍报取回失败）。
+	key := "mirror|" + station + "|" + strings.Join(ips, ",")
 	p.upMu.Lock()
 	defer p.upMu.Unlock()
 	if tr, ok := p.ups[key]; ok {
 		return tr
+	}
+	// 同站换了 IP 列表：先关掉并摘除旧条目，否则按站名累积的 transport 会一直挂在 map 里。
+	oldPrefix := "mirror|" + station + "|"
+	for k, v := range p.ups {
+		if k != key && strings.HasPrefix(k, oldPrefix) {
+			v.CloseIdleConnections()
+			delete(p.ups, k)
+		}
 	}
 	var mu sync.Mutex
 	idx := 0

@@ -1,3 +1,30 @@
+## 6.0.5（build 372）：四处只在热重启/长跑下才暴露的缺陷
+
+这一轮全部是「功能其实没坏、但运维动作和长时运行会撞上」的缺陷，逐条从根因改，不加兜底。
+
+- **脚本没有执行位（运维动作直接死）**
+  - 现象：`./service.sh --stop` 报 `can't execute: Permission denied`，热重启链路整条走不通。
+  - 根因：出包用 PowerShell `Compress-Archive`，zip 不记录 Unix 权限位；`customize.sh` 只给 `bin/` 设了权限，根目录与 `lib/` 下 28 个 `.sh` 全落成 0644。开机由 Magisk 以 `sh xxx.sh` 调用，所以日常使用完全正常，只有手动执行才暴露。
+  - 修法：`customize.sh` 的 `set_permissions` 里按目录派发 `0755`（`*.sh` 与 `lib/*.sh`），新增脚本自动带上，不再依赖打包工具是否保留权限。
+
+- **uid 0 例外每 60 秒删光重插一次**
+  - 现象：日志持续刷「规则链序：uid 0 例外被顶到重定向之后，已拉回链首」，单文件累计 324 条，每轮白抢一次 xtables 锁。
+  - 根因：`probe.sh` 的 `ipt_uid0_ensure` 用 `$2=="REDIRECT"` 取第一条 REDIRECT 当越位基准，命中的永远是本模块自己的 `--uid-owner 2000 --dport 443 -j REDIRECT --to-ports 1081` 分流条。那条必须占链首，于是 `uid0 所在行 < 分流条行` 恒不成立 → 每轮判越位。uid 0 与 uid 2000 互不匹配，顺序本来无冲突。
+  - 修法：判据改为「会拦 uid 0 的重定向」= 不带 `--uid-owner 2000` 的 REDIRECT，并统一到 `-S` 行号口径；`ipt_order_guard` 的 `_first` 同口径修正（否则外部跳转压在本模块规则上时永远报不出来）。实测 70 秒内计数零增长。
+
+- **ghrp-snap.sh 同 argv 双实例**
+  - 现象：`verify [5] 单实例` 判 FAIL，两个根进程（pid 5992 / 8117）互不为祖先。
+  - 根因：快照重建一轮要跑几分钟，热重启时上一轮没退、`service.sh` 又起一份，两份并发写同一个池。
+  - 修法：pid 文件判活互斥。只认「文件里的 pid 还在 `/proc` 里」，pid 已死就接管 —— `kill -9` 不执行任何 trap，靠 trap 清锁必然留下永久死锁。实测：活 pid 被拒（文件不被覆盖）、死 pid 被接管后正常执行并自清。
+
+- **objects / release-assets 整域 502（最长 16 秒）**
+  - 现象：`objects.githubusercontent.com` 返回 502/16.02s，ghrp 日志「上游全部候选失败（16 个）」「换边缘重放失败」。
+  - 根因两条，都在镜像通道上：
+    1. `hint_sysdns` 返回的是「空格分隔的一行」，而 `hint_mirror_fill` 用 `awk 'NF'` 按行处理，整行只有一个 `$1` → 镜像行恒定只写第一个地址。该站当时 4 个边缘全通，池里只有一个，抖掉就整域无路。
+    2. `mirrorTransport` 的缓存 key 只有 `mirror|站名`，transport 里捕获的是创建那一刻的 IP 切片 → 池刷新拿到新地址也永远命中旧 transport，继续往旧 IP 上 dial。
+  - 修法：① `hint_sysdns` 在结果为空或仅 1 条时再问一次并合并（DNS 缓存空、上游按轮询只回单个 A 是最常见情形，第二次一般就是全集；不内置任何地址、不跨轮累积）；② `hint_mirror_fill` 先 `tr ' ' '\n'` 再取，最多 4 条逗号拼接；③ `mirrorTransport` 的 key 带上本轮 IP 列表，同站换表时关掉并摘除旧条目。
+  - 实测：镜像行 4 IP（`104.18.40.152,172.64.154.60,104.18.33.196,104.18.42.163`），objects `405/0.63s–2.81s`（根路径 405 为该域正常语义）、release-assets `404/1.20s`，502 与 12 秒超时均消失。
+
 ## 6.0.4（build 371）：开机清场 hint 工作目录，强杀残留不再躺一天
 
 - **现象**：6.0.3 真重启后，`state` 目录里留着 `.hb.1960`（3.4KB，17:12 生成，内含 `cand` / `ipl.api.github.com`），是上一轮热重启打断建池留下的工作目录。

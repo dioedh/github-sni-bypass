@@ -216,9 +216,18 @@ ipt_uid0_pos() { # 返回 uid0 RETURN 的行号，没有则空
 }
 
 ipt_uid0_ensure() { # 0=链序正确 1=已纠正 2=无需处理（没有本模块规则）
-  _r=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '$2=="REDIRECT"{print $1; exit}')
+  # v6.0.5：判据必须排除「本模块自己的 uid 专用分流条」。
+  # `-A OUTPUT ! -d 127.0.0.0/8 -p tcp -m owner --uid-owner 2000 --dport 443 -j REDIRECT --to-ports 1081`
+  # 也是 REDIRECT，但只命中 uid 2000，不会拦 uid 0，顺序与 uid0 RETURN 无冲突。
+  # 旧写法用 `$2=="REDIRECT"` 取第一条，命中的永远是这条分流条（它必须占链首），
+  # 于是 `_u < _r` 恒不成立 → 每轮判越位 → 每分钟删光重插一次。现场：日志 627 条
+  # 「uid 0 例外被顶到重定向之后」，全程空转 xtables 锁，而规则本来是对的。
+  # 现在统一用 `-S` 行号口径（两处同源，避免 -L 行号与 -S 序号错位），
+  # 并且「会拦 uid 0 的重定向」= 不带 uid 限定的 REDIRECT。
+  _sr=$(iptables -t nat -S OUTPUT 2>/dev/null)
+  _r=$(printf '%s\n' "$_sr" | grep -n -- '-j REDIRECT' | grep -v -- "--uid-owner ${GHRP_UID:-2000}" | head -n 1 | cut -d: -f1)
   [ -z "$_r" ] && return 2
-  _u=$(ipt_uid0_pos)
+  _u=$(printf '%s\n' "$_sr" | grep -n -- '--uid-owner 0' | grep -- '-j RETURN' | head -n 1 | cut -d: -f1)
   if [ -n "$_u" ] && [ "$_u" -lt "$_r" ]; then return 0; fi
   ipt_uid0_sync
   return 1
@@ -232,7 +241,10 @@ ipt_uid0_ensure() { # 0=链序正确 1=已纠正 2=无需处理（没有本模�
 # 功能上不抢也能通。现在只读不写：别人的规则一个字节不动，压在上面就如实报出来。
 ipt_order_guard() {
   ipt_uid0_ensure >/dev/null 2>&1
-  _first=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null | awk '$2=="REDIRECT"{print $1; exit}')
+  # v6.0.5：与 ipt_uid0_ensure 同口径，排除本模块 uid 专用分流条（它永远占链首，
+  # 拿它当 `lim` 会让 `$1 < lim` 恒空，外部跳转压在本模块规则上时永远报不出来）。
+  _first=$(iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null \
+    | awk -v u="${GHRP_UID:-2000}" '$2=="REDIRECT" && $0 !~ ("owner UID match " u){print $1; exit}')
   [ -z "$_first" ] && return 2
   # 字段索引：`-L -n --line-numbers` 的列是「行号 target prot opt 源 目的」，
   # target 在 $2，$3 是协议（一直是 "6"）。旧写法拿 $3 比 target，恒不等于
