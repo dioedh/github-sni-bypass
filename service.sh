@@ -34,6 +34,9 @@ type state_gc >/dev/null 2>&1 && state_gc
 type rl_gc >/dev/null 2>&1 && rl_gc
 type neg_gc >/dev/null 2>&1 && neg_gc
 type sysdns_gc >/dev/null 2>&1 && sysdns_gc
+# 升级前落盘的下载物（release 资产 / 源码包 / LFS）在 http/ 里占着空间，
+# 写入侧的 isDownload() 只管新响应；这里开机扫一遍把旧对象清掉。
+type cache_prune >/dev/null 2>&1 && cache_prune
 
 # ---- 缓存根（唯一一处）----
 # 所有跨重启状态都收在这一个目录下，但每一类各自独立成文件/子目录，互不混写：

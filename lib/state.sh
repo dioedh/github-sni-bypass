@@ -75,3 +75,27 @@ state_gc() {
   rm -f "$STATE_DIR"/dvt.log.1 2>/dev/null
   return 0
 }
+
+# 缓存排图：只留「公共页面资源」，下载物一律清掉。
+# 旧对象没有 host / path 记录（meta 里只有 status/header/size/at/ttl），
+# 只能按 Content-Type 认：release 资产、源码包、LFS 都是
+# octet-stream / zip / gzip / tar。写入侧的 isDownload() 挡新的，
+# 这里负责把升级前已落盘的旧对象清干净——否则那 64MB 永远不会自己消失。
+cache_prune() {
+  _cp_dir="$STATE_DIR/http"
+  [ -d "$_cp_dir" ] || return 0
+  _cp_n=0
+  for _cp_m in "$_cp_dir"/*.meta; do
+    [ -f "$_cp_m" ] || continue
+    _cp_ct=$(sed -n 's/.*"Content-Type":\["\([^"]*\)".*/\1/p' "$_cp_m" 2>/dev/null | head -1 | tr 'A-Z' 'a-z')
+    case "$_cp_ct" in
+      application/octet-stream*|application/zip*|application/x-gzip*|application/gzip*|application/x-tar*)
+        rm -f "$_cp_m" "${_cp_m%.meta}.body" 2>/dev/null && _cp_n=$((_cp_n + 1))
+        ;;
+    esac
+  done
+  if [ "$_cp_n" -gt 0 ] && type log >/dev/null 2>&1; then
+    log "缓存排图：清掉 $_cp_n 个下载物对象"
+  fi
+  return 0
+}
