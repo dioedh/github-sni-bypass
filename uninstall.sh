@@ -4,7 +4,7 @@
 # 会让「按模块路径找进程」这类判断全部失效——实测哨兵被数成 0 个、重复实例清不掉。
 [ -n "$MODDIR" ] || MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
-[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
 [ -f "$MODDIR/lib/cover.sh" ] && . "$MODDIR/lib/cover.sh"
 # 停 ciadpi 的唯一实现（TERM → 等 3s → KILL）：-y 参数表只在正常退出时落盘。
 [ -f "$MODDIR/lib/proc.sh" ] && . "$MODDIR/lib/proc.sh"
@@ -17,7 +17,7 @@ if [ -f /data/adb/github-sni-bypass/st.pid ]; then
 fi
 # v3.1.0：只杀本模块的哨兵。裸匹配 sentinel.sh 会把 /data/adb/agh-coexist 的同名哨兵一起杀掉，
 # 卸载本模块却让隔壁模块失去自愈，属于跨模块误伤。
-for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/github-sni-bypass\/sentinel\.sh/ && !/awk/ {print $1}'); do
+for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/github-sni-bypass\/lib\/sentinel\.sh/ && !/awk/ {print $1}'); do
   kill -9 "$p" 2>/dev/null
 done
 

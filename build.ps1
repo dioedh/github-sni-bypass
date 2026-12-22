@@ -142,7 +142,7 @@ if (Test-Path -LiteralPath $zipPath) {
 # 排除按"规则"来，不靠文件名清单：清单法漏一个名字，那个文件就会跟着包上手机。
 # 加一个 install-adb.ps1 就得回来补一行，漏掉的代价是开发脚本被发到用户设备上执行。
 $excludeNames = @('install.zip', '.gitattributes', '.gitignore', 'placeholder')
-$excludeDirs = @('dist', 'tools', '.git', 'src', 'run')   # run/ 是运行时打点目录，属设备侧产物
+$excludeDirs = @('dist', 'tools', '.git', 'src', 'run', 'docs')   # run/ 是运行时打点目录，属设备侧产物；docs/ 是开发文档，不进包
 $excludeExt = @('.ps1', '.md')   # 开发侧脚本与文档，一律不进包
 
 $files = Get-ChildItem -LiteralPath $Root -Recurse -File | Sort-Object FullName

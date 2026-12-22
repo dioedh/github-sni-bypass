@@ -11,7 +11,7 @@ MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 LOG=/data/adb/github-sni-bypass/log
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 
-[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
 
 LOCK=/data/adb/github-sni-bypass/warmup.lock
 if ! mkdir "$LOCK" 2>/dev/null; then
@@ -35,7 +35,7 @@ _wu_bad=""
 # 注释还写着「两个 gist 域不进这一轮」，而清单里明明有这两个域——加域时要改两处，
 # 漏一处就是静默漂移（§7 单一真源：这个值要改的时候只许改一个地方）。
 _wu_list=$(printf '%s' "${GHRP_DOMAINS}" | tr ',' ' ')
-[ -n "$_wu_list" ] || { log "预热跳过：config.conf 的 GHRP_DOMAINS 为空"; exit 0; }
+[ -n "$_wu_list" ] || { log "预热跳过：conf/config.conf 的 GHRP_DOMAINS 为空"; exit 0; }
 
 # 落盘快照复用（v5.9.1）：ghrp 每次建连都会把「域 → 好 IP」写进 /data/local/tmp/ghsni/hint。
 # 上一轮留下的快照只要新鲜且覆盖面够，开机/热重启就该直接接管，不该再联网重扫一遍——

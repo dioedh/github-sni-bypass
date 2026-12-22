@@ -10,7 +10,7 @@
 
 MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
-[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
 [ -f "$MODDIR/lib/state.sh" ] && . "$MODDIR/lib/state.sh"
 # gh_ip_ok 唯一实现在 lib/hint.sh；本层保留载入是为与上游选路共用同一前缀族判据。
 [ -f "$MODDIR/lib/hint.sh" ] && . "$MODDIR/lib/hint.sh"
@@ -228,7 +228,7 @@ rs_sync() {
 }
 
 # 作为库被 service/sentinel source 时不执行下面的入口
-[ "$0" = "${MODDIR}/resolve.sh" ] || [ "${0##*/}" = "resolve.sh" ] || return 0
+[ "$0" = "${MODDIR}/lib/resolve.sh" ] || [ "${0##*/}" = "resolve.sh" ] || return 0
 
 case "$1" in
   sync)    rs_sync ;;

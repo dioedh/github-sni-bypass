@@ -11,7 +11,7 @@ MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
 # 权限由进程 umask 决定，不靠调用方的默认值（adb/su 侧常见 000：mkdir 建 777、>> 建 666）
 umask 022
-[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
 [ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 # 停 ciadpi 的唯一实现（TERM → 等 3s → KILL）在这里；kill -9 会把 -y 参数表一起丢掉。
 [ -f "$MODDIR/lib/proc.sh" ] && . "$MODDIR/lib/proc.sh"
@@ -24,8 +24,8 @@ FBLOCK=${GHSNI_TMP:-/data/local/tmp}/ghsni-fb.lock.d
 LOG=/data/adb/github-sni-bypass/log
 
 # v3.3.1：日志统一走容量守卫（唯一实现在 hosts-conf.sh 的 pb_log_cap）
-[ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh" 2>/dev/null
-[ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh" 2>/dev/null
+[ -f "$MODDIR/lib/probe.sh" ] && . "$MODDIR/lib/probe.sh" 2>/dev/null
+[ -f "$MODDIR/lib/hosts-conf.sh" ] && . "$MODDIR/lib/hosts-conf.sh" 2>/dev/null
 logf() { type pb_log_cap >/dev/null 2>&1 && pb_log_cap; echo "$(date '+%F %T') [fb] $*" >> "$LOG"; }
 
 fb_rules() {
@@ -181,12 +181,12 @@ case "$1" in
     _n=$(fb_clear)
     fb_stop_all
     echo off > "$FBS"
-    if [ -f "$MODDIR/resolve.sh" ]; then
-      . "$MODDIR/resolve.sh"
+    if [ -f "$MODDIR/lib/resolve.sh" ]; then
+      . "$MODDIR/lib/resolve.sh"
       rs_release >/dev/null 2>&1
     fi
-    if [ -f "$MODDIR/hosts-conf.sh" ]; then
-      . "$MODDIR/hosts-conf.sh"
+    if [ -f "$MODDIR/lib/hosts-conf.sh" ]; then
+      . "$MODDIR/lib/hosts-conf.sh"
       dyn_purge >/dev/null 2>&1
     fi
     logf "完全还原：摘掉 $_n 条重定向，停代理/哨兵，解绑 hosts 与动态 /32"

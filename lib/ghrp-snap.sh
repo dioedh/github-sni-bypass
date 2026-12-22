@@ -12,7 +12,7 @@
 # 不占启动窗口；失败只留日志，旧快照仍是本轮实测过的值，不会把上游池放空。
 MODDIR=${0%/*}
 MODDIR=${MODDIR%/*}
-[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
 . "$MODDIR/lib/env.sh"
 . "$MODDIR/lib/hint.sh"
 

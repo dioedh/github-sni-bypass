@@ -14,7 +14,7 @@
 # 每 6 路一批、批内 wait 收齐（原来逐个串行 35 域实测 82 秒，就是「开机要挂好久」的来源）。
 MODDIR=${0%/*}
 MODDIR=${MODDIR%/*}
-[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
 . "$MODDIR/lib/env.sh"
 
 LOG=${LOG:-${STATE_DIR:-/data/adb/github-sni-bypass}/log}

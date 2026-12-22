@@ -16,7 +16,7 @@ S=/data/adb/github-sni-bypass
 fail=0
 
 # 载入落地层：取 rs_skip_host 等跳过清单判据（清单真源在 resolve.sh，不另抄一份）。
-[ -f "$MOD/resolve.sh" ] && . "$MOD/resolve.sh" 2>/dev/null
+[ -f "$MOD/lib/resolve.sh" ] && . "$MOD/lib/resolve.sh" 2>/dev/null
 
 p() { echo "$1$2"; }   # $1 已含「名称|OK|」或「名称|FAIL|」，字面量便于静态核对
 ck() { # 名称 结果(0通/1不通) 说明
@@ -79,7 +79,7 @@ _cnt=$( _cnt_do() {
     case "$_c" in *"$1"*) case "$_c" in *" -c "*) ;; *) _g=$((_g+1)) ;; esac ;; esac
   done
   echo "$_g"
-}; _cnt_do "$MOD/sentinel.sh" )
+}; _cnt_do "$MOD/lib/sentinel.sh" )
 if [ "$_cnt" = "1" ]; then ck "进程 sentinel.sh" 0 "1 个实例"; else ck "进程 sentinel.sh" 1 "实例数 $_cnt（应为 1）"; fi
 _cnt=$( _cnt_do() {
   _g=0
@@ -129,7 +129,7 @@ fi
 #    两条都要核：只写 v4 时火狐按 AAAA 拿真实 IPv6 裸连 Fastly，反代被整条绕过
 #    （实测 raw 走 v6 3.84s，资源域整页转圈）。
 #    域清单真源是 config 的 GHRP_DOMAINS，逐条核对整张 hosts，不只看 github.com。
-_dom=$(sed -n 's/^GHRP_DOMAINS=//p' "$MOD/config.conf" 2>/dev/null | tr -d '"')
+_dom=$(sed -n 's/^GHRP_DOMAINS=//p' "$MOD/conf/config.conf" 2>/dev/null | tr -d '"')
 l_n=0; l_bad4=0; l_bad6=0
 for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
   [ -z "$_d" ] && continue
@@ -173,7 +173,7 @@ _res_path() {
     *) echo "/" ;;
   esac
 }
-_dom=$(sed -n 's/^GHRP_DOMAINS=//p' "$MOD/config.conf" 2>/dev/null | tr -d '"')
+_dom=$(sed -n 's/^GHRP_DOMAINS=//p' "$MOD/conf/config.conf" 2>/dev/null | tr -d '"')
 _alive=0; _dead=0; _deadlist=""
 for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
   [ -z "$_d" ] && continue
@@ -346,7 +346,7 @@ esac
 # 9.1.1) 登记成功 ≠ 火狐正在用。企业根只在 NSS 初始化时导入（EnterpriseRoots::GatherEnterpriseCerts），
 #        火狐进程若启动得比登记文件早，它手里是旧信任集，前台仍报 unknown CA。
 #        判据用 /proc/<pid> 的 mtime 与 ca/.installed 的 mtime 对账，不靠等待、不靠重启设备。
-_FFP=$(sed -n 's/^FF_PKG=//p' "$MOD/config.conf" 2>/dev/null | head -1 | tr -d '"')
+_FFP=$(sed -n 's/^FF_PKG=//p' "$MOD/conf/config.conf" 2>/dev/null | head -1 | tr -d '"')
 if [ -n "$_FFP" ]; then
   _fp=$(pidof "$_FFP" 2>/dev/null | awk '{print $1}')
   if [ -z "$_fp" ]; then
@@ -372,8 +372,8 @@ fi
 # 9.2) 火狐第三方根开关：Gecko 默认不导 Android 平台根，引擎开关 enterpriseRootsEnabled
 #      绑到 SharedPreferences 键 FF_PREF_KEY。开关不打开，9.1 登记的用户库条目引擎也不枚举。
 #      只读验收，不写。火狐未安装（无 prefs 文件）不算失败。常量从 config.conf 读，不写死。
-_FF_DIR=$(sed -n 's/^FF_PREFS_DIR=//p' "$MOD/config.conf" 2>/dev/null | head -1 | tr -d '"')
-_FF_KEY=$(sed -n 's/^FF_PREF_KEY=//p' "$MOD/config.conf" 2>/dev/null | head -1 | tr -d '"')
+_FF_DIR=$(sed -n 's/^FF_PREFS_DIR=//p' "$MOD/conf/config.conf" 2>/dev/null | head -1 | tr -d '"')
+_FF_KEY=$(sed -n 's/^FF_PREF_KEY=//p' "$MOD/conf/config.conf" 2>/dev/null | head -1 | tr -d '"')
 _ffn=0
 _ffoff=""
 for _ffl in "$_FF_DIR"/*.xml; do
@@ -437,8 +437,8 @@ fi
 # 判据必须落在「标记块内、受管域 ×2」，不能数全文件 ^127.0.0.1：系统基线 hosts 自带
 # 「127.0.0.1 localhost」一行，全文件计数恒为 1，导致反代整体离线时这一段照样判 OK
 # （2026-12-17 实测漏判：36 域全走系统 DNS + ciadpi 直连，验收仍是绿）。计数唯一实现取 resolve.sh 的 rs_count_emit。
-if [ "$(sed -n 's/^GHRP_ENABLE=//p' "$MOD/config.conf" 2>/dev/null | head -1)" = "1" ] && [ "${_gn:-0}" -ge 1 ] && [ -f "$MOD/resolve.sh" ]; then
-  . "$MOD/resolve.sh" 2>/dev/null
+if [ "$(sed -n 's/^GHRP_ENABLE=//p' "$MOD/conf/config.conf" 2>/dev/null | head -1)" = "1" ] && [ "${_gn:-0}" -ge 1 ] && [ -f "$MOD/lib/resolve.sh" ]; then
+  . "$MOD/lib/resolve.sh" 2>/dev/null
   _hn_n=0
   for _hn_d in $(printf '%s' "${GHRP_DOMAINS:-}" | tr ',' '\n' | awk 'NF'); do
     rs_skip_host "$_hn_d" || _hn_n=$((_hn_n + 1))
@@ -469,7 +469,7 @@ if [ "$_pu_bad" = "0" ]; then p "上游纯净|OK|" "候选与网段无回环/未
 #           ② 全量受管域允许 2 个瞬时缺口（解析抖动），再多视为被削。
 _pl_f=$S/hint-all
 if [ -f "$_pl_f" ] && [ -s "$_pl_f" ]; then
-  _pl_mirs=$(sed -n 's/^RS_MIRROR="\{0,1\}\(.*\)"\{0,1\}$/\1/p' "$MOD/config.conf" 2>/dev/null | head -1 | tr ' ' '\n' | awk -F= 'NF >= 2 { print $1 }')
+  _pl_mirs=$(sed -n 's/^RS_MIRROR="\{0,1\}\(.*\)"\{0,1\}$/\1/p' "$MOD/conf/config.conf" 2>/dev/null | head -1 | tr ' ' '\n' | awk -F= 'NF >= 2 { print $1 }')
   _pl_mn=$(printf '%s\n' "$_pl_mirs" | awk 'NF' | wc -l | tr -d ' ')
   case "$_pl_mn" in ''|*[!0-9]*) _pl_mn=0 ;; esac
   _pl_mh=0
@@ -479,7 +479,7 @@ if [ -f "$_pl_f" ] && [ -s "$_pl_f" ]; then
   _pl_need=0; _pl_hit=0
   # 域清单只从 config.conf 读：verify.sh 不加载 env.sh，${GHRP_DOMAINS} 在这里恒为空，
   # 直接用它会让 _pl_need=0、_pl_gap=0，判据恒 OK（假绿）。
-  _pl_doms=$(sed -n 's/^GHRP_DOMAINS=//p' "$MOD/config.conf" 2>/dev/null | head -1 | tr -d '"')
+  _pl_doms=$(sed -n 's/^GHRP_DOMAINS=//p' "$MOD/conf/config.conf" 2>/dev/null | head -1 | tr -d '"')
   for _pl_d in $(printf '%s' "$_pl_doms" | tr ',' '\n' | awk 'NF'); do
     _pl_need=$((_pl_need + 1))
     grep -q "^$_pl_d " "$_pl_f" 2>/dev/null && _pl_hit=$((_pl_hit + 1))

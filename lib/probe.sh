@@ -3,7 +3,7 @@
 #
 # 为什么要有这一层：探测「一个 IP / 域名能不能拿到 GitHub 内容」这件事在多个脚本里各写了一份，
 # 口径容易漂移。本文件只定义函数，不执行任何动作、不写日志。用法：
-#   [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
+#   [ -f "$MODDIR/lib/probe.sh" ] && . "$MODDIR/lib/probe.sh"
 #
 # 所有函数名带 pb_ 前缀，避免和调用方已有的 probe / probe_url / throttle_like 撞名。
 
