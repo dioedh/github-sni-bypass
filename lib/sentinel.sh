@@ -447,6 +447,13 @@ tick() {
       fi
     fi
   fi
+  # 分片参数持久化（崩溃兼容）：ciadpi 的 -y 参数表只在正常退出才写盘（SIGTERM→on_cancel→
+  # dump_cache）；崩溃/断电没有退出钩子，参数会全丢、冷启动又回到现场撞参。这里每轮 tick
+  # （60s）发一次 SIGHUP，触发 on_hup→dump_cache 运行中写盘，崩溃最多丢一个 tick 周期。
+  # 边界（§30）：分片参数是 ciadpi 传输层参数（对目标 IP 用哪种 TLS 切包），不改模块分流判定
+  # （哪些域走 ciadpi 反代仍是随包显式规则）；缓存它≈DNS TTL 缓存，可 review、可复现。
+  # 也不是巡检/自愈（§26/§13）：不查状态、不拉活，只把 ciadpi 已持有的参数落进存储。
+  for _p in $(pidof ciadpi 2>/dev/null); do kill -HUP "$_p" 2>/dev/null; done
 }
 
 while true; do

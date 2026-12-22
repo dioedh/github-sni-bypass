@@ -1,3 +1,12 @@
+## 6.1.3（build 380）：ciadpi 换上游 9109d63，-y 参数表开机真正 load，根治冷启动首枪慢
+
+- **现象**：开机（冷启动）后第一次访问 GitHub 慢——`ciadpi.params` 开机即被截断为 0 字节，分片参数表为空，首枪要对每个目标 IP 现场重撞 TLS 分片（`-A t,r,s,n`），表现为「开机后首次点开 GitHub 先转半天」。
+- **根因**：旧版 `bin/ciadpi` 的 `-y` 是半残废——二进制里搜不到任何 load 痕迹（无 `load_cache` / `cache ip count`），也搜不到信号处理（无 `on_cancel` / `on_hup` / `SIGHUP`）；实测开机把 `ciadpi.params` 截断为 0 字节、优雅退出也不回写。分片参数「关机不存、开机不读」，每次冷启动都从空表现场撞参。这正是 v6.1.2（warmLink 撞参）没覆盖的另一半：warmLink 只解决「切网后参数失效」，没解决「开机参数根本没存」。
+- **修法**：按 §3.3 直接搬上游 `hufrea/byedpi` 的 `9109d63`，该版 `-y` 已是双向——启动 `fopen("r")`+`load_cache` 读回、退出 `fopen("w")`+`dump_cache` 写盘、`SIGHUP→on_hup→dump_cache` 运行中写盘；且 `-L <0-3>`、`-T timeout`、`-y cache-dump` 与旧版完全一致，service.sh 启动参数一行不改。NDK r27c API35 clang 交叉编译 ARM64（旧版静态链接 146408 B，新版动态链接 77352 B，功能等价、只补 load/dump）。模块侧在 `lib/sentinel.sh` tick（60s）每轮 `kill -HUP` 一次触发运行中 dump，崩溃/断电最多丢一个 tick 周期；正常关机仍走 SIGTERM 退出 dump 保全部。
+- **影响面**：`bin/ciadpi`（替换）、`lib/sentinel.sh`（tick 内 +9 行）。service.sh 参数、nat 规则、证书链、镜像通道、竞速池未改。
+- **实测**：待真机验证后回填。
+- **参照**：§3.3 直接搬上游（`hufrea/byedpi` @ `9109d63`）；§30 分片参数是 ciadpi 传输层参数（对目标 IP 用哪种 TLS 切包），不是模块分流判定（哪些域走 ciadpi 反代仍是随包显式规则），缓存它≈DNS TTL 缓存、不改判定。
+
 ## 6.1.2（build 379）：切网后立即撞 ciadpi 新链路分片参数，根治「切回 WiFi 15s/000」
 
 - **现象**：五项终极验收第 5 项 FAIL。v6.1.1/378 真机互切：蜂窝首枪 6.77s、二枪 4.72s；回 WiFi 首枪 15.0s、二枪 6.82s、三枪 000/15s 超时，第 4 枪才回到 0.11s。
