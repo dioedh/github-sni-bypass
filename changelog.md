@@ -1,3 +1,13 @@
+## 6.0.2（build 369）：镜像渠道分两档——只有两个下载域走镜像主路，其余 17 域镜像降为并行候选
+
+- **现象**：19 个静态域被镜像**串行替代**（`fa4744e` 把静态族一刀切扩到 20 域），镜像站一死这 19 个域同时归零；用户口径是「只有 objects / release-assets 这两个下载域该走镜像主路，其余域上的镜像应该像多一个 IP 节点那样参与竞速」。
+- **根因（配置里有 = 完全替代）**：`hint_skip_mirror` 只认 `RS_MIRROR`，凡在名单里的域一律跳过 IP 探测（`hint_build` 649 / `hint_fast` 1082 / `hint_mirror_direct_patch` 1215）；ghrp 侧 `serveMirror` 又是镜像串行优先、失败才回落。两层叠起来，名单就等于「这条域不走 IP 竞速」。
+- **修法一（配置分档）**：`config.conf` 新增 `RS_MIRROR_HARD="objects.githubusercontent.com release-assets.githubusercontent.com"`，`RS_MIRROR` 恢复 19 域名单。硬档理由仍是那两条：Fastly `185.199.x.133` 在本网络不可用、系统 DNS 只给 20.x 共享前置且对对象路径统一 301/400/405，镜像站是唯一可用上游。
+- **修法二（脚本侧）**：`hint_skip_mirror` 改为只认 `RS_MIRROR_HARD`；新增 `hint_in_mirror`（认 `RS_MIRROR` 等号左边，硬软都算）供 `hint_mirror_fill` 写镜像行。软镜像域从此既写 IP 候选行、也写镜像行，两者同池同 TTL 下发。
+- **修法三（ghrp 侧并行竞速）**：`mirror.go` 把原 `serveMirror` 拆成 `mirrorFetch`（改道 + 同站 3xx 跟随 + ≥400 判定，只抢响应头、不碰 `ResponseWriter`）与 `writeMirrorResp`（独占写回 + 指纹长缓存 + 可缓存对象落盘）。`ServeHTTP` 按域分档：`isAssetHost`（两个下载域）仍走 `serveMirror` 串行主路；其余软镜像域把镜像与直连**同时起跑**，先拿到合格响应头的那条上场，另一条 `drainRace` 关体收尾。镜像 3xx 出站 / 取回失败 / ≥400 只作废自己这一路，直连照常竞速——镜像站寿终不再带走这些域。
+- **不做的事**：没有把 19 个域从 `RS_MIRROR` 里删掉（那等于不接受镜像这条渠道），也没有给镜像加「按时间降级/兜底」之类的补丁——分档本身就是结构解。
+- **实测（PKR110，USB，6.0.2/369 热切）**：池 55 行、镜像域 **19/19** 在池、软档域同时有 IP 行与 `mirror:` 行；`avatars.githubusercontent.com/u/9919?s=40` 由镜像胜出 **200 / 1005B 真 PNG（40×40）**，`favicons` 镜像回 404 后立刻回落直连（200/4B，GitHub 对该路径本就是空响应）；`verify.ps1` 9 项 **0 失败 1 提示**（提示为 post-fs-data 本次未执行）；五项终极验收第 1、2、3、4 项全过（`-c 72` / `-u 3600` / 双栈 LISTEN 2 / 段规则 166 条 / 六入口 200 / 40 并发 40×200 / fd 30 线程 11 不涨 / 缓存二次命中 3.7ms），第 5 项蜂窝方向按要求跳过（tun 代理在役，测不到纯净蜂窝）。
+
 ## 6.0.1（build 368）：面板整条删除改纯函数入口，临时件不再落持久目录，配置收成单一真源
 
 - **现象一（面板与「全自动」冲突）**：模块「操作」按钮会起本机回环 httpd（`page/cgi-bin/run.cgi`），页面关掉后靠心跳断自毁。用户口径：模块是全自动的，装上去就不该再有人去点页面。核对 `run.cgi` 的 5 个 op（`ping` / `state` / `tables` / `probe` / `fb`）后确认没有一个独占能力：`probe` 等价 `verify.sh`、`fb` 等价 `fallback.sh`、其余三个只是拼接状态文件。页面不是功能必需。
