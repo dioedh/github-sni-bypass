@@ -278,5 +278,3 @@ meta_load() {
   fi
   return 0
 }
-
-# 原 meta_status()：唯一调用者是 action.sh 的状态回显，该入口已删除，按 §12 零引用即删。

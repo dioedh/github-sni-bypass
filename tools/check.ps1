@@ -1175,6 +1175,7 @@ if ($bashBad -eq 0) { Add-Result 'OK' 'shell 方言扫描通过：未发现 mksh
 #     已出过：加速器 dnsfilter 两个实例相隔 5 秒启动，白名单从此不生效。
 #     ① 派生常驻进程（nohup / setsid / 后台 &）的模块必须有二选一：
 #        目录锁（mkdir 抢锁 / flock）或 argv 身份校验（读 /proc/<pid>/cmdline 比对）；二者皆无判 FAIL。
+#        单实例在启动入口成立，第二实例启动即退；禁后台巡检减实例（§13 / §26）。
 #     ② 派生了常驻进程但没有内存看护（VmRSS / RSS）判 WARN：不会立刻坏，但会慢慢拖死设备。
 $spawnPat = '(?m)nohup\s|setsid\s|start-stop-daemon|&\s*$'
 $lockPat = 'mkdir\s+[^\n]*lock|flock|exec\s+9>|set\s+-C|lockd'
