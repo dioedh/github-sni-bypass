@@ -49,10 +49,10 @@ def build_markdown(data):
     out = [
         "# GitHub 官方网段（实时快照）",
         "",
-        "> 本文件由 GitHub Actions 每天自动重建，数据来自 `https://api.github.com/meta`，"
-        "点开看到的永远是最新一次官方数据。",
+        "> 本文件由 GitHub Actions 每天从 `https://api.github.com/meta` 重建。"
+        "内容只由官方数据决定：数据不变，文件就不变，也不产生提交。",
         ">",
-        "> 最后更新：%s ｜ 全量 %d 条" % (now, total),
+        "> 全量 %d 条" % total,
         "",
         "## 分组条数",
         "",
