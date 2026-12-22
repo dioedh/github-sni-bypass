@@ -131,8 +131,7 @@ $hasStage = Dev "test -d $stage && echo yes"
 if ("$hasStage".Trim() -eq 'yes') {
     Write-Output "[同步] 暂存区 -> 活动目录（整目录替换）：$stage -> $modDir"
     $act = "set -e; rm -rf $modDir; mv $stage $modDir; rm -f $modDir/update $modDir/remove; " +
-           "chmod 755 $modDir/bin/* 2>/dev/null; chmod 755 $modDir/*.sh 2>/dev/null; " +
-           "chmod 755 $modDir/page/cgi-bin/*.cgi 2>/dev/null"
+           "chmod 755 $modDir/bin/* 2>/dev/null; chmod 755 $modDir/*.sh 2>/dev/null"
     Dev $act | Out-Null
     $real = Dev "cat $modDir/module.prop 2>/dev/null"
     $rp = @{}

@@ -1,3 +1,18 @@
+## 6.0.1（build 368）：面板整条删除改纯函数入口，临时件不再落持久目录，配置收成单一真源
+
+- **现象一（面板与「全自动」冲突）**：模块「操作」按钮会起本机回环 httpd（`page/cgi-bin/run.cgi`），页面关掉后靠心跳断自毁。用户口径：模块是全自动的，装上去就不该再有人去点页面。核对 `run.cgi` 的 5 个 op（`ping` / `state` / `tables` / `probe` / `fb`）后确认没有一个独占能力：`probe` 等价 `verify.sh`、`fb` 等价 `fallback.sh`、其余三个只是拼接状态文件。页面不是功能必需。
+- **修法一**：`git rm -r page/`（`index.html` 16,031B + `run.cgi` 6,406B）；`action.sh` 从 215 行重写成 143 行纯函数，删掉 `page_detach()` / `page_open()` 与「点操作开页面」分支，只保留把状态回显到管理器终端；`customize.sh` 去掉 page 权限段；`tools/deploy.ps1` 去掉对 `page/cgi-bin/*.cgi` 的 chmod；`lib/cacert.sh` 注释里的 `run.cgi` 改 `action.sh`。
+- **现象二（`.hmf.<pid>` 残留）**：设备上 `state` 目录留着 `.hmf.30236`（312B，12-21 01:27）、`.hmf.4694`（1,295B，12-21 00:46），内容是镜像站探测行 `域 mirror:站@ip`。
+- **根因二（不是「没人清」，是落错了地方）**：`hint_mirror_fill` 把并发子进程的结果先追加进 `$STATE_DIR/.hmf.$$`、末尾 `cat` 完再 `rm`。文件本身是纯临时件，生命周期却挂在一个「主进程走到最后一行」上；进程被 SIGKILL（sentinel 超时、`service.sh` 被杀）就接管不到，文件留成永久垃圾。放持久目录，等于让一次强杀在存储里刻一道痕。
+- **修法二（删掉这个文件，不是补清理）**：该函数两处调用（`hint_mirror_fill | awk`、`_hg_fill=$(hint_mirror_fill)`）消费的都是 stdout，中间文件多余。改为并发子 shell 直接 `printf` 到函数 stdout，删掉创建、追加、`cat`、`rm` 四处。没有临时件 → 强杀也不可能留渣，结构上不会复发。不做「按时间扫一遍清理」那种兜底。
+- **现象三（配置自相矛盾）**：`service.sh` 兜底 `${ST_ARG_AUTO_T:-5}` / `${ST_ARG_AUTO_CACHE:-604800}`，`config.conf` 给的是 `1` / `3600`；注释又写「跨重启保留」，而 `-u` 只管内存 TTL，跨重启靠的是 `-y` 落的 `ciadpi.params`。同一件事两处定义、两种说法。
+- **修法三**：`service.sh` 直接引用 `$ST_ARG_AUTO_SPEC/MODE/T/CACHE`，不再各留一份默认值；`config.conf` 写明「`-u` 是内存 TTL、跨重启靠 `-y` 文件，四项为唯一真源」。缺配置时就在拼参数处断掉、ciadpi 起不来、`service.sh` 记 ERROR，不再悄悄切一套残缺参数继续跑。
+- **现象四（5 个已无引用的配置项）**：`GHLOG_MAX`、`SVC_BUSY_MAX`、`ST_FB_EVERY`、`DOM_ASSET`、`DOM_STATIC` 全仓无运行期引用。`GHLOG_MAX` 尤其误导——`features.md` 说「`ghrp.log` 8MB（`GHLOG_MAX`）」，实际 `src/ghrp/main.go` 硬编码 `newRotLog(*logFile, 8<<20)`，改这个配置不会影响任何行为。
+- **修法四**：`config.conf` 删掉四项（327→313 行），`GHLOG_MAX` 连注释一起删；`DOM_ASSET`/`DOM_STATIC` 的两组说明与值一并删（`config.conf:215` 自己写着「只供面板分组展示与验收区分，不参与路由」，面板删了它们就没有存在理由），分组只留 `DOM_CORE` 控制面 13 域。`features.md:31` 改为「由 ghrp 自身轮转，写死不可配」。
+- **判据同步（不回退、不再自判失败）**：`check.local.ps1` 第 7 条从「三组并集 == 受管清单」改为「分组是受管清单的子集」（否则 36 域里 23 个资源域永远报缺漏）；第 32 条的 `$ok32cfg` 去掉 `$n32cfg -eq $gAll.Count`（分组已不是全量域的另一种写法），只守下限 18；`check.ps1` 删掉「`DOM_STATIC` 缺 opengraph」那条（变量已不存在，留着会恒 FAIL）。
+- **新增判据 40**：`config.conf` 必须有 `ST_ARG_AUTO_SPEC/MODE/T/CACHE` 且非空，`service.sh` 不许再出现 `${ST_ARG_AUTO_*:-…}` 兜底形态。两处任一违规直接 FAIL，防止「单一真源」被改回去。
+- **实测**：`tools/check.ps1 -Root .` → **0 项失败、1 项警告**（警告为既有套件漂移：套件号 44 相同但 `check.ps1` 与骨架内容不同，基线本就如此）。`sh -n` 28 个脚本全过，210 个函数定义零悬空，`shell 方言`扫描无 bashism，面板鉴权判据因无 httpd 自动跳过。
+- **影响面**：`action.sh`、`page/`（删）、`customize.sh`、`tools/deploy.ps1`、`lib/hint.sh`、`lib/cacert.sh`、`service.sh`、`config.conf`、`sentinel.sh`（仅注释）、`features.md`、`README.md`、`README.txt`、`tools/check.ps1`、`tools/check.local.ps1`。转发、竞速、证书链、nat 规则、双栈落地一行未改。
 ## 5 系最终版（build 366）：证书有效期与设备时钟解耦，白屏时间窗消除
 
 - **现象（用户报的就是这一条）**：打开站内搜索页（`github.com/search?q=三国杀&type=repositories`）页面是白的，但内容其实已经加载出来；刷新几次就正常。

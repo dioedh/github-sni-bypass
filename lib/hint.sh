@@ -611,7 +611,7 @@ hint_build() {
       "$HINT_ACK_FILE" > "$HINT_ACK_FILE.$$" 2>/dev/null \
       && mv -f "$HINT_ACK_FILE.$$" "$HINT_ACK_FILE" 2>/dev/null
   fi
-  # 被 kill -9 中断的那一轮会把 .hb.<pid> 留在原地，久了堆一堆垃圾目录。
+  # 被 kill -9 中断的那一轮会把 .hb.<pid> 工作目录留在原地，久了堆垃圾目录。
   # 只清一天前的（不碰本次自己的和正在跑的），成本一次 find。
   find "${STATE_DIR:-/data/adb/github-sni-bypass}" -maxdepth 1 -name '.hb.*' -type d -mmin +1440 -exec rm -rf {} + 2>/dev/null
   rm -rf "$_hb_dir" 2>/dev/null
@@ -1227,8 +1227,6 @@ hint_mirror_direct_patch() {
 # 这 20 个域会整块缺席，头像/图片只能回落直连空壳。按 6 路并发把等待压在 2s 量级，
 # 不让「秒级首份池」退化成串行等 20 次探测。
 hint_mirror_fill() {
-  _hmf_f=${STATE_DIR:-/data/adb/github-sni-bypass}/.hmf.$$
-  : > "$_hmf_f" 2>/dev/null
   _hmf_n=0
   _hmf_lastst=""
   _hmf_lastip=""
@@ -1244,13 +1242,11 @@ hint_mirror_fill() {
     fi
     [ -n "$_hmf_lastip" ] || continue
     ( hint_mirror_probe "$_hmf_x" >/dev/null 2>&1 \
-        && printf '%s mirror:%s@%s\n' "$_hmf_x" "$_hmf_st" "$_hmf_lastip" >> "$_hmf_f" ) &
+        && printf '%s mirror:%s@%s\n' "$_hmf_x" "$_hmf_st" "$_hmf_lastip" ) &
     _hmf_n=$((_hmf_n + 1))
     [ $((_hmf_n % 6)) -eq 0 ] && wait
   done
   wait
-  cat "$_hmf_f" 2>/dev/null
-  rm -f "$_hmf_f" 2>/dev/null
 }
 
 

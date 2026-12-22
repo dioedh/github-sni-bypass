@@ -65,13 +65,17 @@ ARGS_BASE=${ARGS_BASE:-"-E -i 127.0.0.1"}
 ARGS=${ARGS:-"$ARGS_BASE -p $CIPORT -c ${ST_CIADPI_MAXCONN:-72} ${ST_CIADPI_EXTRA:--r 1+s:4 -o 1+s:1}"}
 
 # 握手参数自适应。ciadpi 自带 -A：检测到 reset / redirect / ssl_err 时就地换分片
-# 参数（-s / -f / -o 之类轮着试），-u 把试出来的参数按 IP 缓存住，避免每次都重试。
+# 参数（-s / -f / -o 之类轮着试）。
+# 四个值的唯一真源是 config.conf 的 ST_ARG_AUTO_*；这里不再各留一份默认值。
+# 旧写法兜底 -T 5 / -u 604800，与配置里的 1 / 3600 打架，同一件事两种口径，
+# 排查时看到注释写「跨重启保留」而配置只给 1 小时，会直接判错方向。
 if [ "${ST_ARG_AUTO:-0}" = "1" ]; then
-  # -y 把每条 IP 试出来的分片参数落到文件里。
+  # 两点别混：-y 落盘的文件才是跨重启保留的那份；-u 只管内存里那条记录活多久。
   # 根因（v5.9.6）：不给 -y 时这份缓存只在内存里，ciadpi 每次启动都是空的，
   # 开机后头两枪就必然撞在「这条 IP 还没试过参数、静默丢包等超时」上（实测 6.4s 后 502）。
-  # /data/local/tmp 跨重启保留，等于让参数缓存和我们自己的资源缓存一样活过重启。
-  ARGS="$ARGS -A ${ST_ARG_AUTO_SPEC:-t,r,s,n} -L ${ST_ARG_AUTO_MODE:-2} -T ${ST_ARG_AUTO_T:-5} -u ${ST_ARG_AUTO_CACHE:-604800} -y ${STATE_DIR:-/data/adb/github-sni-bypass}/ciadpi.params"
+  # 四个值直接取 config.conf，缺项就在这里拼出残缺参数、ciadpi 启动失败、service.sh 报 ERROR——
+  # 让缺配置当场断在它该断的地方，不在旁边留一个「缺了也能跑」的口子。
+  ARGS="$ARGS -A $ST_ARG_AUTO_SPEC -L $ST_ARG_AUTO_MODE -T $ST_ARG_AUTO_T -u $ST_ARG_AUTO_CACHE -y ${STATE_DIR:-/data/adb/github-sni-bypass}/ciadpi.params"
 fi
 
 # ---- 系统证书库：选主之前先装配 ----

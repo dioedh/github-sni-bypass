@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# 模块「操作」按钮 = 唯一入口：拉起本机 httpd，然后直接用浏览器打开页面
+# 模块「操作」按钮 = 唯一入口：把当前状态打印出来，不开页面、不起服务
 # 绝对化：用相对路径启动（cd 到模块目录后 sh ./service.sh）时 "${0%/*}" 是 "."，
 # 会让「按模块路径找进程」这类判断全部失效——实测哨兵被数成 0 个、重复实例清不掉。
 [ -n "$MODDIR" ] || MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
@@ -9,64 +9,10 @@ REPO_URL="https://github.com/dioedh/github-sni-bypass"
 [ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 # lib/proc.sh：判活/取命令行的唯一实现（proc_alive / proc_args）。
 [ -f "$MODDIR/lib/proc.sh" ] && . "$MODDIR/lib/proc.sh"
-# 点「操作」= 入口：起本机 httpd 托管 page/，再用浏览器打开。没有别的 UI 入口。
-# 只监听 127.0.0.1，CGI 只认白名单 op；页面关掉后心跳断，10 分钟内自毁，不留常驻进程。
-# httpd 与 TTL 监视器必须**脱离启动它的 shell**，否则管理器点完「操作」、
-# 或 adb 那条 shell 退出时，子进程随进程组一起被回收，浏览器打开就是“无法连接 127.0.0.1:8765”。
-# 实测：裸 `&` 起的 httpd 在 shell 退出后 ps 里消失；nohup + setsid 起的 PPID=1，存活且首页 200。
-page_detach() {
-  if [ -x "$BB" ] && "$BB" --list 2>/dev/null | grep -qx setsid; then
-    nohup "$BB" setsid "$@" </dev/null >/dev/null 2>&1 &
-  else
-    nohup "$@" </dev/null >/dev/null 2>&1 &
-  fi
-}
-page_open() {
-  PORT=${ST_PAGE_PORT:-8765}
-  P="$MODDIR/page"
-  URL="http://127.0.0.1:$PORT/"
-  if [ ! -f "$P/index.html" ]; then echo "页面缺失：$P/index.html"; return 1; fi
-  # CGI 必须有执行位：busybox httpd 只把可执行文件当 CGI 跑，权限一丢就是 404，
-  # 表现成「页面能开、但数据全刷不出来」。安装器默认 0644，这里每次开页面自愈。
-  chmod 755 "$P"/cgi-bin/*.cgi 2>/dev/null
-  BB=/data/adb/magisk/busybox; [ -x "$BB" ] || BB=busybox
-  echo "启动页面服务…"
-  pkill -f "httpd -p 127.0.0.1:$PORT" 2>/dev/null
-  pkill -f ghsni-page-ttl 2>/dev/null
-  page_detach "$BB" httpd -p "127.0.0.1:$PORT" -h "$P"
-  date +%s > /data/adb/github-sni-bypass/page-hb 2>/dev/null
-  # 端口就绪直接探，最多 1.2 秒；旧版解析 ps -A 找 PPID 再循环 20 轮，点一下能等好几秒。
-  _i=0
-  while [ "$_i" -lt 12 ]; do
-    curl -s -o /dev/null -m 0.3 "$URL" 2>/dev/null && break
-    _i=$((_i+1))
-  done
-  if [ "$_i" -ge 12 ]; then
-    echo "页面服务起不来（端口 $PORT 被占用？）可用 ST_PAGE_PORT=8766 换端口"
-    return 1
-  fi
-  # 心跳看门狗：页面关掉后 10 分钟自毁，不留常驻进程
-  page_detach "$BB" sh -c 'HB=/data/adb/github-sni-bypass/page-hb
-n=0
-while [ "$n" -lt 5400 ]; do
-  sleep 60
-  n=$((n+60))
-  hb=$(cat "$HB" 2>/dev/null || echo 0)
-  age=$(( $(date +%s) - hb ))
-  [ "$age" -gt 600 ] && break
-done
-pkill -f "httpd -p 127.0.0.1:${PORT:-8765}" 2>/dev/null' ghsni-page-ttl
-  # 自检/自动化：GHSNI_NO_BROWSER=1 只起服务不开浏览器
-  if [ "${GHSNI_NO_BROWSER:-0}" = "1" ]; then
-    echo "页面已就绪（未开浏览器）：$URL"
-    return 0
-  fi
-  # 关键：开浏览器交给完全脱离本终端的进程，脚本立刻返回。
-  # 原来在本进程里 am start，浏览器被管理器的终端压在后面，要等终端退出才露头。
-  page_detach "$BB" sh -c "sleep 0.2; am start -a android.intent.action.VIEW -d '$URL' >/dev/null 2>&1"
-  echo "已打开页面：$URL"
-  return 0
-}
+
+# 「操作」按钮 = 纯函数入口：只把当前状态回显到管理器终端。
+# 不起 httpd、不开浏览器、不留任何常驻进程（规范 13.0）。
+# 要改分流模式：sh action.sh fb on|off|purge
 
 case "$1" in
   fb|fallback|mode)
@@ -89,11 +35,8 @@ case "$1" in
     echo "已清空：探测缓存（代理与 iptables 规则不受影响）"
     exit 0 ;;
 esac
-# 点「操作」直接打开页面；要看纯文本状态用 sh action.sh status（脚本内部诊断用，不是 UI 入口）
-case "${1:-}" in
-  status|text) ;;
-  *) page_open; exit 0 ;;
-esac
+
+# 无参数或任意参数都走状态回显：这是「操作」按钮唯一的输出形态
 
 CIPORT=${CIPORT:-1081}
 

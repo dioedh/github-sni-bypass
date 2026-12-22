@@ -256,7 +256,7 @@ ca_install_all() {
   install_ca /apex/com.android.conscrypt/cacerts
   install_ca /system/etc/security/cacerts
 
-  # 落一个指纹，供 verify.sh / uninstall.sh / run.cgi 核「装的到底是哪张」
+  # 落一个指纹，供 verify.sh / uninstall.sh / action.sh 核「装的到底是哪张」
   printf '%s\n' "$HASH" > "$CA_DIR/hash" 2>/dev/null
   return 0
 }

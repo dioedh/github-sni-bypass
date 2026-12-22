@@ -179,8 +179,13 @@ if ($svcTxt -notmatch 'ciadpi2' -and $svcTxt -notmatch 'ARGS2') {
     Add-Result 'FAIL' 'service.sh 仍带第二通道实例残留'
 }
 
-# 7) 域名分组变量必须空格分隔，且与受管清单单一真源对齐
-$gKeys = @('DOM_CORE','DOM_ASSET','DOM_STATIC')
+# 7) 域名分组变量必须空格分隔，且必须是受管清单的子集
+# 现在只有一组：DOM_CORE = 控制面 13 域，哨兵判「致命 streak 只计控制面域」靠它。
+# 旧的 DOM_ASSET / DOM_STATIC 两组唯一用途是已删除的面板分组展示（config 原注释自述
+# 「只供面板分组展示与验收区分，不参与路由」），随面板一并删除，判据同步收成一组。
+# 只验子集的理由：资源域本来就不属于控制面组，反向要求「受管清单每域都进组」
+# 会让 36 域里 23 个资源域永远报缺漏，等于把一条正常状态判成 FAIL。
+$gKeys = @('DOM_CORE')
 $gVal  = @{}
 foreach ($gk in $gKeys) {
     $gkPat = '(?m)^' + $gk + '="([^"]*)"'
@@ -190,10 +195,10 @@ $commaBad = @()
 foreach ($gk in $gKeys) {
     if ($gVal.ContainsKey($gk) -and $gVal[$gk] -match ',') { $commaBad += $gk }
 }
-if ($commaBad.Count -eq 0 -and $gVal.Count -eq 3) {
+if ($commaBad.Count -eq 0 -and $gVal.Count -eq $gKeys.Count) {
     Add-Result 'OK' '域名分组全部空格分隔（for 循环按域切分）'
 } else {
-    Add-Result 'FAIL' ('域名分组含逗号，会把多个域粘成一个 token: ' + ($commaBad -join ','))
+    Add-Result 'FAIL' ('域名分组缺失或含逗号，会把多个域粘成一个 token: ' + ($commaBad -join ','))
 }
 $gAll = @()
 foreach ($gk in $gKeys) {
@@ -201,12 +206,11 @@ foreach ($gk in $gKeys) {
 }
 $gpSet = @()
 if ($cfgTxt -cmatch '(?m)^GHRP_DOMAINS="([^"]*)"') { $gpSet = @($Matches[1] -split ',' | Where-Object { $_ }) }
-$orphan  = @($gAll | Where-Object { $gpSet -notcontains $_ })
-$missing = @($gpSet | Where-Object { $gAll -notcontains $_ })
-if ($gAll.Count -gt 0 -and $orphan.Count -eq 0 -and $missing.Count -eq 0) {
-    Add-Result 'OK' ("域名分组与受管域名清单对齐（$($gAll.Count) 域）")
+$orphan = @($gAll | Where-Object { $gpSet -notcontains $_ })
+if ($gAll.Count -gt 0 -and $orphan.Count -eq 0) {
+    Add-Result 'OK' ("域名分组是受管域名清单的子集（$($gAll.Count) 域）")
 } else {
-    Add-Result 'FAIL' ("分组与受管清单不一致 多余[$($orphan -join ',')] 缺漏[$($missing -join ',')]")
+    Add-Result 'FAIL' ("分组里有受管清单外的域: [$($orphan -join ',')]")
 }
 
 # 8) 探针必须保留 CA 校验：全链路不得出现 -k / --insecure。
@@ -1135,12 +1139,15 @@ if ($ok31one -and $ok31gone -and $ok31disk -and $ok31rank) {
 #     反过来只加域不补候选末位更糟：纳管域会从「慢但通」变「全失败」（::153 族对资源域 5s 全超时，
 #     真活位在 8002::133 / 8003::133）。所以两件事必须同一条判据守着。
 #     v5.4.0 把条数从写死 18 改成「与域名分组并集一致、且不少于 18」，避免每次扩域都要改数字。
+#     v6.0.0：域名分组只剩 DOM_CORE（控制面 13 域，asset/static 随面板一并删除），分组不再是
+#     「全量域的另一种写法」，等式「受管域数 == 分组域数」已失去意义；这里只守住下限 18，
+#     受管清单与 Go 侧、预热清单的一致性由下面几条判据各自把关。
 $c32 = [IO.File]::ReadAllText((Join-Path $Root 'config.conf'), [Text.Encoding]::UTF8)
 $cd32 = @($c32 -split "`n" | Where-Object { $_ -match '^GHRP_DOMAINS=' })
 $n32cfg = if ($cd32.Count -gt 0) {
     (@(($cd32[0] -replace '^GHRP_DOMAINS=', '').Split(',') | Where-Object { $_.Trim() -ne '' })).Count
 } else { 0 }
-$ok32cfg = ($n32cfg -ge 18) -and ($n32cfg -eq $gAll.Count)
+$ok32cfg = ($n32cfg -ge 18)
 $ok32n = $g31 -match 'flag\.String\("domains"' -and $g31.Contains('managedDomains := splitList(*domains)') -and
     -not ($g31 -match 'var managedDomains = \[\]string\{')
 # 纯动态（v5.7.3 起按语义族）：候选不再由写死族生成。覆盖性由 metaFamily 保证——
@@ -1387,4 +1394,33 @@ if ($b39.Count -gt 0) {
     Add-Result 'FAIL' ('空壳判据不同口径：' + ($b39 -join '；'))
 } else {
     Add-Result 'OK' '空壳判据两条线同口径：扫描线读正文判 200+OK，请求期换边；归档探针走真实 tar.gz 路径并校验字节'
+}
+
+# 40) 握手自适应配置单一真源（v6.0.0）
+#     旧写法 service.sh 自己留了一份兜底默认（-T 5 / -u 604800），与 config.conf 的 1 / 3600
+#     打架，同一件事两种口径；更糟的是缺配置时会悄悄降级成一套残缺参数继续跑，
+#     把「配置漏了」伪装成「行为有点怪」，查不到头上。
+#     判据两条：① config.conf 四项都在且值非空；② service.sh 不许再给它们留兜底默认。
+#     判据里点名的四个键是 service.sh 组装 ARGS 直接引用的，改引用清单要同步这里。
+$cfg40 = Join-Path $Root 'config.conf'
+$svc40 = Join-Path $Root 'service.sh'
+$b40 = @()
+if (-not (Test-Path -LiteralPath $cfg40)) {
+    $b40 += '缺 config.conf'
+} else {
+    $t40 = [IO.File]::ReadAllText($cfg40, [Text.Encoding]::UTF8)
+    foreach ($k40 in @('ST_ARG_AUTO_SPEC','ST_ARG_AUTO_MODE','ST_ARG_AUTO_T','ST_ARG_AUTO_CACHE')) {
+        if ($t40 -notmatch ('(?m)^' + $k40 + '="?[^"\r\n]')) { $b40 += ("config.conf 缺 $k40 或值为空") }
+    }
+}
+if (-not (Test-Path -LiteralPath $svc40)) {
+    $b40 += '缺 service.sh'
+} else {
+    $s40 = [IO.File]::ReadAllText($svc40, [Text.Encoding]::UTF8)
+    if ($s40 -match '\$\{ST_ARG_AUTO_[A-Z]+:-') { $b40 += 'service.sh 又给 ST_ARG_AUTO_* 留了兜底默认（真源只许在 config.conf）' }
+}
+if ($b40.Count -gt 0) {
+    Add-Result 'FAIL' ('握手自适应配置口径不对：' + ($b40 -join '；'))
+} else {
+    Add-Result 'OK' '握手自适应四项只在 config.conf 定义一次，service.sh 直接引用'
 }

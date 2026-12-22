@@ -1822,7 +1822,6 @@ if (-not (Test-Path -LiteralPath $mainGo)) {
     } else {
         $cft = [IO.File]::ReadAllText($cf, [Text.Encoding]::UTF8)
         if ($cft -notmatch 'GHRP_DOMAINS="[^"]*opengraph\.githubassets\.com') { $leaseBad += 'GHRP_DOMAINS 缺 opengraph.githubassets.com（每个页面都请求它，缺了必然拖慢首屏）' }
-        if ($cft -notmatch 'DOM_STATIC="[^"]*opengraph\.githubassets\.com') { $leaseBad += 'DOM_STATIC 缺 opengraph.githubassets.com（分组与清单不一致）' }
     }
     if ($leaseBad.Count -gt 0) {
         Add-Result 'FAIL' ('选路口径回退了：' + ($leaseBad -join '；'))

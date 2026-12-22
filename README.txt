@@ -51,11 +51,11 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass.zip"
 
 ## 操作入口
 
-点模块的「操作」按钮：起本机回环页面服务（127.0.0.1，CGI 只认白名单操作），页面关掉后心跳断、限时自毁，不留常驻进程。
+点模块的「操作」按钮：直接打印当前状态（进程、443 监听、规则条数、网段、证书、最近日志）。模块没有网页界面，也不起任何页面服务。
 
 ```sh
-# 纯文本状态（诊断用，不开页面）
-adb shell su -c "sh /data/adb/modules/github-sni-bypass/action.sh status"
+# 同样的状态，命令行版
+adb shell su -c "sh /data/adb/modules/github-sni-bypass/action.sh"
 ```
 
 ## 配置
