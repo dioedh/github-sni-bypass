@@ -13,7 +13,7 @@
 LOG=/data/adb/github-sni-bypass/log
 PIDF=/data/adb/github-sni-bypass/st.pid
 CIPORT=1081
-[ -f /data/adb/modules/github-sni-bypass/config.conf ] && . /data/adb/modules/github-sni-bypass/config.conf && CIPORT=${CIPORT:-1081}
+[ -f /data/adb/modules/github-sni-bypass/conf/config.conf ] && . /data/adb/modules/github-sni-bypass/conf/config.conf && CIPORT=${CIPORT:-1081}
 
 # v3.3.1：clean.sh 必须在模块目录被删后仍能跑，所以不 source 共享库，这里是唯一一份内联容量守卫
 log() {
@@ -43,7 +43,7 @@ CLEAN_ARGS_MAX=16384
 cargs() { head -c "$CLEAN_ARGS_MAX" "/proc/$1/cmdline" 2>/dev/null | tr '\0' ' '; }
 for p in $(pgrep -f "sentinel" 2>/dev/null); do
   case "$(cargs "$p")" in
-    *"/data/adb/modules/github-sni-bypass/sentinel.sh"*) ;;
+    *"/data/adb/modules/github-sni-bypass/lib/sentinel.sh"*) ;;
     *)
       _cwd=$(readlink "/proc/$p/cwd" 2>/dev/null)
       case "$_cwd" in

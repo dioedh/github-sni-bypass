@@ -16,7 +16,7 @@ if [ -z "$MODDIR" ]; then
 fi
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
 
-[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
 
 # 状态层（最底层）：运行期状态唯一目录 + 死垃圾回收。
 # 状态目录的建目录与 0711 权限只在这里做一次，后面任何脚本读状态之前它一定已就位。
@@ -24,7 +24,7 @@ fi
 
 # 探测层与规则层都只定义函数、不执行动作，先载入不会产生副作用
 [ -f "$MODDIR/lib/ratelimit.sh" ] && . "$MODDIR/lib/ratelimit.sh"
-[ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
+[ -f "$MODDIR/lib/probe.sh" ] && . "$MODDIR/lib/probe.sh"
 [ -f "$MODDIR/lib/cover.sh" ] && . "$MODDIR/lib/cover.sh"
 [ -f "$MODDIR/lib/hint.sh" ] && . "$MODDIR/lib/hint.sh"
 [ -f "$MODDIR/lib/ghrp.sh" ] && . "$MODDIR/lib/ghrp.sh"

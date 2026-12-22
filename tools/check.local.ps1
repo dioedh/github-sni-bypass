@@ -30,7 +30,7 @@ foreach ($pair in @(
 
 # 2) 退役旧逻辑零残留：直连选路 / 双路竞速 / 第二通道 / 历史留案池已整条拆除。
 #    config 里不得再出现退役键定义；.sh 去注释代码行不得再调用退役函数或读退役变量。
-$cfgTxt = [IO.File]::ReadAllText((Join-Path $Root 'config.conf'), [Text.Encoding]::UTF8)
+$cfgTxt = [IO.File]::ReadAllText((Join-Path $Root 'conf/config.conf'), [Text.Encoding]::UTF8)
 $retiredCfgKeys = @(
     'RS_SKIP', 'GH_FALLBACK', 'GH_AVOID', 'RS_EDGE_FASTLY',
     'RS_V6', 'RS_V6_TO', 'ST_DIRECT_FIRST', 'ST_DIRECT_CACHE', 'ST_DIRECT_MAX',
@@ -149,7 +149,7 @@ if ($cfgTxt -cmatch 'GH_TRUST\s*="[^"]+"') {
 }
 
 # 6) 纯反代落地：resolve.sh 只把受管域指到 127.0.0.1；动态 /32 输入来自 hint-all + seed。
-$resTxt = [IO.File]::ReadAllText((Join-Path $Root 'resolve.sh'), [Text.Encoding]::UTF8)
+$resTxt = [IO.File]::ReadAllText((Join-Path $Root 'lib/resolve.sh'), [Text.Encoding]::UTF8)
 if ($resTxt -cmatch 'rs_ghrp_emit\(\)' -and $resTxt -match '127\.0\.0\.1') {
     Add-Result 'OK' 'resolve.sh 落地为纯反代（受管域指 127.0.0.1）'
 } else {
@@ -157,7 +157,7 @@ if ($resTxt -cmatch 'rs_ghrp_emit\(\)' -and $resTxt -match '127\.0\.0\.1') {
 }
 # 落地层不写真实直连地址：代码行不得出现把候选 v4/v6 直接 echo 进 hosts 的旧分支。
 $resLandReal = @()
-foreach ($line in (Get-Content -LiteralPath (Join-Path $Root 'resolve.sh') -Encoding UTF8)) {
+foreach ($line in (Get-Content -LiteralPath (Join-Path $Root 'lib/resolve.sh') -Encoding UTF8)) {
     $code = $line -replace '^\s*#.*$', '' -replace '\s+#.*$', ''
     if ($code -match 'echo\s+"?\$_(rs|pick|pip|ip)') { $resLandReal += $line.Trim() }
 }
@@ -166,7 +166,7 @@ if ($resLandReal.Count -eq 0) {
 } else {
     Add-Result 'FAIL' ('落地层仍回写真实 IP: ' + ($resLandReal -join '；'))
 }
-$hcTxt = [IO.File]::ReadAllText((Join-Path $Root 'hosts-conf.sh'), [Text.Encoding]::UTF8)
+$hcTxt = [IO.File]::ReadAllText((Join-Path $Root 'lib/hosts-conf.sh'), [Text.Encoding]::UTF8)
 if ($hcTxt -match 'hint-all' -and $hcTxt -match '\bseed\b') {
     Add-Result 'OK' 'dyn_wanted 输入来自 hint-all 与 seed（反代上游候选）'
 } else {
@@ -236,7 +236,7 @@ if (Test-Path -LiteralPath $pu) {
 foreach ($pair in @(
     @{ File = 'lib/env.sh'; Sym = 'purity.sh' },
     @{ File = 'lib/hint.sh'; Sym = 'ip_pure' },
-    @{ File = 'sentinel.sh'; Sym = 'purity_reconcile' }
+    @{ File = 'lib/sentinel.sh'; Sym = 'purity_reconcile' }
 )) {
     $p = Join-Path $Root $pair.File
     if (-not (Test-Path -LiteralPath $p)) {
@@ -375,7 +375,7 @@ $learnFiles = @(
     (Get-ChildItem -LiteralPath $Root -Filter *.sh -File -ErrorAction SilentlyContinue),
     (Get-ChildItem -LiteralPath (Join-Path $Root 'lib') -Filter *.sh -File -ErrorAction SilentlyContinue),
     (Get-ChildItem -LiteralPath (Join-Path $Root 'src/ghrp') -Filter *.go -File -ErrorAction SilentlyContinue),
-    (Get-Item -LiteralPath (Join-Path $Root 'config.conf') -ErrorAction SilentlyContinue)
+    (Get-Item -LiteralPath (Join-Path $Root 'conf/config.conf') -ErrorAction SilentlyContinue)
 ) | Where-Object { $_ }
 $learnHit = @()
 foreach ($f in $learnFiles) {
@@ -393,7 +393,7 @@ if ($learnHit.Count -eq 0) {
 #     不得作为补写目标。反向探针：service.sh 里再出现 ff_trust() 本地定义 = 两处定义漂移。
 $ffPath = Join-Path $Root 'lib/fftrust.sh'
 $svPath = Join-Path $Root 'service.sh'
-$sePath = Join-Path $Root 'sentinel.sh'
+$sePath = Join-Path $Root 'lib/sentinel.sh'
 $ffTxt = if (Test-Path -LiteralPath $ffPath) { [IO.File]::ReadAllText($ffPath, [Text.Encoding]::UTF8) } else { '' }
 $svTxt = if (Test-Path -LiteralPath $svPath) { [IO.File]::ReadAllText($svPath, [Text.Encoding]::UTF8) } else { '' }
 $seTxt = if (Test-Path -LiteralPath $sePath) { [IO.File]::ReadAllText($sePath, [Text.Encoding]::UTF8) } else { '' }
@@ -495,7 +495,7 @@ if ($caTxt -match '(?m)^\s*rm -rf\s+"?\$STORE"?\s*$') { $healMissing += 'cacert.
 if ($caTxt -notmatch 'sync_store') { $healMissing += 'cacert.sh 缺 sync_store（就地同步，永不换 inode）' }
 $svcX = [IO.File]::ReadAllText((Join-Path $Root 'service.sh'), [Text.Encoding]::UTF8)
 if ($svcX -match 'ca_heal_ns') { $healMissing += 'service.sh 仍在调 ca_heal_ns（运行期补挂，禁止）' }
-$seX = [IO.File]::ReadAllText((Join-Path $Root 'sentinel.sh'), [Text.Encoding]::UTF8)
+$seX = [IO.File]::ReadAllText((Join-Path $Root 'lib/sentinel.sh'), [Text.Encoding]::UTF8)
 if ($seX -match 'ca_heal_ns') { $healMissing += 'sentinel.sh 仍在调 ca_heal_ns（周期补挂，禁止）' }
 $envX = [IO.File]::ReadAllText((Join-Path $Root 'lib\env.sh'), [Text.Encoding]::UTF8)
 if ($envX -notmatch 'lib/cacert\.sh') { $healMissing += 'lib/env.sh 未载入 cacert.sh' }
@@ -751,7 +751,7 @@ if (-not (Test-Path -LiteralPath $vfPath)) {
 #     两条自愈路径抢动作。启停唯一实现在 lib/ghrp.sh，service.sh 与哨兵共用。
 $ghrpLibPath16 = Join-Path $Root 'lib/ghrp.sh'
 $hintPath16 = Join-Path $Root 'lib/hint.sh'
-$senPath16 = Join-Path $Root 'sentinel.sh'
+$senPath16 = Join-Path $Root 'lib/sentinel.sh'
 $svcPath16 = Join-Path $Root 'service.sh'
 
 if ((Test-Path -LiteralPath $ghrpLibPath16) -and (Test-Path -LiteralPath $svcPath16)) {
@@ -1007,7 +1007,7 @@ if ($s25 -match '-edgefail\s+"?\$_gp_edge' -and $s25 -match '_gp_edge=/data/loca
     Add-Result 'FAIL' 'ghrp_start 没有传 -edgefail，或路径踩了 state.sh 的 ghsni-* 迁移通配（会被搬走）'
 }
 $u25 = [IO.File]::ReadAllText((Join-Path $Root 'uninstall.sh'), [Text.Encoding]::UTF8)
-$c25 = [IO.File]::ReadAllText((Join-Path $Root 'clean.sh'), [Text.Encoding]::UTF8)
+$c25 = [IO.File]::ReadAllText((Join-Path $Root 'lib/clean.sh'), [Text.Encoding]::UTF8)
 # 清理粒度跟着布局走：整根删掉，天然覆盖 edgefail/scan/hint/meta/http/ciadpi.params 全部
 if ($u25 -match 'rm -rf [^\r\n]*/data/local/tmp/ghsni(\s|$)' -and $c25 -match 'rm -rf [^\r\n]*/data/local/tmp/ghsni(\s|$)') {
     Add-Result 'OK' '卸载与清理都会带走整个缓存根（不留任何落盘死文件）'
@@ -1091,7 +1091,7 @@ $ok30accept = $g30.Contains('go p.acceptLoop(ln6, ch, *pass)')
 # SOCKS5 只做 IPv4（ATYP=1），v6 目标发进去必被拒：dialTarget 必须让 v6 直连，
 # 否则非 directHost 的资源域里 v6 候选整族白试。
 $ok30dial = $g30.Contains('net.ParseIP(ip).To4() == nil')
-$r30 = [IO.File]::ReadAllText((Join-Path $Root 'resolve.sh'), [Text.Encoding]::UTF8)
+$r30 = [IO.File]::ReadAllText((Join-Path $Root 'lib/resolve.sh'), [Text.Encoding]::UTF8)
 $ok30emit = $r30.Contains('echo "::1 $_d"')
 # 就绪判据直接读 /proc/net/tcp 与 tcp6 回环 443（state 0A），不走 netstat 列解析；
 # 两条套接字表都必须在位，且不许长回 netstat tcp6 解析那条旧实现。
@@ -1135,7 +1135,7 @@ if ($ok31one -and $ok31gone -and $ok31disk -and $ok31rank) {
 #     反过来只加域不补候选末位更糟：纳管域会从「慢但通」变「全失败」（::153 族对资源域 5s 全超时，
 #     真活位在 8002::133 / 8003::133）。所以两件事必须同一条判据守着。
 #     v5.4.0 把条数从写死 18 改成「与域名分组并集一致、且不少于 18」，避免每次扩域都要改数字。
-$c32 = [IO.File]::ReadAllText((Join-Path $Root 'config.conf'), [Text.Encoding]::UTF8)
+$c32 = [IO.File]::ReadAllText((Join-Path $Root 'conf/config.conf'), [Text.Encoding]::UTF8)
 $cd32 = @($c32 -split "`n" | Where-Object { $_ -match '^GHRP_DOMAINS=' })
 $n32cfg = if ($cd32.Count -gt 0) {
     (@(($cd32[0] -replace '^GHRP_DOMAINS=', '').Split(',') | Where-Object { $_.Trim() -ne '' })).Count
@@ -1206,12 +1206,17 @@ $ok33lib = $lib33.Contains('PROC_ARGS_MAX') -and $lib33.Contains('PROC_ARGS_TO')
     $lib33.Contains('exec 3<"$_pa_f"')
 $svc33 = [IO.File]::ReadAllText((Join-Path $Root 'service.sh'), [Text.Encoding]::UTF8)
 $ok33svc = $svc33.Contains('proc_args "$_pp"') -and $svc33.Contains('proc_sh_like "$_pp"')
-$act33 = [IO.File]::ReadAllText((Join-Path $Root 'action.sh'), [Text.Encoding]::UTF8)
-$ok33act = $act33.Contains('proc_args "$p"') -and $act33.Contains('proc_alive "$p"') -and
-    $act33.Contains('lib/proc.sh')
-$cl33 = [IO.File]::ReadAllText((Join-Path $Root 'clean.sh'), [Text.Encoding]::UTF8)
+# action.sh（面具「操作」入口）已按用户要求整体移除：文件不在即无此项，不再要求它存在。
+$actPath33 = Join-Path $Root 'action.sh'
+$ok33act = $true
+if (Test-Path -LiteralPath $actPath33) {
+    $act33 = [IO.File]::ReadAllText($actPath33, [Text.Encoding]::UTF8)
+    $ok33act = $act33.Contains('proc_args "$p"') -and $act33.Contains('proc_alive "$p"') -and
+        $act33.Contains('lib/proc.sh')
+}
+$cl33 = [IO.File]::ReadAllText((Join-Path $Root 'lib/clean.sh'), [Text.Encoding]::UTF8)
 $ok33cl = $cl33.Contains('CLEAN_ARGS_MAX') -and $cl33.Contains('head -c "$CLEAN_ARGS_MAX"')
-$fb33 = [IO.File]::ReadAllText((Join-Path $Root 'fallback.sh'), [Text.Encoding]::UTF8)
+$fb33 = [IO.File]::ReadAllText((Join-Path $Root 'lib/fallback.sh'), [Text.Encoding]::UTF8)
 $ok33fb = $fb33.Contains('proc_alive "$_lp"')
 if ($bad33.Count -eq 0 -and $ok33lib -and $ok33svc -and $ok33act -and $ok33cl -and $ok33fb) {
     Add-Result 'OK' "cmdline 读取已全部走有界封装（proc_args/proc_alive，clean.sh 内联 cargs）：直接 tr < /proc 的写法 0 处"

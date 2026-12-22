@@ -17,7 +17,7 @@ RUN=/data/adb/github-sni-bypass/run
 mkdir -p "$RUN" 2>/dev/null
 date +%s > "$RUN/pfd.start" 2>/dev/null
 
-[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
 
 if [ ! -f "$MODDIR/lib/cacert.sh" ]; then
   echo "$(date '+%F %T') ERROR 缺少 lib/cacert.sh，系统库未装配" >> "$STATE/ghrp-ca.log"

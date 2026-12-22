@@ -4,7 +4,7 @@
 # 会让「按模块路径找进程」这类判断全部失效——实测哨兵被数成 0 个、重复实例清不掉。
 [ -n "$MODDIR" ] || MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
-[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
 [ -f "$MODDIR/lib/cover.sh" ] && . "$MODDIR/lib/cover.sh"
 # 停 ciadpi 的唯一实现（TERM → 等 3s → KILL）：-y 参数表只在正常退出时落盘。
 [ -f "$MODDIR/lib/proc.sh" ] && . "$MODDIR/lib/proc.sh"

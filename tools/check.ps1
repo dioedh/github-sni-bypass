@@ -1688,7 +1688,7 @@ if ($crossHits.Count -gt 0) {
 }
 
 # 29) 五项终极验收（唯一判据）：判据文件与平台介绍必须同时在位，缺一即 FAIL
-$goalFile = Join-Path $Root '验收.md'
+$goalFile = Join-Path $Root 'docs/验收.md'
 $goalAnchors = @('服务与规则就位', '受管多域连通', '并发与泄漏', '缓存时效', '网络双向切换')
 if (-not (Test-Path -LiteralPath $goalFile)) {
     Add-Result 'FAIL' '缺 验收.md：五项终极验收是本模块唯一判据，不能在源码里丢'
@@ -1701,7 +1701,7 @@ if (-not (Test-Path -LiteralPath $goalFile)) {
         Add-Result 'OK' '验收.md 五项齐全：规则就位 / 多域连通 / 并发泄漏 / 缓存时效 / 双向切换'
     }
 }
-foreach ($goalIntro in @('README.txt', 'README.md')) {
+foreach ($goalIntro in @('docs/README.txt', 'README.md')) {
     $goalIp = Join-Path $Root $goalIntro
     if (-not (Test-Path -LiteralPath $goalIp)) {
         Add-Result 'FAIL' "缺 $goalIntro：介绍里必须写明五项终极验收"
@@ -1816,7 +1816,7 @@ if (-not (Test-Path -LiteralPath $mainGo)) {
     $ixFam2 = $mg.IndexOf('for _, ip := range p.familyCandidates(host)')
     $ixHint = $mg.IndexOf('func (p *proxy) poolFor(')
     if ($ixFam2 -lt 0 -or $ixHint -lt 0 -or $ixFam2 -lt $ixHint) { $leaseBad += '同族候选没接在候选池 poolFor 里（或接到了拨号直连路径上）' }
-    $cf = Join-Path $Root 'config.conf'
+    $cf = Join-Path $Root 'conf/config.conf'
     if (-not (Test-Path -LiteralPath $cf)) {
         $leaseBad += '缺 config.conf'
     } else {
@@ -1902,7 +1902,7 @@ if (Test-Path -LiteralPath $mainGo) {
 #     所以口径是「直连 + 段表动态派生」，不是「交给镜像」，也不是「写死几个 IP」——
 #     写死的话地址一死整域报废，段表更新也不会自动换。
 #     判据同时锁四处，任一被改回去即 FAIL。
-$cf2 = Join-Path $Root 'config.conf'
+$cf2 = Join-Path $Root 'conf/config.conf'
 if (-not (Test-Path -LiteralPath $cf2)) {
     Add-Result 'FAIL' '缺 config.conf，无法核对归档域口径'
 } else {

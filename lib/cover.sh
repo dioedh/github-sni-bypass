@@ -69,7 +69,7 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   fi
   # 依赖 probe.sh 的锚点与 uid0 维护；没载入就按需载入（只定义函数，无副作用）
   if ! type redir_anchor >/dev/null 2>&1; then
-    [ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
+    [ -f "$MODDIR/lib/probe.sh" ] && . "$MODDIR/lib/probe.sh"
   fi
   type redir_anchor >/dev/null 2>&1 || return 1
 

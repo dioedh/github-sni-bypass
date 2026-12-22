@@ -24,7 +24,7 @@ log() { type pb_log_cap >/dev/null 2>&1 && pb_log_cap; echo "$(date '+%F %T') $*
 # ghrp 启停唯一实现在 lib/ghrp.sh（开机拉起与哨兵热重启共用同一份参数拼法），
 # 由 lib/env.sh 载入段 source；这里不再本地定义。
 
-[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
 [ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 CIPORT=${CIPORT:-1081}
 
@@ -136,7 +136,7 @@ if [ "${1:-}" = "--stop" ]; then
     proc_sh_like "$_pp" || continue
     _pcl=$(proc_args "$_pp") || continue
     case "$_pcl" in
-      *"$MODDIR/bin/ghrp"*|*"$MODDIR/bin/ciadpi"*|*"$MODDIR/sentinel.sh"*)
+      *"$MODDIR/bin/ghrp"*|*"$MODDIR/bin/ciadpi"*|*"$MODDIR/lib/sentinel.sh"*)
         kill -9 "$_pp" 2>/dev/null ;;
     esac
   done
@@ -226,13 +226,13 @@ done
 
 # ---- 分层耗时观测的起点（只读时间，不改变任何分支）----
 # probe.sh 只定义函数，先载入才能用 pb_now_ms / stg
-[ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
+[ -f "$MODDIR/lib/probe.sh" ] && . "$MODDIR/lib/probe.sh"
 _SVC_BOOT0=$(pb_now_ms 2>/dev/null || echo 0)
 _svc_now() { pb_now_ms 2>/dev/null || echo 0; }
 
 # v1.4.5：开机顺手清一次超长日志（哨兵 tick 里也会调）
-if [ -f "$MODDIR/hosts-conf.sh" ]; then
-  . "$MODDIR/hosts-conf.sh"
+if [ -f "$MODDIR/lib/hosts-conf.sh" ]; then
+  . "$MODDIR/lib/hosts-conf.sh"
   log_rotate
 fi
 
@@ -288,7 +288,7 @@ if [ -z "$(pidof ciadpi)" ]; then
   log "ERROR ciadpi 启动失败（端口 $CIPORT 可能被占用，或 bin/ciadpi 不可执行）"
   # v2.3.0：代理起不来时绝不能把重定向留着——443 全指到无人监听的端口会瞬间被拒，比不通更糟。
   # 摘干净死端口规则，待哨兵下一轮重建主路径（不回纯直连）。
-  [ -f "$MODDIR/fallback.sh" ] && sh "$MODDIR/fallback.sh" drop >/dev/null 2>&1
+  [ -f "$MODDIR/lib/fallback.sh" ] && sh "$MODDIR/lib/fallback.sh" drop >/dev/null 2>&1
   exit 1
 fi
 log "ciadpi started pid=$(cat "$PIDFILE" 2>/dev/null) args=$ARGS"
@@ -303,7 +303,7 @@ _t_gh=$(_svc_now)
 # 现在失败即摘掉 443 接管（与 ciadpi 起不来时同一口径），并让 service.sh 以非零退出。
 if ! ghrp_start; then
   log "ERROR 反代未起来：摘掉 443 接管，避免报文被重定向到无人监听的端口"
-  [ -f "$MODDIR/fallback.sh" ] && sh "$MODDIR/fallback.sh" drop >/dev/null 2>&1
+  [ -f "$MODDIR/lib/fallback.sh" ] && sh "$MODDIR/lib/fallback.sh" drop >/dev/null 2>&1
   exit 1
 fi
 [ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _t_gh )) "反代启动"
@@ -321,9 +321,9 @@ fi
 #      第 ① 步刚送出去的包会被覆盖规则改写成「ghrp 拨 127.0.0.1:443」——自环，整站 502。
 #      2026-12-21 定位的故障就是这条排除从 v4.3.4 起漏了、v5.7.1 接管 443 后放大成自环。
 # 这两件事都与 hosts 落地先后无关，故先挂 hosts 不会把出站绕回自己。
-if [ -f "$MODDIR/resolve.sh" ]; then
-  . "$MODDIR/resolve.sh"
-  ( sh "$MODDIR/resolve.sh" sync boot ) >> "$LOG" 2>&1 &
+if [ -f "$MODDIR/lib/resolve.sh" ]; then
+  . "$MODDIR/lib/resolve.sh"
+  ( sh "$MODDIR/lib/resolve.sh" sync boot ) >> "$LOG" 2>&1 &
 fi
 
 # 启动预热同样提到前面（v5.8.6）。ciadpi 的 -A 结果按 IP 缓存（-u 3600），冷启动是空的：
@@ -344,7 +344,7 @@ fi
 # v3.6.7：三族规则（nat 443 / QUIC / MSS）整体搬进 lib/cover.sh 的唯一实现对账，
 # 这里只负责「uid0 例外同步 → 交对对账」。原来的「先清光全部 443 规则再重建」
 # 也一起去掉了：对账只补缺、只删失效，启动期间不会出现 443 全裸的窗口。
-[ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
+[ -f "$MODDIR/lib/probe.sh" ] && . "$MODDIR/lib/probe.sh"
 _t_ru=$(_svc_now)
 ipt_uid0_sync \
   || log "WARN uid 0 例外规则同步失败（iptables 权限或表被锁定）"
@@ -364,16 +364,16 @@ fi
 # 解析落地复核：本机系统 DNS 对 github.com 返回被污染地址，靠 IP 规则救不了。
 # 主接管已在 ghrp 起来时并行跑（见上文「hosts 接管提到三族规则对账之前」），这里只复核一次：
 # 规则对账耗时期间若它掉线或没落地，就地补一轮；已落地则 rs_mounted 直接返回，零开销。
-if [ -f "$MODDIR/resolve.sh" ]; then
-  . "$MODDIR/resolve.sh"
+if [ -f "$MODDIR/lib/resolve.sh" ]; then
+  . "$MODDIR/lib/resolve.sh"
   if ! rs_mounted; then
-    ( sh "$MODDIR/resolve.sh" sync boot ) >> "$LOG" 2>&1 &
+    ( sh "$MODDIR/lib/resolve.sh" sync boot ) >> "$LOG" 2>&1 &
   fi
 fi
 
 # v1.4.3：补上不在 GH_COVER 的 GitHub IP（/32 动态规则）
-if [ -f "$MODDIR/hosts-conf.sh" ]; then
-  . "$MODDIR/hosts-conf.sh"
+if [ -f "$MODDIR/lib/hosts-conf.sh" ]; then
+  . "$MODDIR/lib/hosts-conf.sh"
   dyn_apply
   log "iptables: 动态 /32 规则 $(cat /data/adb/github-sni-bypass/dyn 2>/dev/null | wc -l) 条"
   # v3.4.4：清孤儿——旧格式（无 comment）遗留、状态文件里又不认识的 /32 443 规则。
@@ -436,22 +436,22 @@ fi
 # 原来只是 `sh sentinel.sh &`：重启脚本、热加载、手工 sh service.sh 叠加时，
 # 旧实例仍在跑，新实例又被拉起，实测同刻有两个（pid 2588 与 6671），
 # 表现为 pidfile 与实际不符、日志双写、两套判定并发改规则。
-# 只认 /data/adb/modules/github-sni-bypass/sentinel.sh 这一个路径，
+# 只认 /data/adb/modules/github-sni-bypass/lib/sentinel.sh 这一个路径，
 # 不动隔壁 agh-coexist 的同名脚本。
 if [ -z "$GHSNI_NO_SENTINEL" ]; then
-  _old=$(ps -A -o PID,ARGS 2>/dev/null | grep -F "$MODDIR/sentinel.sh" | grep -v grep | awk -v me="$$" '$1 != me {print $1}')
+  _old=$(ps -A -o PID,ARGS 2>/dev/null | grep -F "$MODDIR/lib/sentinel.sh" | grep -v grep | awk -v me="$$" '$1 != me {print $1}')
   if [ -n "$_old" ]; then
     for _p in $_old; do kill -9 "$_p" 2>/dev/null; done
     log "清理重复哨兵：$(echo $_old | tr '\n' ' ')"
     sleep 1
   fi
-  sh "$MODDIR/sentinel.sh" >> "$LOG" 2>&1 &
+  sh "$MODDIR/lib/sentinel.sh" >> "$LOG" 2>&1 &
   log "sentinel spawned"
 fi
 
 # 启动预热已在 hosts 接管处提前拉起（见上文「启动预热同样提到前面」），此处不再重复。
 # 网络预热（v5.9.6）：只跑一次、不常驻。先只读 wifi_on / mobile_data，
 # 本来就是开才重申一次 enable，网络一就绪立刻预热主页与资源。
-( sh "$MODDIR/netwarm.sh" >> "$LOG" 2>&1 & ) 2>/dev/null
+( sh "$MODDIR/lib/netwarm.sh" >> "$LOG" 2>&1 & ) 2>/dev/null
 [ "$STAGE_LOG" = "1" ] && stg boot $(( $(_svc_now) - _SVC_BOOT0 )) "启动全程（到 svc.end）"
 date +%s > "$RUNDIR/svc.end" 2>/dev/null

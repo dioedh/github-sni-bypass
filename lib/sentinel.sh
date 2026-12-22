@@ -9,15 +9,15 @@
 # 会让「按模块路径找进程」这类判断全部失效——实测哨兵被数成 0 个、重复实例清不掉。
 MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
-[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
 [ -f "$MODDIR/lib/env.sh" ] && . "$MODDIR/lib/env.sh"
 # v1.6.9：探测底层统一走 probe.sh（以前这里自带一份 curl 与 throttle / classify 判定）
-[ -f "$MODDIR/probe.sh" ] && . "$MODDIR/probe.sh"
+[ -f "$MODDIR/lib/probe.sh" ] && . "$MODDIR/lib/probe.sh"
 # v1.3.7：借用 hosts-conf.sh 里的探测状态读写（cache_ok / cooldown_until）
-[ -f "$MODDIR/hosts-conf.sh" ] && . "$MODDIR/hosts-conf.sh"
+[ -f "$MODDIR/lib/hosts-conf.sh" ] && . "$MODDIR/lib/hosts-conf.sh"
 # 落地判据的唯一实现（rs_count_emit / rs_mounted / rs_sync）在 resolve.sh，这里作为库载入，
 # 不在哨兵里另抄一套计数——抄一份就迟早和 resolve.sh 对不上。
-[ -f "$MODDIR/resolve.sh" ] && . "$MODDIR/resolve.sh"
+[ -f "$MODDIR/lib/resolve.sh" ] && . "$MODDIR/lib/resolve.sh"
 # 观测钩子：只记事实（开机第几秒、网络/进程/443/hosts/缓存、新增 502 与等待次数），
 
 # LOG 由 hosts-conf.sh 定义（v2.1.7 路径集中）
@@ -50,7 +50,7 @@ STPID=/data/adb/github-sni-bypass/st.pid
 # 比我新的（残留/重复）直接清掉。启动方向单一，没有抢占竞态。
 _me=$$
 _peer=""
-for _p in $(ps -A -o PID,ARGS 2>/dev/null | grep -F "$MODDIR/sentinel.sh" | grep -v grep | awk '{print $1}'); do
+for _p in $(ps -A -o PID,ARGS 2>/dev/null | grep -F "$MODDIR/lib/sentinel.sh" | grep -v grep | awk '{print $1}'); do
   [ "$_p" = "$_me" ] && continue
   if [ "$_p" -lt "$_me" ]; then
     _peer="$_p"
@@ -226,7 +226,7 @@ ghrp_health_guard() {
   [ "$now_hg" -lt "${HG_NEXT:-0}" ] 2>/dev/null && return 0
   HG_NEXT=$((now_hg + ${ST_GHRP_EVERY:-120}))
 
-  hg_dom=$(sed -n 's/^GHRP_DOMAINS=//p' "$MODDIR/config.conf" 2>/dev/null | tr -d '"')
+  hg_dom=$(sed -n 's/^GHRP_DOMAINS=//p' "$MODDIR/conf/config.conf" 2>/dev/null | tr -d '"')
   hg_bad=0; hg_badlist=""
   hg_asset_bad=0; hg_asset_list=""
   for hg_d in $(printf '%s' "$hg_dom" | tr ',' ' '); do
@@ -309,7 +309,7 @@ ghrp_health_guard() {
 hosts_guard() {
   [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
   if ! type rs_count_emit >/dev/null 2>&1; then
-    if [ -f "$MODDIR/resolve.sh" ]; then . "$MODDIR/resolve.sh"; else return 0; fi
+    if [ -f "$MODDIR/lib/resolve.sh" ]; then . "$MODDIR/lib/resolve.sh"; else return 0; fi
   fi
   _hg_n=0
   for _hg_d in $(printf '%s' "${GHRP_DOMAINS:-}" | tr ',' '\n' | awk 'NF'); do
@@ -324,7 +324,7 @@ hosts_guard() {
   case "$_hg_got" in ''|*[!0-9]*) _hg_got=0 ;; esac
   if [ "$_hg_got" -ge "$_hg_need" ] && rs_mounted; then return 0; fi
   log "落地守护：hosts 只接管 $_hg_got/$_hg_need 行，重跑解析落地（ghrp=$(pidof ghrp 2>/dev/null | awk '{print $1}')）"
-  sh "$MODDIR/resolve.sh" sync >> "$LOG" 2>&1
+  sh "$MODDIR/lib/resolve.sh" sync >> "$LOG" 2>&1
   _hg_got2=$(rs_count_emit /system/etc/hosts 2>/dev/null)
   case "$_hg_got2" in ''|*[!0-9]*) _hg_got2=0 ;; esac
   if [ "$_hg_got2" -ge "$_hg_need" ]; then
@@ -406,7 +406,7 @@ tick() {
   # 真正的进程崩溃与规则丢失永远不会留下可追的记录。
   log_rotate
   # 动态 /32 对账：rules_ok 只校验静态网段，看不见动态的那几条，这里每轮补一次。
-  ( . "$MODDIR/hosts-conf.sh" 2>/dev/null; dyn_apply ) >> "$LOG" 2>&1
+  ( . "$MODDIR/lib/hosts-conf.sh" 2>/dev/null; dyn_apply ) >> "$LOG" 2>&1
   # 上游纯净度对账（第二层兜底）：按 ST_PURITY_EVERY 周期巡检，把脱离权威段的
   # 残留候选与回环段剔出 hint-all / seed / meta.cidrs，再重算可信前缀白名单。
   if type purity_reconcile >/dev/null 2>&1; then

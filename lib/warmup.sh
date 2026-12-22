@@ -11,7 +11,7 @@ MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 LOG=/data/adb/github-sni-bypass/log
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 
-[ -f "$MODDIR/config.conf" ] && . "$MODDIR/config.conf"
+[ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
 
 LOCK=/data/adb/github-sni-bypass/warmup.lock
 if ! mkdir "$LOCK" 2>/dev/null; then

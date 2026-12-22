@@ -43,11 +43,6 @@ REPLACE="
 ##########################################################################################
 
 set_permissions() {
-  # WebUI 的 CGI 必须可执行：busybox httpd 只对带执行位的文件走 CGI，
-  # 装成 0644 时 /cgi-bin/run.cgi 直接 404，页面打开后没有任何数据。
-  set_perm_recursive $MODPATH/page 0 0 0755 0644
-  set_perm $MODPATH/page/cgi-bin/run.cgi 0 0 0755
-
   # bin/ 下的权限按目录内容派生，不再逐个点文件名。
   # 根因（v5.8.1 现场）：v4.9.4 起这里写的是 ghrp / ciadpi 两条 set_perm，等价于把「bin 里有几个
   # 二进制」抄了一份清单；后来新增 bin/sysdns 时清单没跟着改，它装成 0644，
