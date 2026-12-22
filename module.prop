@@ -3,4 +3,4 @@ name=GitHub SNI Bypass (ciadpi)
 version=v6.0.8
 versionCode=375
 author=Delete&
-description=让 GitHub 在手机上开箱可用。装上即自动生效，网页、仓库页、下载、克隆、头像、RAW 文件都能正常访问，不用手动挂代理、不用改任何网络设置。只实测过 Magisk，其他面具没测过，可自行尝试。
+description=让 GitHub 在手机上开箱可用。装上即自动生效，网页、仓库页、下载、克隆、头像、RAW 都能正常访问，不用挂代理、不用改网络设置。仅在一加 ColorOS 上实测适配，只跑过 Magisk，其他机型和其他面具没测过，出问题自行承担。
