@@ -186,6 +186,26 @@ for _d in $(printf '%s' "$_dom" | tr ',' ' '); do
   _body=/data/local/tmp/_vbody_$$
   _hdrs=/data/local/tmp/_vhdr_$$
   _p=$(_res_path "$_d")
+  # 签名 URL 型 CDN（release-assets）：无签名根路径会被边缘直接断连（实测 000/12s 超时），
+  # 根路径探针无法证伪它的功能；而业务路径是好的——github.com 302 → 本域带签名地址 → 真字节。
+  # 判据落在「端到端真下到字节」：200 + 体积达标 + 返回体含资产名，缺一条都不算通。
+  if [ "$_d" = "release-assets.githubusercontent.com" ]; then
+    _rse=/data/local/tmp/_vrs_$$
+    _rsout=$(su 2000 -c "curl -sL -o $_rse -m 40 -w '%{http_code} %{size_download} %{time_total}' 'https://github.com/cli/cli/releases/download/v2.0.0/gh_2.0.0_checksums.txt'; echo rc=\$?" 2>/dev/null)
+    _rscode=$(printf '%s' "$_rsout" | awk '{print $1}')
+    _rssz=$(printf '%s' "$_rsout" | awk '{print $2}')
+    _rstm=$(printf '%s' "$_rsout" | awk '{print $3}' | sed 's/rc=.*//; s/ *$//')
+    case "$_rssz" in ''|*[!0-9]*) _rssz=0 ;; esac
+    if [ "$_rscode" = "200" ] && [ "$_rssz" -ge 500 ] && grep -q 'gh_2.0.0_' "$_rse" 2>/dev/null; then
+      _alive=$((_alive + 1))
+      p "连通 $_d|OK|端到端下载 code=$_rscode size=${_rssz}B time=${_rstm}s（github.com 302 → 签名路径）"
+    else
+      _dead=$((_dead + 1)); _deadlist="$_deadlist $_d"
+      p "连通 $_d|FAIL|端到端下载 code=${_rscode:-000} size=${_rssz}B"
+    fi
+    rm -f "$_rse" 2>/dev/null
+    continue
+  fi
   _out=$(su 2000 -c "curl -s -o $_body -D $_hdrs -w '%{http_code} %{time_total}' -m 12 'https://$_d$_p'; echo rc=\$?" 2>/dev/null)
   # curl -w 不换行，rc 紧贴在 time_total 后面（形如 "200 0.75rc=0"），按这个形态剥。
   _r=$(printf '%s' "$_out" | sed 's/rc=[0-9]*$//; s/ *$//')
