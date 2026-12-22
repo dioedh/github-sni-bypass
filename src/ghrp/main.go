@@ -133,9 +133,9 @@ type proxy struct {
 	// managed 是 -domains 的受管清单（真源 config.conf 的 GHRP_DOMAINS）。
 	// 只给 familyCandidates 用：找同一 CDN 家族的兄弟域，把它们的实测活位
 	// 当本域的待测候选。不许在这里另存一份域名清单。
-	managed  []string
-	seed     []string
-	direct   []string
+	managed []string
+	seed    []string
+	direct  []string
 	cliHint map[string][]string
 	// mirrorOK 是同一份池里的镜像候选（域→站）：只收「上一轮实测镜像通道活着」的域，
 	// serveMirror 据此决定走镜像还是回落直连。与 cliHint 同锁、同一次换池、同一份文件，
@@ -146,7 +146,7 @@ type proxy struct {
 	roots    *x509.CertPool
 	// rootsN 是根池里的证书张数：纯度判定要拿它当「根池是否可信」的前提，
 	// 根池不完整时 unknown authority 只能怪自己，不能拿来判 IP 不纯净。
-	rootsN int
+	rootsN   int
 	upALPN   []string
 	certMu   sync.Mutex
 	certs    map[string]*tls.Certificate
@@ -263,8 +263,8 @@ type proxy struct {
 
 // edgeState 是「某个域 × 某条边缘 IP」的实测状态，键为 host|ip（见 proxy.edges 注释）。
 type edgeState struct {
-	ms     int64     // 最近一次握手成功耗时（毫秒），0 表示没有可用实测
-	exp    time.Time // ms 的有效期，过期即作废重新测
+	ms     int64         // 最近一次握手成功耗时（毫秒），0 表示没有可用实测
+	exp    time.Time     // ms 的有效期，过期即作废重新测
 	deadAt time.Time     // 判死时刻，零值表示未判死
 	ttl    time.Duration // 本次判死的记忆时长；0 表示用默认 ipFailTTL
 	// bps 是这条 (域,IP) 实测的正文吞吐（字节/秒，EWMA），bpsAt 是本次更新时刻。
@@ -295,9 +295,9 @@ var (
 	// 实测 20.x 共享前置对 codeload 归档路径一律 301→github.com→404，而它握手更快，
 	// 竞速会优先选它；不在这里换边，前台点 Download ZIP 必然落到 404。
 	archiveSet map[string]bool
-	socksAdr string
-	upALPN   = []string{"http/1.1"}
-	leafKey  *ecdsa.PrivateKey
+	socksAdr   string
+	upALPN     = []string{"http/1.1"}
+	leafKey    *ecdsa.PrivateKey
 	// dialSem 是全局拨号闸，容量 dialMax。拨号握手在飞数超过上限的候选排队等令牌，
 	// 排队不占单条 3s 拨号预算；请求被前台取消时立即退出等待，不留在队列里。
 	dialSem = make(chan struct{}, dialMax)
@@ -310,7 +310,7 @@ var procStart = time.Now()
 const (
 	dialPerIP = 3 * time.Second
 	// netWaitStep/netWaitTries：开机窗口「本机还没有网」的等待口径，约 25 秒。
-// 2026-12-21 01:27 实测：等满 9s 时网络才回来，只差一点就吐了 502，故放到 25s。
+	// 2026-12-21 01:27 实测：等满 9s 时网络才回来，只差一点就吐了 502，故放到 25s。
 	// 开机后 ghrp 往往先于 WiFi 关联/蜂窝附着就绪，这段时间 connect 立刻返回
 	// network is unreachable（实测 16 个候选 6ms 全灭），旧实现直接回 502，
 	// 用户开机第一眼就是坏页面。等网络就绪的代价远小于一次 502。
@@ -327,7 +327,7 @@ const (
 	netWaitBootTries = 125
 	// bootWindowInside：判「还在开机窗口内」的时长。
 	bootWindowInside = 150 * time.Second
-	raceN     = scanGroupSize // 每波并发握手的候选条数 = 一组 4 条，组间串行推进
+	raceN            = scanGroupSize // 每波并发握手的候选条数 = 一组 4 条，组间串行推进
 	// raceWaves 只封顶，不固定：真实波次由候选条数决定（见 raceWavesFor）。
 	// 旧值固定 2 是 v5.2.8 的真缺陷：候选池铺全后资源域有 36 条（v6 12 + v4 24），
 	// 固定 2 波只试到 8 条，活位若排在后面就永远试不到，整域被判「全部候选失败」，
@@ -341,13 +341,13 @@ const (
 	// 收紧到 1.2s 才能让 36 条候选在浏览器耐心内走完。
 	raceDialRetry = 1200 * time.Millisecond
 
-// edgeVerifyTo 是「竞速胜出后验首响应」的单次预算（v5.4.1 起）。
-// 为什么必须有这一关：raceUpstream 的胜出判据只有 TLS 握手成功，而握得上不等于这条边缘
-// 在服务这个前端——实测 185.199.108.133 对 objects 握手 233ms 后一个字节不回、
-// 185.199.108.154 对 favicons 回 500。旧实现要等真正请求撞上 ResponseHeaderTimeout(5s)
-// 才判坏边缘、再换边缘重放最多 3 次，前台就是 12.0s 挂死（验收里 githubapp/dev 恒
-// `000 12.003s`、private-user-images `404 10.7s` 都是这笔账）。校验前移后，坏边缘在选路
-// 当场就被判死，不会再进连接池，首屏不会为它等十秒。
+	// edgeVerifyTo 是「竞速胜出后验首响应」的单次预算（v5.4.1 起）。
+	// 为什么必须有这一关：raceUpstream 的胜出判据只有 TLS 握手成功，而握得上不等于这条边缘
+	// 在服务这个前端——实测 185.199.108.133 对 objects 握手 233ms 后一个字节不回、
+	// 185.199.108.154 对 favicons 回 500。旧实现要等真正请求撞上 ResponseHeaderTimeout(5s)
+	// 才判坏边缘、再换边缘重放最多 3 次，前台就是 12.0s 挂死（验收里 githubapp/dev 恒
+	// `000 12.003s`、private-user-images `404 10.7s` 都是这笔账）。校验前移后，坏边缘在选路
+	// 当场就被判死，不会再进连接池，首屏不会为它等十秒。
 	edgeVerifyTo = 2 * time.Second
 	// 慢档预算（v5.9.5 起按实测速率分档，不再按出口类型）。为什么单独留一套：
 	// 现场读数（2026-12-20 17:50 慢链路）：3s 首响应预算被大面积触发（日志满屏
@@ -368,8 +368,8 @@ const (
 	dialPerIPSlow     = 5 * time.Second
 	raceDialRetrySlow = 2500 * time.Millisecond
 	edgeVerifyToSlow  = 5 * time.Second
-	latTTL        = 10 * time.Minute
-	resTTL        = 10 * time.Minute
+	latTTL            = 10 * time.Minute
+	resTTL            = 10 * time.Minute
 	// dialMax 是全局同时在飞的「建连 + TLS 握手」上限。旧版每域 raceN×raceWaves
 	// 各自并发、全局没有闸：11 个资源域一起被火狐拉起时，几十条握手同时在飞，把本机
 	// 端口、连接表和 ciadpi 分片通道打满，候选在自己 3s 窗口内超时，被误判成坏边缘
@@ -380,7 +380,7 @@ const (
 	// （现场实测 raw 就绪=7.957s，总=10.591s）。现在拨号侧先走「已知好 IP 单条直取」，
 	// 稳态每域只占 1 条令牌，闸抬到 12 才够 11 域并发；竞速只在首次或好 IP 已死时发生，
 	// 此时 4 条一波仍在 12 以内，不再把后续请求堵死。
-	dialMax    = 12
+	dialMax = 12
 	// ipFailTTL 是「一条边缘被证明不能用」的记忆时长。旧值 60s 太短：实测
 	// 20.205.243.168 对 github.com / codeload 恒回 400（TCP 只要 205ms），60 秒一到它
 	// 又凭速度回到首波，于是每次开主站都先吃一次 Bad Request。抬到 10 分钟，让它在
@@ -459,7 +459,64 @@ func (p *proxy) candidates(host string) []string {
 	return out
 }
 
+// acquireRunLock 用内核 flock 拿到「全局唯一运行权」，保证同一时刻只有一个 ghrp。
+//
+// 为什么是 flock，而不是 pid 文件探测 / mkdir 锁 / 定时巡检：
+//   - flock 的持有者是内核里的打开文件描述，进程以任何方式消失（正常退出、
+//     kill -9、被 OOM 杀、断电）都会由内核自动释放，不存在「锁残留」这种需要
+//     陈旧判定和回收脚本的状态。pid 文件只能证明「曾有进程写过这行」，
+//     证明不了「那个进程还在」——6.0.6 里那套 mkdir 无主锁就是这么卡死两天的。
+//   - 巡检式做法（每 N 秒数进程、多了就杀）永远有窗口：多出来的那个在窗口内
+//     已经在服务、在拨号、在写状态文件。互斥必须在「启动的第一步」完成，
+//     让第二个实例根本没有机会跑起来。
+//
+// 二选一策略：抢不到锁说明已有实例在跑，就结束它并接管，而不是让自己退出。
+// 启动方（service.sh / deploy / 用户点安装）的意图永远是「让模块跑起来」，
+// 新实例默默退出会让模块看起来装好了、其实还是旧二进制在跑（v5.1.7 现场）。
+// 结束旧实例是唯一同时满足「单实例」与「启动即生效」的做法。
+//
+// 返回的 *os.File 必须持有到进程结束：Close 或进程退出才释放锁。
+func acquireRunLock(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	lock := func() bool {
+		return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil
+	}
+	if !lock() {
+		// 已有实例持锁：只有它自己写的 pid 可信，读出来结束掉。
+		b, _ := io.ReadAll(io.NewSectionReader(f, 0, 32))
+		old, e := strconv.Atoi(strings.TrimSpace(string(b)))
+		if e == nil && old > 1 && old != os.Getpid() {
+			if syscall.Kill(old, syscall.SIGKILL) == nil {
+				log.Printf("单实例：已在运行的 ghrp pid=%d 已结束，本进程接管运行权", old)
+			}
+		}
+		// 旧实例可能还要几毫秒才真正退出（内核回收 → 释放锁），等它。
+		got := false
+		for i := 0; i < 100; i++ {
+			time.Sleep(50 * time.Millisecond)
+			if lock() {
+				got = true
+				break
+			}
+		}
+		if !got {
+			return nil, errors.New("单实例：旧实例未在 5 秒内释放运行权")
+		}
+	}
+	// 拿到锁后写下自己的 pid：只为「下一个实例知道该结束谁」，判定永远只看 flock。
+	if err := f.Truncate(0); err == nil {
+		if _, err := f.Seek(0, 0); err == nil {
+			fmt.Fprintf(f, "%d\n", os.Getpid())
+		}
+	}
+	return f, nil
+}
+
 func main() {
+	pidLock := flag.String("pidlock", "/data/local/tmp/ghrp.pid", "单实例运行权锁文件（内核 flock 独占；留空则不启用）")
 	addr := flag.String("addr", "127.0.0.1:8766", "监听地址（只允许本机回环）")
 	allow := flag.String("allow", "github.com,githubusercontent.com,githubassets.com,github.dev,ghcr.io", "允许代理的域名后缀，逗号分隔")
 	caDir := flag.String("ca", "/data/adb/ghsni/ca", "CA 与缓存目录")
@@ -555,14 +612,27 @@ func main() {
 		return
 	}
 
-	
-
 	if *logFile != "" {
 		if err := os.MkdirAll(filepath.Dir(*logFile), 0o755); err == nil {
 			log.SetOutput(newRotLog(*logFile, 8<<20))
 		}
 	}
 	log.SetFlags(log.LstdFlags)
+
+	// 单实例在「做任何事之前」定下来：抢不到运行权就结束旧实例接管，见 acquireRunLock。
+	// 放在日志初始化之后，是因为接管动作要留下可读的一行；放在建 proxy / 起 goroutine
+	// 之前，是为了让第二个实例连一个监听都来不及建。
+	var runLock *os.File
+	if lp := strings.TrimSpace(*pidLock); lp != "" && !*initOnly {
+		l, err := acquireRunLock(lp)
+		if err != nil {
+			log.Printf("单实例：%v", err)
+			fmt.Fprintf(os.Stderr, "单实例：%v\n", err)
+			os.Exit(1)
+		}
+		runLock = l
+		defer runLock.Close()
+	}
 
 	p := &proxy{allowed: splitList(*allow), managed: splitList(*domains), seed: splitList(*seed), direct: splitList(*fdirect), cliHint: parseHint(*hint), mirrorOK: parseMirrorHint(*hint), hintPath: strings.TrimSpace(*hintFile), edgePath: strings.TrimSpace(*edgeFail), scanPath: strings.TrimSpace(*scanState), cacheRoot: strings.TrimSpace(*storeDir),
 		certs: map[string]*tls.Certificate{}, resCache: map[string]resEntry{}, pref: map[string]string{}, edges: map[string]*edgeState{}, verified: map[string]time.Time{}, lease: map[string]time.Time{}}
@@ -603,9 +673,9 @@ func main() {
 	}
 	if *hint != "" {
 		log.Printf("hint 载入 %d 个域名", len(p.cliHint))
-	if len(p.mirrorOK) > 0 {
-		log.Printf("镜像候选载入 %d 个域（池内实测已通，未通则回落直连）", len(p.mirrorOK))
-	}
+		if len(p.mirrorOK) > 0 {
+			log.Printf("镜像候选载入 %d 个域（池内实测已通，未通则回落直连）", len(p.mirrorOK))
+		}
 	}
 	p.ups = map[string]*http.Transport{}
 	// 坏边缘表要在降权之前载入：root 阶段读得到 /data/adb 与 /data/local/tmp，
@@ -1799,7 +1869,59 @@ type dialFlight struct {
 	err  error
 }
 
+// egressIP 取「当前默认出口的本地源地址」。
+//
+// 做法是对公网地址做一次 UDP connect：不发送任何报文，只让内核走一遍路由查找，
+// 然后把选中的源地址读回来。开销是一次系统调用级，可每秒调用数次。
+// 这是唯一能直接问到「内核此刻认为出口是哪张网、源地址是什么」的廉价手段；
+// 读 /proc/net/route 在 Android 策略路由下只给主表，看不见 per-uid 选路，不可用。
+// 返回空串表示此刻没有可用默认路由（网卡换手中、飞行模式等）。
+func egressIP() string {
+	c, err := net.Dial("udp4", "223.5.5.5:53")
+	if err != nil {
+		return ""
+	}
+	defer c.Close()
+	if ua, ok := c.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil {
+		return ua.IP.String()
+	}
+	return ""
+}
+
+// waitEgressStable 等到「连续两次采样到同一个非空出口地址」才返回，最多等 max。
+//
+// 为什么需要它（根因，2026-12-22 18:31 现场）：
+// Android 切换默认网络不是原子的。关 WiFi 或开 WiFi 的那一刻，旧接口仍保持可达
+// 约 1 秒（18:31:15 开 WiFi 后 uid0 路由仍在 rmnet_data2，池里 14 条连接源地址
+// 全是 100.246.177.211），直到 18:31:16 才出现一次 Network is unreachable 并翻到
+// wlan0。在这 1 秒里拨出去的连接，源地址绑的是即将被拆的接口；接口一拆，这些连接
+// 的每个报文都被策略路由丢弃，TCP 不返回任何东西，请求只能在首响应预算上挂死
+// （实测切回 WiFi 头两枪 15s/20s 全超时，第三枪才 0.5s）。
+//
+// 所以「建连时赌出口」本身就是缺陷：清连接池只能扔掉已经建好的，扔不掉正在建的。
+// 唯一可靠的口径是拿出口地址当事实源——连续两次一致才认为新出口已经落定。
+func waitEgressStable(max time.Duration) string {
+	deadline := time.Now().Add(max)
+	last := ""
+	for {
+		time.Sleep(120 * time.Millisecond)
+		cur := egressIP()
+		if cur != "" && cur == last {
+			return cur
+		}
+		last = cur
+		if time.Now().After(deadline) {
+			return cur
+		}
+	}
+}
+
 func (p *proxy) dialUpstream(ctx context.Context, host string) (net.Conn, string, error) {
+	// 换手期不在「即将废弃的出口」上建连，见 waitEgressStable 的现场注释。
+	// 预算 1.5s：实测出口落定需 0.3–1.0s，最坏 1.5s 后仍抖也照常拨号，不把请求堵死。
+	if p.linkSettling() {
+		waitEgressStable(1500 * time.Millisecond)
+	}
 	p.flyMu.Lock()
 	if p.fly == nil {
 		p.fly = map[string]*dialFlight{}
@@ -2663,7 +2785,6 @@ func (p *proxy) verifyOnConn(tc *tls.Conn, host string) bool {
 	return true
 }
 
-
 // readStatusCode 只读响应首行里的三位状态码，不读正文——正文会拖慢校验且没有判据价值。
 func readStatusCode(r io.Reader) int {
 	line := make([]byte, 0, 32)
@@ -2795,10 +2916,10 @@ func (p *proxy) newUpstreamTransport(slow bool) *http.Transport {
 		// 实测 185.199.108.133 对 objects.githubusercontent.com 握手 233ms，
 		// 之后一个字节都不回，前台就是 12-20s 挂死。把预算压到 5s，让它尽早进换边缘重放。
 		ResponseHeaderTimeout: hto,
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 8,
-		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host := addr
 			if h, _, err := net.SplitHostPort(addr); err == nil {
@@ -3062,8 +3183,8 @@ const (
 	// 是蜂窝丢包重传的典型形态（实测 10KB 拖 12.7s）。此时一个字节都还没写给客户端，
 	// 换边缘重放代价为零，所以首块只给 3.5s，超过就换，而不是陪着等 15s。
 	bodyStallFirst = 3500 * time.Millisecond
-	bodyResumeMax   = 3
-	routeCacheTTL   = 60 * time.Second
+	bodyResumeMax  = 3
+	routeCacheTTL  = 60 * time.Second
 	// 蜂窝上「小响应体」先整段读完再回写：静态资源（githubassets 的 js/css/svg）
 	// 大多 3–200KB，读齐一次通常几十 ms，但一条劣化边缘会在传输中丢包重传，
 	// 10KB 拖 12.7s。字节还没写给客户端之前换边缘重放是安全的——这就是把
@@ -3079,7 +3200,7 @@ const (
 	// 排序退化成一味按握手耗时，于是反复选到「握手 200ms、传体 30KB/s」的边缘，
 	// 现场就是主页 25.7s（等头 14.4s + 传体 11.3s）。门槛必须按链路分档，且按**速率**判，
 	// 不能按绝对耗时判——慢链路本来就没有 1.5s 传完的大正文。
-	bpsSampleMax       = 1500 * time.Millisecond
+	bpsSampleMax     = 1500 * time.Millisecond
 	bpsSampleMaxSlow = 20 * time.Second
 	// linkSampleMinBytes 是「够格当链路档位样本」的正文下限：favicon 这类几百字节的
 	// 响应由慢启动主导，量不出链路速率，只配当边缘样本、不配当链路样本。
@@ -3268,9 +3389,16 @@ func (p *proxy) watchLink(domains []string, every time.Duration) {
 		if cur == last {
 			continue
 		}
-		log.Printf("链路切换：%s → %s，清空连接池与选路记忆并重新选路", last, cur)
+		// 先把 linkAt 置位：后续拨号据此进入换手期门控，等出口落定再建连。
+		// 必须早于等待——门控的判据是「刚切换过」，不能等清完池才算切换开始。
+		atomic.StoreInt64(&p.linkAt, time.Now().UnixNano())
+		// 再等出口真正落定（见 waitEgressStable）。清池要清在「新出口已定」之后：
+		// 早清只是把旧连接扔掉，紧接着的拨号又会建在旧出口上，等于没清。
+		eg := waitEgressStable(3 * time.Second)
+		log.Printf("链路切换：%s → %s，出口落定在 %s，清空连接池与选路记忆并重新选路", last, cur, eg)
 		last = cur
 		p.resetLinkState(domains)
+		// 稳定窗从「出口落定」起算：换手期的宽容判断要覆盖的是落定之后那段。
 		atomic.StoreInt64(&p.linkAt, time.Now().UnixNano())
 	}
 }
@@ -3356,6 +3484,7 @@ func (p *proxy) resetLinkState(domains []string) {
 	// 并没有打开 GitHub——没被访问的域不需要新鲜度。
 	_ = domains
 }
+
 // routeIsMobile 问内核「去往 ip 的路由落在哪个网卡」，dev rmnet* 即蜂窝。
 func routeIsMobile(ip string) bool {
 	routeMu.Lock()
@@ -3821,7 +3950,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if replayable && !coldStart {
 			resp, err = p.replayOut(out, r)
 		}
-		coldOK:
+	coldOK:
 		if err != nil {
 			// 上游彻底失败（含冷启动补枪、换边重放仍失败）：这是最常见的 502 来源。
 			log.Printf("[req] 502 host=%s stage=upstream wait=%dms url=%s err=%v",
