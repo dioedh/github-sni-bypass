@@ -3692,19 +3692,33 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// 镜像渠道分两档（真源在 config：RS_MIRROR_HARD 是硬档，RS_MIRROR 里的其余是软档）：
+	//   硬档（isAssetHost：objects / release-assets）——这两族直连拿不到字节，镜像主路，
+	//     没成就回落直连（serveMirror 串行）。
+	//   软档（其余 githubusercontent 静态族 + githubassets）——镜像只是「多出来的一条渠道」，
+	//     和直连同时起跑、谁先给合格响应头谁写回；镜像站寿终时这条域照旧走直连竞速。
+	// 不能用 302：github.com 的 CSP 只认 github.githubassets.com，跳到镜像域会被浏览器拒绝执行，
+	// 网络层全 200、页面却缺 JS/CSS（2026-12-20 现场定位）。所以资源 URL 必须留在原域。
+	// 走不走镜像不由配置单方面决定：只有同一份池里「这一轮实测测通了该域镜像、且带回了站 IP」才放行。
+	mStation := ""
+	var mch chan raceRes
 	if m := mirrorFor(host); m != "" {
-		// 静态域改道镜像站（实现见 mirror.go 的 serveMirror：本进程代取后原样回吐）。
-		// 不能用 302：github.com 的 CSP 只认 github.githubassets.com，跳到镜像域会被浏览器拒绝执行，
-		// 网络层全 200、页面却缺 JS/CSS（2026-12-20 现场定位）。所以资源 URL 必须留在原域。
-		// 走不走镜像不由配置单方面决定：只有同一份池里「这一轮实测测通了该域镜像、且带回了站 IP」才放行，
-		// 没测通就落到下面的直连竞速——镜像站寿终时整模块不跟着坏。
 		if ips := p.mirrorHitFor(host, m); len(ips) > 0 {
-			if p.serveMirror(w, r, host, m, ips, out) {
-				return
+			mStation = m
+			if isAssetHost(host) {
+				if p.serveMirror(w, r, host, m, ips, out) {
+					return
+				}
+				log.Printf("镜像这条路本次未成，回落直连 host=%s station=%s", host, m)
+			} else if replayable {
+				mch = make(chan raceRes, 1)
+				go func(st string, sips []string) {
+					rs, e := p.mirrorFetch(r, out, host, st, sips)
+					mch <- raceRes{resp: rs, err: e}
+				}(m, ips)
 			}
-			log.Printf("镜像这条路本次未成，回落直连 host=%s station=%s", host, m)
 		} else {
-			log.Printf("镜像候选本轮未测通，回落直连 host=%s station=%s", host, m)
+			log.Printf("镜像候选本轮未测通，走直连 host=%s station=%s", host, m)
 		}
 	}
 	tr := p.transportFor(host, p.slowLink())
@@ -3715,7 +3729,49 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 时用的已是新名单——比让用户盯着白屏十几秒强。
 	coldStart := p.prefOf(host) == ""
 
-	resp, err := tr.RoundTrip(out)
+	var resp *http.Response
+	var err error
+	if mch != nil {
+		// 软镜像域并行竞速：直连与镜像同时起跑，先拿到合格响应头的那条上场写回。
+		// mirrorFetch 只抢响应头、不碰 ResponseWriter，所以两条通道不会抢写。
+		dctx, dcancel := context.WithCancel(out.Context())
+		defer dcancel()
+		dch := make(chan raceRes, 1)
+		go func() {
+			rr, ee := tr.RoundTrip(out.WithContext(dctx))
+			dch <- raceRes{resp: rr, err: ee}
+		}()
+		select {
+		case d := <-dch:
+			resp, err = d.resp, d.err
+			if err == nil {
+				// 直连先到：直接用它，镜像那条异步收尾（关响应体，不让用户多等）。
+				go drainRace(mch)
+			} else {
+				// 直连首枪失败：镜像若已拿到合格响应就立刻用它，不让用户白等一轮重试。
+				select {
+				case mf := <-mch:
+					if mf.err == nil {
+						p.writeMirrorResp(w, r, host, mStation, mf.resp, t0)
+						return
+					}
+				case <-time.After(400 * time.Millisecond):
+				}
+			}
+		case mf := <-mch:
+			if mf.err == nil {
+				// 镜像先到：用它写回，直连那条取消掉（不再白连一次上游）。
+				dcancel()
+				go drainRace(dch)
+				p.writeMirrorResp(w, r, host, mStation, mf.resp, t0)
+				return
+			}
+			d := <-dch
+			resp, err = d.resp, d.err
+		}
+	} else {
+		resp, err = tr.RoundTrip(out)
+	}
 	// 开机窗口：本机网络还没起来（WiFi 关联 / 蜂窝附着都没完成）时，内核直接以
 	// 「network is unreachable」把 connect 打回，16 个候选在 6ms 内全灭。
 	// 这不是上游坏，是还没有网；把 502 立刻甩给用户，就是他开机第一眼看到的坏页面。

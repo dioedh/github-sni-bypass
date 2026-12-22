@@ -552,13 +552,27 @@ hint_score() {
 # 历史留案 pool / rs-map 旧直连选路层已退役：shell 层不再读写这些文件。
 # pool/ 目录现存的带计数文件由 ghrp 二进制自身回写，仅供其内部复用，本层不读取。
 
-# hint_skip_mirror：镜像映射的静态域（RS_MIRROR 等号左边）不进 IP 候选面。
-# 它们不走 GitHub 边缘（ghrp 把请求改道镜像站），逐 IP 探活必失败，只会把启动期
-# 实测时间和「全部候选失败」噪声白耗在这批域上。真源是 config 的 RS_MIRROR，这里不另抄清单。
+# hint_skip_mirror：硬镜像域（RS_MIRROR_HARD）不进 IP 候选面。
+# 只有 objects / release-assets 两族：系统 DNS 对它们只给 20.x 共享前置、对对象路径
+# 一律 301/400/405，直连拿不到字节，镜像站是唯一可用上游；逐 IP 探活必失败，
+# 只会把启动期实测预算和「全部候选失败」噪声白耗在这两个域上。
+# 其余镜像域（RS_MIRROR 里除这两个之外的软镜像域）照常做 IP 候选竞速，
+# 镜像只是多出来的一条渠道——判定真源是 config 的 RS_MIRROR_HARD，不另抄清单。
 hint_skip_mirror() {
+  [ -n "${RS_MIRROR_HARD:-}" ] || return 1
+  for _hsm in $RS_MIRROR_HARD; do
+    [ "$_hsm" = "$1" ] && return 0
+  done
+  return 1
+}
+
+# hint_in_mirror：该域在镜像名单里（RS_MIRROR 等号左边），硬档软档都算。
+# hint_mirror_fill 用它决定给哪些域写 mirror 行：软镜像域既要 IP 候选行，
+# 也要镜像行，两者同池同 TTL 一起下发。
+hint_in_mirror() {
   [ -n "${RS_MIRROR:-}" ] || return 1
-  for _hsm in $RS_MIRROR; do
-    [ "${_hsm%%=*}" = "$1" ] && return 0
+  for _him in $RS_MIRROR; do
+    [ "${_him%%=*}" = "$1" ] && return 0
   done
   return 1
 }
@@ -1231,7 +1245,7 @@ hint_mirror_fill() {
   _hmf_lastst=""
   _hmf_lastip=""
   for _hmf_x in $(echo "${GHRP_DOMAINS:-}" | tr ',' ' '); do
-    hint_skip_mirror "$_hmf_x" || continue
+    hint_in_mirror "$_hmf_x" || continue
     _hmf_st=$(hint_mirror_station "$_hmf_x" 2>/dev/null)
     [ -n "$_hmf_st" ] || continue
     # 站 IP 随池下发：ghrp 代取要按 IP dial（降权后做不了 DNS），同一站只解析一次。
