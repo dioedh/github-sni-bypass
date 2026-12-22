@@ -24,20 +24,24 @@ _live=$1
 # 没有参数就直接退出——猜错路径等于把重建结果写到没人读的地方。
 [ -n "$_live" ] || exit 0
 
-# 单实例：重建一轮要跑几分钟，热重启时上一轮还没退、service.sh 又起一份，
-# 两份同 argv 并发写同一个池（verify [5] 现场：pid 5992 / 8117 两份 ghrp-snap.sh）。
-# 判活是唯一可靠口径：kill -9 不执行任何 trap，靠 trap 清锁必然留下死锁；
-# 这里只认「文件里的 pid 还在 /proc 里」，pid 已死就接管，不存在永久卡住。
-_lk="${GHSNI_TMP:-/data/local/tmp}/ghsni-snap.pid"
-if [ -f "$_lk" ]; then
-  _op=$(cat "$_lk" 2>/dev/null)
-  case "$_op" in ''|*[!0-9]*) _op=0 ;; esac
-  if [ "$_op" -gt 0 ] && [ "$_op" != "$$" ] && [ -d "/proc/$_op" ]; then
-    exit 0
-  fi
+
+# 单实例：用内核文件锁（toybox flock）代替「读 pid 文件 → 查 /proc → 写 pid 文件」。
+# 旧写法三步不原子：慢启动期间两个实例能同时通过检查、各跑一条重建链；任一份卡在慢操作上，
+# pid 文件就指向不干活的进程，其余实例全被挡住，重建永久停摆。
+# 2026-12-22 现场：pid 749 休眠、CPU 0、无子进程却占着锁；同时 16698→16703→12444 另跑一条链。
+# flock 由内核保证互斥、进程消失即自动释放，不依赖 trap，也不可能被僵尸占锁。
+_lk="${GHSNI_TMP:-/data/local/tmp}/ghsni-snap.lock"
+rm -f "${GHSNI_TMP:-/data/local/tmp}/ghsni-snap.pid" 2>/dev/null
+_fo=
+for _p in flock /system/bin/flock /system/xbin/flock; do
+  command -v "$_p" >/dev/null 2>&1 && { _fo=$_p; break; }
+done
+if [ -z "$_fo" ]; then
+  log "ghrp-snap 错误：系统缺少 flock，无法保证单实例，本轮放弃重建"
+  exit 1
 fi
-echo $$ > "$_lk" 2>/dev/null
-trap 'rm -f "$_lk" 2>/dev/null' EXIT INT TERM HUP
+exec 9>"$_lk" 2>/dev/null || exit 1
+"$_fo" -n 9 || exit 0
 
 _rb_hint=$(hint_get 2>/dev/null)
 seed_get >/dev/null 2>&1
