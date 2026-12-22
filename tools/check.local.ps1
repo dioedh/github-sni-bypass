@@ -1175,8 +1175,14 @@ $ok32warm = $w32.Contains('${GHRP_DOMAINS}') -and $w32.Contains("tr ',' ' '") -a
     -not ($w32.Contains('user-images.githubusercontent.com'))
 # 启动后预热那一段也必须按逗号切分：GHRP_DOMAINS 是逗号分隔，旧写法 `for _d in $GHRP_DOMAINS`
 # 把整串当一个 token，只撞 1 次、必失败。
+# v6.0.3 起这段实现从 lib/ghrp.sh 的内联子壳拆到 lib/ghrp-warm.sh（子壳继承 service.sh 的
+# argv，主进程退出后成孤儿会被单实例判据判成多份实例），判据跟着实现走：两处任一处带这段切分即可。
 $g32b = [IO.File]::ReadAllText((Join-Path $Root 'lib\ghrp.sh'), [Text.Encoding]::UTF8)
-$ok32pre = $g32b.Contains("for _d in `$(printf '%s' `"`${GHRP_DOMAINS:-}`" | tr ',' ' ')")
+$g32w = ''
+$_warmP = Join-Path $Root 'lib\ghrp-warm.sh'
+if (Test-Path -LiteralPath $_warmP) { $g32w = [IO.File]::ReadAllText($_warmP, [Text.Encoding]::UTF8) }
+$_prePat = "for _d in `$(printf '%s' `"`${GHRP_DOMAINS:-}`" | tr ',' ' ')"
+$ok32pre = ($g32b.Contains($_prePat)) -or ($g32w.Contains($_prePat))
 if ($ok32cfg -and $ok32n -and $ok32v6 -and $ok32v6b -and $ok32assets -and $ok32borrow -and $ok32origin -and $ok32warm -and $ok32pre) {
     Add-Result 'OK' "纳管域 $n32cfg 个与候选面同步（纯动态：metaFamily 覆盖全部族且有默认分支、权威表两段式、族内可互借已验活地址、无写死 expand/weave、预热清单从 GHRP_DOMAINS 派生且按逗号切分）"
 } else {
