@@ -3,4 +3,4 @@ name=GitHub SNI Bypass (ciadpi)
 version=v6.0.8
 versionCode=375
 author=Delete&
-description=让 GitHub 在手机上开箱可用。装上即自动生效，网页、仓库页、下载、克隆、头像、RAW 都能正常访问，不用挂代理、不用改网络设置。只在 ColorOS 上专门适配，只跑过 Magisk，是这台机器的专用版，其他机型和其他面具自行测试。
+description=ColorOS 专用 GitHub 加速模块（Magisk）。本机 443 回环反向代理接管 GitHub 受管子域，SNI 分片绕过阻断，自签 CA 注入系统信任锚；全站子域收敛至本机 TLS 端点，链路稳定。其他机型与面具版本自测。
