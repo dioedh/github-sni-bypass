@@ -82,8 +82,7 @@ ghrp_start() {
   _gp_scan=/data/local/tmp/ghsni/scan
   # 先清旧副本再写：上一轮被杀时留下的快照不该继续被任何人读到（shell_data_file 对其他应用可读）。
   rm -f "$_gp_live" 2>/dev/null
-  cp -f /data/adb/github-sni-bypass/hint-all "$_gp_live" 2>/dev/null
-  chmod 0755 "$_gp_live" 2>/dev/null
+  hint_pool_sync
   # 日志时间：Android 没有 /etc/localtime，/system/usr/share/zoneinfo 只有打包的 tzdata 单文件，
   # GOOS=linux 交叉编译的 Go 读不到 IANA 条目，time.Local 一律回落 UTC，日志比 busybox date
   # 早 8 小时。实测 2026-12-19：TZ=Asia/Shanghai、TZ=UTC-8、ZONEINFO=zoneinfo.zip、TZ 指 tzdata

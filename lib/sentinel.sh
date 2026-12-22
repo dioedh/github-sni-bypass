@@ -269,8 +269,7 @@ ghrp_health_guard() {
       (
         hint_refresh $hg_badlist $hg_asset_list
         # 热快照必须落在 /data/local/tmp：/data/adb 下 adb_data_file 标签，uid2000 的 ghrp 读不到
-        cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni/hint 2>/dev/null
-        chmod 0755 /data/local/tmp/ghsni/hint 2>/dev/null
+        hint_pool_sync
       ) >/dev/null 2>&1 &
     fi
     # 落地状态不在这里判：本函数的探针带 --resolve 钉回 127.0.0.1，hosts 没接管时它照样全通，
@@ -292,8 +291,7 @@ ghrp_health_guard() {
   log "上游连续 $hg_streak 轮陈旧：重建快照并原地热重载（不重启 ghrp）"
   hint_refresh
   # 快照热文件放 /data/local/tmp：/data/adb 下是 adb_data_file 标签，降权到 uid2000 的 ghrp 读不到（实测 EACCES）。
-  cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni/hint 2>/dev/null
-  chmod 0755 /data/local/tmp/ghsni/hint 2>/dev/null
+  hint_pool_sync
   _hg_carry=$(cat /data/adb/github-sni-bypass/hint.carry 2>/dev/null)
   [ -n "$_hg_carry" ] && log "本轮 $_hg_carry 个域本轮候选全灭，按域覆盖保持沿用上轮已验活条目"
   if [ -z "$(pidof ghrp)" ]; then
@@ -374,8 +372,7 @@ hint_periodic_guard() {
   (
     hint_refresh
     # 热快照必须落在 /data/local/tmp：/data/adb 下 adb_data_file 标签，uid2000 的 ghrp 读不到
-    cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni/hint 2>/dev/null
-    chmod 0755 /data/local/tmp/ghsni/hint 2>/dev/null
+    hint_pool_sync
     _hpg_carry=$(cat /data/adb/github-sni-bypass/hint.carry 2>/dev/null)
     [ -n "$_hpg_carry" ] && log "周期刷新：$_hpg_carry 个域本轮候选全灭，按域覆盖沿用上轮已验活条目"
     log "候选池周期全量刷新完成"
@@ -434,6 +431,10 @@ tick() {
       purity_reconcile >> "$LOG" 2>&1
     fi
   fi
+  # 池文件同步（purity 收尾 + 全局兜底）：purity 对账用 mv 重写 hint-all 后没有 cp 跟随，
+  # 这里补上即时同步；同时兜底——任何后台路径（重建 / 补位）若其即时同步未生效，
+  # 下一轮 tick 也会把 hint-all 的最新内容喂给 ghrp，热副本不再停留启动旧池。
+  hint_pool_sync
   # 火狐信任巡检：用户库登记 + 企业根开关都可能被火狐自身抹掉（升级、清数据、
   # 运行中退出回写覆盖 shared_prefs），按 ST_CERT_EVERY 周期复用同一个 ff_trust 入口。
   if type ff_trust >/dev/null 2>&1 && [ "${ST_CERT:-1}" = "1" ]; then

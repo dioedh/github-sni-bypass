@@ -1441,3 +1441,24 @@ hint_refresh() {
     HINT_REFRESH_LOCKED=
   fi
 }
+
+# 池文件同步（v6.0.10 根因修）：把权威池 hint-all 热喂给 ghrp 读的热副本 /data/local/tmp/ghsni/hint。
+# 旧口径这个 cp 散落在 ghrp_start / ghrp-snap.sh / 健康巡检 / 周期刷新共 5 处，且 purity 对账用 mv
+# 重写 hint-all 后没有任何 cp 跟随——启动时镜像探测失败、mirror 行缺失，之后 hint-all 恢复了
+# mirror 行也无人再喂给 ghrp，ghrp 停在启动旧池回落直连，发布资产下载 502 / 首字节 13.6s
+# （2026-12-22 实测：镜像直连 5.6s 下完 4.3MB，改前走模块 502）。收敛成唯一入口：所有写 hint-all
+# 的路径统一走这里；内容变了才 cp（cmp 判差异，避免 mtime 抖动触发 ghrp 无谓重读）；cp 失败显式报。
+hint_pool_sync() {
+  [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
+  _hps_src=${STATE_DIR:-/data/adb/github-sni-bypass}/hint-all
+  _hps_dst=/data/local/tmp/ghsni/hint
+  [ -f "$_hps_src" ] || return 0
+  if cmp -s "$_hps_src" "$_hps_dst" 2>/dev/null; then
+    return 0
+  fi
+  if cp -f "$_hps_src" "$_hps_dst" 2>>"${LOG:-/data/adb/github-sni-bypass/log}"; then
+    chmod 0755 "$_hps_dst" 2>/dev/null
+  else
+    pb_logf hint "池文件同步失败：hint-all 未热喂 ghsni/hint（ghrp 继续用旧池）"
+  fi
+}

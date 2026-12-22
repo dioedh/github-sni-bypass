@@ -46,8 +46,7 @@ exec 9>"$_lk" 2>/dev/null || exit 1
 _rb_hint=$(hint_get 2>/dev/null)
 seed_get >/dev/null 2>&1
 if [ -n "$_rb_hint" ]; then
-  cp -f "${STATE_DIR:-/data/adb/github-sni-bypass}/hint-all" "$_live" 2>/dev/null
-  chmod 0755 "$_live" 2>/dev/null
+  hint_pool_sync
   log "ghrp 快照后台重建完成，已热喂 $_live（ghrp 20s 内换池）"
 else
   log "ghrp WARN 快照后台重建为空，沿用启动快照"
