@@ -3,4 +3,4 @@ name=GitHub SNI Bypass (ciadpi)
 version=v6.0.8
 versionCode=375
 author=Delete&
-description=回环反代接管受管 GitHub 域，ciadpi 分片绕 SNI 阻断；自签 CA 同步进系统库。五项终极验收是唯一判据，见 验收.md。502 留结构化记录，日志轮转留 .1；缓存复用5分钟。
+description=让 GitHub 在手机上开箱可用。装上即自动生效，网页、仓库页、下载、克隆、头像、RAW 文件都能正常访问，不用手动挂代理、不用改任何网络设置。只实测过 Magisk，其他面具没测过，可自行尝试。
