@@ -1219,9 +1219,14 @@ $ok33lib = $lib33.Contains('PROC_ARGS_MAX') -and $lib33.Contains('PROC_ARGS_TO')
     $lib33.Contains('exec 3<"$_pa_f"')
 $svc33 = [IO.File]::ReadAllText((Join-Path $Root 'service.sh'), [Text.Encoding]::UTF8)
 $ok33svc = $svc33.Contains('proc_args "$_pp"') -and $svc33.Contains('proc_sh_like "$_pp"')
-$act33 = [IO.File]::ReadAllText((Join-Path $Root 'action.sh'), [Text.Encoding]::UTF8)
-$ok33act = $act33.Contains('proc_args "$p"') -and $act33.Contains('proc_alive "$p"') -and
-    $act33.Contains('lib/proc.sh')
+# action.sh 已按「全自动、无人工入口」删除：不存在时本项视为成立，存在才校验它走的是有界封装。
+$ok33act = $true
+$actP33 = Join-Path $Root 'action.sh'
+if (Test-Path -LiteralPath $actP33) {
+    $act33 = [IO.File]::ReadAllText($actP33, [Text.Encoding]::UTF8)
+    $ok33act = $act33.Contains('proc_args "$p"') -and $act33.Contains('proc_alive "$p"') -and
+        $act33.Contains('lib/proc.sh')
+}
 $cl33 = [IO.File]::ReadAllText((Join-Path $Root 'clean.sh'), [Text.Encoding]::UTF8)
 $ok33cl = $cl33.Contains('CLEAN_ARGS_MAX') -and $cl33.Contains('head -c "$CLEAN_ARGS_MAX"')
 $fb33 = [IO.File]::ReadAllText((Join-Path $Root 'fallback.sh'), [Text.Encoding]::UTF8)

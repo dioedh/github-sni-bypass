@@ -279,18 +279,4 @@ meta_load() {
   return 0
 }
 
-# 状态行（页面 / 命令行共用）
-meta_status() {
-  _mv=$(printf '%s\n' "${GH_COVER:-}" | grep -c .)
-  _m6=$(printf '%s\n' "${GH_V6_COVER:-}" | grep -c .)
-  _mh_age=$((${GH_META_AGE:-0} / 3600))
-  case "${GH_META_SRC:-none}" in
-    meta)   _mh="云端网段 ${_mv} 条 + IPv6 ${_m6} 段（/meta 直连，${_mh_age} 小时前）" ;;
-    doh)    _mh="云端网段 ${_mv} 条 + IPv6 ${_m6} 段（/meta 经 DoH 打通，${_mh_age} 小时前）" ;;
-    ripe)   _mh="云端网段 ${_mv} 条 + IPv6 ${_m6} 段（RIPE ASN 前缀，${_mh_age} 小时前）" ;;
-    derive) _mh="本地派生网段 ${_mv} 条 + IPv6 ${_m6} 段（远端不可达，按在用 IP 折算）" ;;
-    stale)  _mh="网段 ${_mv} 条 + IPv6 ${_m6} 段，已过期 ${_mh_age} 小时（刷新失败，继续用旧值）" ;;
-    *)      _mh="无云端网段（仅按在用上游 IP 逐条覆盖）" ;;
-  esac
-  echo "$_mh"
-}
+# 原 meta_status()：唯一调用者是 action.sh 的状态回显，该入口已删除，按 §12 零引用即删。
