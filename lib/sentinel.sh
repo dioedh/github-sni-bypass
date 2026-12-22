@@ -50,7 +50,7 @@ STPID=/data/adb/github-sni-bypass/st.pid
 # 比我新的（残留/重复）直接清掉。启动方向单一，没有抢占竞态。
 _me=$$
 _peer=""
-for _p in $(ps -A -o PID,ARGS 2>/dev/null | grep -F "$MODDIR/lib/sentinel.sh" | grep -v grep | awk '{print $1}'); do
+for _p in $(ps -A -o PID,ARGS 2>/dev/null | grep -E "$MODDIR/[^ ]*sentinel\.sh" | grep -v grep | awk '{print $1}'); do
   [ "$_p" = "$_me" ] && continue
   if [ "$_p" -lt "$_me" ]; then
     _peer="$_p"

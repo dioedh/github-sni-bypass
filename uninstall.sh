@@ -17,7 +17,7 @@ if [ -f /data/adb/github-sni-bypass/st.pid ]; then
 fi
 # v3.1.0：只杀本模块的哨兵。裸匹配 sentinel.sh 会把 /data/adb/agh-coexist 的同名哨兵一起杀掉，
 # 卸载本模块却让隔壁模块失去自愈，属于跨模块误伤。
-for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/github-sni-bypass\/lib\/sentinel\.sh/ && !/awk/ {print $1}'); do
+for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/github-sni-bypass\/[^ ]*sentinel\.sh/ && !/awk/ {print $1}'); do
   kill -9 "$p" 2>/dev/null
 done
 

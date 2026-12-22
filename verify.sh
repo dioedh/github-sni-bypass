@@ -76,10 +76,10 @@ _cnt=$( _cnt_do() {
   _g=0
   for _f in /proc/[0-9]*; do
     _c=$(tr '\0' ' ' < "$_f/cmdline" 2>/dev/null)
-    case "$_c" in *"$1"*) case "$_c" in *" -c "*) ;; *) _g=$((_g+1)) ;; esac ;; esac
+    case "$_c" in *"$MOD/"*sentinel.sh*) case "$_c" in *" -c "*) ;; *) _g=$((_g+1)) ;; esac ;; esac
   done
   echo "$_g"
-}; _cnt_do "$MOD/lib/sentinel.sh" )
+}; _cnt_do "" )
 if [ "$_cnt" = "1" ]; then ck "进程 sentinel.sh" 0 "1 个实例"; else ck "进程 sentinel.sh" 1 "实例数 $_cnt（应为 1）"; fi
 _cnt=$( _cnt_do() {
   _g=0

@@ -140,7 +140,7 @@ if [ "${1:-}" = "--stop" ]; then
     proc_sh_like "$_pp" || continue
     _pcl=$(proc_args "$_pp") || continue
     case "$_pcl" in
-      *"$MODDIR/bin/ghrp"*|*"$MODDIR/bin/ciadpi"*|*"$MODDIR/lib/sentinel.sh"*)
+      *"$MODDIR/bin/ghrp"*|*"$MODDIR/bin/ciadpi"*|*"$MODDIR/"*"sentinel.sh"*)
         kill -9 "$_pp" 2>/dev/null ;;
     esac
   done
@@ -449,7 +449,7 @@ fi
 # 只认 /data/adb/modules/github-sni-bypass/lib/sentinel.sh 这一个路径，
 # 不动隔壁 agh-coexist 的同名脚本。
 if [ -z "$GHSNI_NO_SENTINEL" ]; then
-  _old=$(ps -A -o PID,ARGS 2>/dev/null | grep -F "$MODDIR/lib/sentinel.sh" | grep -v grep | awk -v me="$$" '$1 != me {print $1}')
+  _old=$(ps -A -o PID,ARGS 2>/dev/null | grep -E "$MODDIR/[^ ]*sentinel\.sh" | grep -v grep | awk -v me="$$" '$1 != me {print $1}')
   if [ -n "$_old" ]; then
     for _p in $_old; do kill -9 "$_p" 2>/dev/null; done
     log "清理重复哨兵：$(echo $_old | tr '\n' ' ')"
