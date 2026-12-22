@@ -301,6 +301,9 @@ var (
 	// dialSem 是全局拨号闸，容量 dialMax。拨号握手在飞数超过上限的候选排队等令牌，
 	// 排队不占单条 3s 拨号预算；请求被前台取消时立即退出等待，不留在队列里。
 	dialSem = make(chan struct{}, dialMax)
+	// warmLinkMu/warmLinkAt：切网撞参的去重状态（稳定窗内只撞一次，见 warmLink）。
+	warmLinkMu sync.Mutex
+	warmLinkAt time.Time
 )
 
 // procStart：进程启动时刻。用来区分「还在开机窗口」与「运行中切网」，
@@ -3406,9 +3409,60 @@ func (p *proxy) watchLink(domains []string, every time.Duration) {
 		log.Printf("链路切换：%s → %s，出口落定在 %s，清空连接池与选路记忆并重新选路", last, cur, eg)
 		last = cur
 		p.resetLinkState(domains)
+		// 切网后 ciadpi 的分片参数还停在旧链路，立即撞一轮新链路参数（异步，见 warmLink）。
+		go p.warmLink(domains)
 		// 稳定窗从「出口落定」起算：换手期的宽容判断要覆盖的是落定之后那段。
 		atomic.StoreInt64(&p.linkAt, time.Now().UnixNano())
 	}
+}
+
+// warmLink 切网后撞参：ciadpi 的分片参数按「目标 IP」缓存在内存里（-u 3600），
+// -y 那份表开机被截断、退出也不回写，所以它从来不知道「链路变了」这回事。
+// 切网后旧链路学到的分片参数在新链路上失效（GFW 检测点/路径变了），TLS 握手被
+// GFW 静默掐断，请求只能在首响应预算上挂死——验收第 5 项「切回 WiFi 15s/000、
+// 二枪回不到 0.1s」的根因就是这一层，6.0.7 只修了「建连旧出口」，没修它。
+//
+// 修法：resetLinkState 清完选路记忆后，这里对走真实 GitHub 边缘的域并发做一轮
+// 「只握手、不发请求」的轻量 TLS（dialUpstream 握手成功即关），把新链路的分片
+// 参数先撞进 ciadpi 缓存。撞参同时触发竞速重选优边，所以切网后用户首枪就是
+// 「热参数 + 热优边」，不用再替用户现场撞第一枪。
+func (p *proxy) warmLink(domains []string) {
+	// 切网抖动（WiFi 关→蜂窝→WiFi 连加 IPv6）会在几百 ms 内连触发多次 linkSig 变化，
+	// 每次 resetLinkState 都全量撞参是浪费；稳定窗（30s）内只撞一次。
+	warmLinkMu.Lock()
+	if time.Since(warmLinkAt) < linkSettleWindow {
+		warmLinkMu.Unlock()
+		return
+	}
+	warmLinkAt = time.Now()
+	warmLinkMu.Unlock()
+
+	// 与 warmup.sh 的 ST_WARMUP_PARA 同口径：并发压在 ciadpi 连接上限之下，
+	// 既不打满 ciadpi，也把「域数 × 单域耗时」摊成「域数 / 路数 × 单域耗时」。
+	const para = 6
+	sem := make(chan struct{}, para)
+	var wg sync.WaitGroup
+	for _, h := range domains {
+		h := h
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			// 只握手、不读正文：撞参发生在 ClientHello 分片这一步，握手成功即已学下。
+			// 6s 上限与 warmup.sh 的 -m 8 同量级；单域撞不出不判死，交给首枪竞速兜底。
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			c, ip, err := p.dialUpstream(ctx, h)
+			if err == nil {
+				log.Printf("切网撞参：%s → %s 已重学新链路分片参数", h, ip)
+				c.Close()
+			} else {
+				log.Printf("切网撞参：%s 未完成（%v），不判死，交由首枪竞速", h, err)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // linkSig 是链路指纹：所有 up 且非回环网卡的「名字=地址」，排序后拼起来。
