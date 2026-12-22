@@ -27,16 +27,24 @@ App / 浏览器
 
 ## 权威 IP 从哪来，怎么用
 
-这一环最容易被误解，说清楚：**权威的只有“网段”，不是“单个 IP”。**
+这一环最容易被误解，先说结论：**权威的是“网段”，不是“单个 IP”。**
 
-| 环节 | 来源 | 说明 |
-|---|---|---|
-| 权威网段 | `https://api.github.com/meta` | 唯一联网源（`lib/meta.sh`），12 小时刷新一次 |
-| 落盘 | `meta.cidrs` / `meta6.cidrs` / `meta.raw.json` | v4 段 164 行、v6 前缀、原始 JSON |
-| 备份镜像 | Gitee `jiulang/fast-github` 的 `FastGithub/meta.json` | 只在官方拉不到时用 |
-| 不联网 | 模块内已有数据折算 /24 | 只保证覆盖集不空，不引入新段 |
+数据源只有一个 JSON，两种读法：
 
-那份 JSON 是 GitHub 官方声明的全部网段，按 `web`、`api`、`git`、`pages`、`packages`、`hooks`、`actions`、`codespaces`、`copilot` 等分组。
+- **人读**：[GitHub 官方 IP 网段说明](https://docs.github.com/zh/authentication/keeping-your-account-and-data-secure/about-githubs-ip-addresses) —— 表格版，按 web / api / git / hooks 分组，点开就能看
+- **机器读**：[`api.github.com/meta`](https://api.github.com/meta) —— 模块 `lib/meta.sh` 用的就是它，12 小时刷一次；浏览器直接打开不会跳页面，回的就是一份 JSON
+
+那份 JSON 现在有 `web`、`api`、`git`、`pages`、`packages`、`hooks`、`actions`、`codespaces`、`copilot` 等分组，全量约 7800 条段，其中 `actions` 一个组就占 7475 条。模块不搬全量，只把网页访问会落到的部分归并落盘：
+
+| 文件 | 内容 |
+|---|---|
+| `meta.cidrs` | 归并后的 IPv4 段，164 行 |
+| `meta6.cidrs` | 归并后的 IPv6 前缀 |
+| `meta.raw.json` | 官方原始 JSON，备查 |
+
+**主页不逐条列网段，是因为它会变。** GitHub 一调段，写死在文档里的那份就过时，而模块每 12 小时跟着变。想看当前真正生效的，手机上直接读：`cat /data/adb/github-sni-bypass/meta.cidrs`。
+
+另外两路只在官方拉不到时顶上：备份镜像是 Gitee `jiulang/fast-github` 的 `FastGithub/meta.json`；完全不联网时用模块内已有数据折算 /24，只保证覆盖集不空，不引入新段。
 
 **具体用哪几个 IP，这个 API 不管。** 模块从当前网络的系统 DNS 取 A/AAAA（换网立即重读，不用任何第三方公共 DNS），剔掉回环、私网、保留段，再两枪实测判活（TCP 预筛 + 带 CA 校验的 GET），按耗时排序取前几条。
 
