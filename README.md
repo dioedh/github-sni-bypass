@@ -29,10 +29,11 @@ App / 浏览器
 
 这一环最容易被误解，先说结论：**权威的是“网段”，不是“单个 IP”。**
 
-数据源只有一个 JSON，两种读法：
+数据源只有一个 JSON，三种读法：
 
-- **人读**：[GitHub 官方 IP 网段说明](https://docs.github.com/zh/authentication/keeping-your-account-and-data-secure/about-githubs-ip-addresses) —— 表格版，按 web / api / git / hooks 分组，点开就能看
-- **机器读**：[`api.github.com/meta`](https://api.github.com/meta) —— 模块 `lib/meta.sh` 用的就是它，12 小时刷一次；浏览器直接打开不会跳页面，回的就是一份 JSON
+- **看当前网段（实时）**：[`META.md`](META.md) —— 由 Actions 每天从官方拉取重建，点开就是最新一次数据的表格：分组、条数、样例
+- **官方原始接口**：[`api.github.com/meta`](https://api.github.com/meta) —— 模块 `lib/meta.sh` 用的就是它，12 小时刷一次；浏览器直接打开回的是 JSON，不跳页面
+- **官方说明页**：[GitHub IP 网段说明](https://docs.github.com/zh/authentication/keeping-your-account-and-data-secure/about-githubs-ip-addresses) —— 表格版，讲每个分组的用途
 
 那份 JSON 现在有 `web`、`api`、`git`、`pages`、`packages`、`hooks`、`actions`、`codespaces`、`copilot` 等分组，全量约 7800 条段，其中 `actions` 一个组就占 7475 条。模块不搬全量，只把网页访问会落到的部分归并落盘：
 
