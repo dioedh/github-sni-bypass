@@ -208,14 +208,6 @@ ipt_uid0_cnt() {
 # root 自己的探测连接于是被本模块抓走 → 自环 → 代理全 000，而直连对照正常。
 # 根因不是某一次插入的序号写错，而是「链序」这件事从来没人负责收口。这里补上：
 # 规则重建完必须校验一次，RETURN 不在任何 REDIRECT 之前就地把链序拉正。
-ipt_uid0_pos() { # 返回正向 uid0 RETURN 的行号，没有则空
-  # v6.0.6：必须排除 `!owner UID match 0`。166 条 443 规则都是「! --uid-owner 0」，
-  # -L 显示成 `!owner UID match 0`，裸 /owner UID match 0/ 会先命中它们，取到的是分流条行号。
-  # 不能写成 /!/{next}：例外规则自身带 `! --dport 53`（显示为 dpt:!53），含 ! 但不是负向 uid 匹配。
-  iptables -t nat -L OUTPUT -n --line-numbers 2>/dev/null \
-    | awk '$0 ~ /owner UID match 0/ && $0 !~ /!owner UID match/ && $0 ~ /RETURN/ {print $1; exit}'
-}
-
 ipt_uid0_ensure() { # 0=链序正确 1=已纠正 2=无需处理（没有本模块规则）
   # v6.0.5：判据必须排除「本模块自己的 uid 专用分流条」。
   # `-A OUTPUT ! -d 127.0.0.0/8 -p tcp -m owner --uid-owner 2000 --dport 443 -j REDIRECT --to-ports 1081`
