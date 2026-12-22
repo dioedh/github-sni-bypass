@@ -5,7 +5,7 @@
 param([switch]$NoBump, [switch]$Bump, [string]$Root)
 
 $ErrorActionPreference = 'Stop'
-if (-not $Root) { $Root = $PSScriptRoot }
+if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
 $Root = (Resolve-Path -LiteralPath $Root).Path
 $DistDir = Join-Path $Root 'dist'
 
