@@ -46,8 +46,18 @@
 
 ## 兼容
 
-Magisk / KernelSU / APatch 的 zip 型模块，arm64 设备，Android 14+ 实测；证书库按 APEX 与 `/system` 两条路径同时挂载。
+**自测底座**：一加 PKR110（arm64-v8a），Android 15（SDK 35），ColorOS V15.0.2，面具用 Magisk。下面所有兼容结论都出自这一台机器、这一个系统版本，别的组合没有实测。
 
-- 只处理 GitHub 相关域名，不做全局代理。
+**面具**：zip 型模块，Magisk / KernelSU / APatch 都能装。
+
+- Magisk：常规版本可用，27 及以上走 Atomic Mount 路径；
+- KernelSU：要求 v0.6.6+；
+- APatch：按 KernelSU 同一套处理。
+
+**系统**：按 AOSP 证书体系设计。自签 CA 同时 bind 到 `/system/etc/security/cacerts` 与 `/apex/com.android.conscrypt/cacerts` 两条路径，并给每个已启动应用的 mount namespace 单独挂一份，所以走系统 Conscrypt 的 Chrome、系统浏览器、WebView 都能信任本模块的根证书。按 Android 14+ 设计，14 / 15 可用；Android 13 及以下证书库布局不同，未适配。自带独立 trust store 的浏览器与 App 仍可能报证书不受信任。
+
+**没测过的系统**：MIUI / HyperOS、OriginOS、Flyme 这类深度定制系统一律没自测，不承诺可用。它们改过证书库位置、WebView 内核与权限模型，接管证书之后最典型的表现是**微信小程序全部打不开、系统自带浏览器的搜索框点不出来、内置 WebView 页面白屏**——这是定制系统的证书链没跟上，不是模块在代理这些流量（模块只碰 GitHub 相关域名）。遇到先卸载模块重启，确认现象是否消失，再判断是不是本模块引起。
+
+- 只处理 GitHub 相关域名，不做全局代理，其它 App 的上网路径不动。
 - 不内置任何订阅、节点或令牌；上游候选均由公开解析与官方 meta 段派生，不含私有凭证。
-- 问题排查看 `/data/adb/ghsni/log`，卸载会一并清掉该数据目录。
+- 问题排查看 `/data/adb/github-sni-bypass/log`，卸载会一并清掉该数据目录。
