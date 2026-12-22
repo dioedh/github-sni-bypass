@@ -1308,12 +1308,12 @@ hint_get() {
   if [ -n "$_hg_fast" ]; then
     _hg_ft=$_hg_f.$$
     printf '%s\n' "$_hg_fast" > "$_hg_ft" 2>/dev/null && mv -f "$_hg_ft" "$_hg_f" 2>/dev/null
-    chmod 644 "$_hg_f" 2>/dev/null
+    chmod 755 "$_hg_f" 2>/dev/null
     # 第二段：后台按同一份系统 DNS 清单做实测收敛，跑完覆盖（失败保留 fast 表）。
     ( _hg_bg=$(hint_build); [ -n "$_hg_bg" ] || exit 0
       _hg_bt=$_hg_f.$$
       printf '%s\n' "$_hg_bg" > "$_hg_bt" 2>/dev/null && mv -f "$_hg_bt" "$_hg_f" 2>/dev/null
-      chmod 644 "$_hg_f" 2>/dev/null ) >/dev/null 2>&1 &
+      chmod 755 "$_hg_f" 2>/dev/null ) >/dev/null 2>&1 &
     cat "$_hg_f"
     return 0
   fi
@@ -1323,7 +1323,7 @@ hint_get() {
     # 落盘必须带行尾换行：池是多行文本，写方不带换行时消费方的 `while read`
     # 会丢掉最后一行（purity 清洗因此把整池清成 0 字节）。
     printf '%s\n' "$_hg_new" > "$_hg_t" 2>/dev/null && mv -f "$_hg_t" "$_hg_f" 2>/dev/null
-    chmod 644 "$_hg_f" 2>/dev/null
+    chmod 755 "$_hg_f" 2>/dev/null
     printf '%s\n' "$_hg_new"
   elif [ -s "$_hg_f" ]; then
     # 本轮构建为空（启动早期 meta/DoH 未就绪、或全部候选一时探死）时，
@@ -1376,7 +1376,7 @@ seed_get() {
   _sg_new=$(seed_build)
   if [ -n "$_sg_new" ]; then
     printf '%s' "$_sg_new" > "$_sg_f.$$" 2>/dev/null && mv -f "$_sg_f.$$" "$_sg_f" 2>/dev/null
-    chmod 644 "$_sg_f" 2>/dev/null
+    chmod 755 "$_sg_f" 2>/dev/null
     printf '%s' "$_sg_new"
   elif [ -s "$_sg_f" ]; then
     # 本轮种子为空但旧种子非空：沿用旧值，不删兜底后端（同 hint_get 的防空池保护）。
@@ -1424,7 +1424,7 @@ hint_refresh() {
     else
       printf '%s\n' "$_hr_new" > "$_hr_t" 2>/dev/null && mv -f "$_hr_t" "$_hr_f" 2>/dev/null
     fi
-    chmod 644 "$_hr_f" 2>/dev/null
+    chmod 755 "$_hr_f" 2>/dev/null
   fi
   # seed 是整表的派生物，单域补位不动它
   if [ -z "$_hrf_doms" ]; then
@@ -1432,7 +1432,7 @@ hint_refresh() {
     if [ -n "$_sg_new" ]; then
       _sg_f=$STATE_DIR/seed
       printf '%s' "$_sg_new" > "$_sg_f.$$" 2>/dev/null && mv -f "$_sg_f.$$" "$_sg_f" 2>/dev/null
-      chmod 644 "$_sg_f" 2>/dev/null
+      chmod 755 "$_sg_f" 2>/dev/null
     fi
   fi
   # 只释放本次持锁的那一份；嵌套调用（HINT_REFRESH_LOCKED 已置）不动别人的锁

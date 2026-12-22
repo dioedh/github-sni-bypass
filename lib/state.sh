@@ -46,7 +46,7 @@ store_put() {
   # 只判 -s 不够：空串会写进一个换行，1 字节同样是 -s 为真，照样把原文件清成空行。
   # 所以必须确认里面有实字符，否则视为这次没有新内容，直接放弃、原文件原样保留。
   if [ -s "$_sp_t" ] && grep -q '[^[:space:]]' "$_sp_t" 2>/dev/null; then
-    chmod 644 "$_sp_t" 2>/dev/null
+    chmod 755 "$_sp_t" 2>/dev/null
     mv -f "$_sp_t" "$_sp_f" 2>/dev/null && return 0
   fi
   rm -f "$_sp_t" 2>/dev/null

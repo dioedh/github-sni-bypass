@@ -109,7 +109,7 @@ rs_bind() {
   umount /system/etc/hosts 2>/dev/null
   rs_mounted && return 0
   mount -o bind "$RS_WORK" /system/etc/hosts 2>/dev/null || return 1
-  chmod 644 /system/etc/hosts 2>/dev/null
+  chmod 755 /system/etc/hosts 2>/dev/null
   # bind 会沿用源文件的 SELinux 标签：RS_WORK 位于 /data/adb 下，标签是 adb_data_file，
   # 直接沿用后 netd 无权读取整份 hosts（读取静默失败，所有受管域回落真实 DNS，拿到真实
   # IP 裸连被阻断，现场就表现为 GitHub 全站打不开）。挂完必须把标签标回 system_file。

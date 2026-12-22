@@ -37,7 +37,7 @@ ghrp_start() {
   # 日志落点由 lib/state.sh 的 GHLOG_PATH 给（/data/local/tmp，uid2000 可写）。
   # 旧实现放在 $STATE_DIR 下：/data/adb 是 0700 root，降权后的 ghrp 打不开，
   # 首次轮转把 fd 关掉后就再也重开不了，日志永久静默。
-  : >> "$GHLOG_PATH" 2>/dev/null; chown 2000:2000 "$GHLOG_PATH" 2>/dev/null; chmod 0600 "$GHLOG_PATH" 2>/dev/null
+  : >> "$GHLOG_PATH" 2>/dev/null; chown 2000:2000 "$GHLOG_PATH" 2>/dev/null; chmod 0755 "$GHLOG_PATH" 2>/dev/null
   for p in $(pidof ghrp); do kill -9 "$p" 2>/dev/null; done
   _i=0
   while [ $_i -lt 15 ] && [ -n "$(pidof ghrp)" ]; do sleep 0.2; _i=$((_i+1)); done
@@ -83,7 +83,7 @@ ghrp_start() {
   # 先清旧副本再写：上一轮被杀时留下的快照不该继续被任何人读到（shell_data_file 对其他应用可读）。
   rm -f "$_gp_live" 2>/dev/null
   cp -f /data/adb/github-sni-bypass/hint-all "$_gp_live" 2>/dev/null
-  chmod 0644 "$_gp_live" 2>/dev/null
+  chmod 0755 "$_gp_live" 2>/dev/null
   # 日志时间：Android 没有 /etc/localtime，/system/usr/share/zoneinfo 只有打包的 tzdata 单文件，
   # GOOS=linux 交叉编译的 Go 读不到 IANA 条目，time.Local 一律回落 UTC，日志比 busybox date
   # 早 8 小时。实测 2026-12-19：TZ=Asia/Shanghai、TZ=UTC-8、ZONEINFO=zoneinfo.zip、TZ 指 tzdata

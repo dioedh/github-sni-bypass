@@ -1876,8 +1876,16 @@ type dialFlight struct {
 // 这是唯一能直接问到「内核此刻认为出口是哪张网、源地址是什么」的廉价手段；
 // 读 /proc/net/route 在 Android 策略路由下只给主表，看不见 per-uid 选路，不可用。
 // 返回空串表示此刻没有可用默认路由（网卡换手中、飞行模式等）。
-func egressIP() string {
-	c, err := net.Dial("udp4", "223.5.5.5:53")
+//
+// 探测目标必须来自运行时数据（-seed 给的最后兜底上游），不能写死某个公网地址：
+// 本模块的判据里「Go 源码不得出现 IP 字面量」是硬约束，写死一个探测目标等于把
+// 某个第三方地址固化进二进制。UDP connect 不发包，目标是否可达与本函数无关，
+// 只借它触发一次内核路由查找，所以用 seed 里任意一条都成立。
+func (p *proxy) egressIP() string {
+	if len(p.seed) == 0 || p.seed[0] == "" {
+		return ""
+	}
+	c, err := net.Dial("udp4", net.JoinHostPort(p.seed[0], "53"))
 	if err != nil {
 		return ""
 	}
@@ -1900,12 +1908,12 @@ func egressIP() string {
 //
 // 所以「建连时赌出口」本身就是缺陷：清连接池只能扔掉已经建好的，扔不掉正在建的。
 // 唯一可靠的口径是拿出口地址当事实源——连续两次一致才认为新出口已经落定。
-func waitEgressStable(max time.Duration) string {
+func (p *proxy) waitEgressStable(max time.Duration) string {
 	deadline := time.Now().Add(max)
 	last := ""
 	for {
 		time.Sleep(120 * time.Millisecond)
-		cur := egressIP()
+		cur := p.egressIP()
 		if cur != "" && cur == last {
 			return cur
 		}
@@ -1920,7 +1928,7 @@ func (p *proxy) dialUpstream(ctx context.Context, host string) (net.Conn, string
 	// 换手期不在「即将废弃的出口」上建连，见 waitEgressStable 的现场注释。
 	// 预算 1.5s：实测出口落定需 0.3–1.0s，最坏 1.5s 后仍抖也照常拨号，不把请求堵死。
 	if p.linkSettling() {
-		waitEgressStable(1500 * time.Millisecond)
+		p.waitEgressStable(1500 * time.Millisecond)
 	}
 	p.flyMu.Lock()
 	if p.fly == nil {
@@ -3394,7 +3402,7 @@ func (p *proxy) watchLink(domains []string, every time.Duration) {
 		atomic.StoreInt64(&p.linkAt, time.Now().UnixNano())
 		// 再等出口真正落定（见 waitEgressStable）。清池要清在「新出口已定」之后：
 		// 早清只是把旧连接扔掉，紧接着的拨号又会建在旧出口上，等于没清。
-		eg := waitEgressStable(3 * time.Second)
+		eg := p.waitEgressStable(3 * time.Second)
 		log.Printf("链路切换：%s → %s，出口落定在 %s，清空连接池与选路记忆并重新选路", last, cur, eg)
 		last = cur
 		p.resetLinkState(domains)

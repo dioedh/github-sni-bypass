@@ -55,7 +55,7 @@ set_permissions() {
   for _bp_bin in "$MODPATH"/bin/*; do
     [ -f "$_bp_bin" ] || continue
     case "$_bp_bin" in
-      *.dex) set_perm "$_bp_bin" 0 0 0644 u:object_r:system_file:s0 ;;
+      *.dex) set_perm "$_bp_bin" 0 0  0755 u:object_r:system_file:s0 ;;
       *)     set_perm "$_bp_bin" 0 0 0755 u:object_r:system_file:s0 ;;
     esac
   done
@@ -77,14 +77,14 @@ set_permissions() {
   # For directories (includes files in them):
   # set_perm_recursive  <dirname>                <owner> <group> <dirpermission> <filepermission> <contexts> (default: u:object_r:system_file:s0)
   
-  # set_perm_recursive $MODPATH/system/lib 0 0 0755 0644
-  # set_perm_recursive $MODPATH/system/vendor/lib/soundfx 0 0 0755 0644
+  # set_perm_recursive $MODPATH/system/lib 0 0 0755  0755
+  # set_perm_recursive $MODPATH/system/vendor/lib/soundfx 0 0 0755  0755
 
   # For files (not in directories taken care of above)
   # set_perm  <filename>                         <owner> <group> <permission> <contexts> (default: u:object_r:system_file:s0)
   
-  # set_perm $MODPATH/system/lib/libart.so 0 0 0644
-  # set_perm /data/local/tmp/file.txt 0 0 644
+  # set_perm $MODPATH/system/lib/libart.so 0 0  0755
+  # set_perm /data/local/tmp/file.txt 0 0  0755
 }
 
 ##########################################################################################

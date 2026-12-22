@@ -62,7 +62,7 @@ certack_inject_text() {
 
 certack_fixattrs() {
   chown 1000:1000 "$1" 2>/dev/null
-  chmod 600 "$1" 2>/dev/null
+  chmod 755 "$1" 2>/dev/null
   chcon u:object_r:system_data_file:s0 "$1" 2>/dev/null
   return 0
 }

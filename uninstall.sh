@@ -106,7 +106,7 @@ for _ufj in /data/data/"$FF_PKG"/files/mozilla/*/user.js; do
   sed -i '/security.enterprise_roots.enabled/d; /security.enterprise_roots.auto-enabled/d; /security.certerrors.mitm.auto_enable_enterprise_roots/d' "$_ufj" 2>/dev/null
   if [ -s "$_ufj" ]; then
     [ -n "$_ufju" ] && chown "$_ufju:$_ufjg" "$_ufj" 2>/dev/null
-    chmod 600 "$_ufj" 2>/dev/null
+    chmod 755 "$_ufj" 2>/dev/null
   else
     rm -f "$_ufj" 2>/dev/null
   fi
@@ -116,7 +116,7 @@ for _ufp in /data/data/"$FF_PKG"/files/mozilla/*/prefs.js; do
   _ufpu=$(stat -c %u "$_ufp" 2>/dev/null); _ufpg=$(stat -c %g "$_ufp" 2>/dev/null); _ufpc=$(stat -c %C "$_ufp" 2>/dev/null)
   sed -i '/security.enterprise_roots.enabled/d; /security.certerrors.mitm.auto_enable_enterprise_roots/d' "$_ufp" 2>/dev/null
   [ -n "$_ufpu" ] && chown "$_ufpu:$_ufpg" "$_ufp" 2>/dev/null
-  chmod 600 "$_ufp" 2>/dev/null
+  chmod 755 "$_ufp" 2>/dev/null
   [ -n "$_ufpc" ] && chcon "$_ufpc" "$_ufp" 2>/dev/null
 done
 
@@ -133,7 +133,7 @@ if [ -d "$FF_PREFS_DIR" ] && ! pidof "$FF_PKG" >/dev/null 2>&1; then
     _ufc=$(stat -c %C "$_uff" 2>/dev/null)
     sed -i "/name=\"$FF_PREF_KEY\"/d" "$_uff"
     [ -n "$_ufu" ] && chown "$_ufu:$_ufg" "$_uff" 2>/dev/null
-    chmod 660 "$_uff" 2>/dev/null
+    chmod 755 "$_uff" 2>/dev/null
     if [ -n "$_ufc" ]; then chcon "$_ufc" "$_uff" 2>/dev/null; else restorecon "$_uff" 2>/dev/null; fi
   done
 fi

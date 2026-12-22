@@ -270,7 +270,7 @@ ghrp_health_guard() {
         hint_refresh $hg_badlist $hg_asset_list
         # 热快照必须落在 /data/local/tmp：/data/adb 下 adb_data_file 标签，uid2000 的 ghrp 读不到
         cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni/hint 2>/dev/null
-        chmod 0644 /data/local/tmp/ghsni/hint 2>/dev/null
+        chmod 0755 /data/local/tmp/ghsni/hint 2>/dev/null
       ) >/dev/null 2>&1 &
     fi
     # 落地状态不在这里判：本函数的探针带 --resolve 钉回 127.0.0.1，hosts 没接管时它照样全通，
@@ -293,7 +293,7 @@ ghrp_health_guard() {
   hint_refresh
   # 快照热文件放 /data/local/tmp：/data/adb 下是 adb_data_file 标签，降权到 uid2000 的 ghrp 读不到（实测 EACCES）。
   cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni/hint 2>/dev/null
-  chmod 0644 /data/local/tmp/ghsni/hint 2>/dev/null
+  chmod 0755 /data/local/tmp/ghsni/hint 2>/dev/null
   _hg_carry=$(cat /data/adb/github-sni-bypass/hint.carry 2>/dev/null)
   [ -n "$_hg_carry" ] && log "本轮 $_hg_carry 个域本轮候选全灭，按域覆盖保持沿用上轮已验活条目"
   if [ -z "$(pidof ghrp)" ]; then
@@ -375,7 +375,7 @@ hint_periodic_guard() {
     hint_refresh
     # 热快照必须落在 /data/local/tmp：/data/adb 下 adb_data_file 标签，uid2000 的 ghrp 读不到
     cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni/hint 2>/dev/null
-    chmod 0644 /data/local/tmp/ghsni/hint 2>/dev/null
+    chmod 0755 /data/local/tmp/ghsni/hint 2>/dev/null
     _hpg_carry=$(cat /data/adb/github-sni-bypass/hint.carry 2>/dev/null)
     [ -n "$_hpg_carry" ] && log "周期刷新：$_hpg_carry 个域本轮候选全灭，按域覆盖沿用上轮已验活条目"
     log "候选池周期全量刷新完成"

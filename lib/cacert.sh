@@ -90,7 +90,7 @@ build_store() {
   cp -a "$SRC"/. "$STORE_NEW"/ 2>/dev/null
   cp -f "$CA_PEM" "$STORE_NEW/$HASH" 2>/dev/null
   chmod 755 "$STORE_NEW" 2>/dev/null
-  chmod 644 "$STORE_NEW/$HASH" 2>/dev/null
+  chmod 755 "$STORE_NEW/$HASH" 2>/dev/null
   chown -R 1000:1000 "$STORE_NEW" 2>/dev/null
 
   # 回读校验：既要张数够，也要真正落成 PEM 且与 ca.crt 一致。
