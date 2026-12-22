@@ -232,7 +232,13 @@ func (p *proxy) mirrorFetch(r *http.Request, out *http.Request, host, station st
 	// 镜像站对某些文件本身就是 404（实测 githubassets 的 tile-gradient webp、favicon），
 	// 这类不算「镜像坏了」，但也不该把 404 当最终答案——直连再试一次，
 	// 直连若也 404 才是真不存在。5xx/429 同理。
+	// 硬镜像域（objects / release-assets）例外：那两族直连拿不到字节（Fastly 被墙），
+	// 镜像就是唯一上游。镜像回 4xx/5xx 就是最终答案，直接透传，回落直连只会白等超时
+	// （现场：objects 根路径镜像回 404 → 回落直连 → 12s 超时，而正确行为是 404 秒回）。
 	if resp.StatusCode >= 400 {
+		if isAssetHost(host) {
+			return resp, nil
+		}
 		code := resp.StatusCode
 		resp.Body.Close()
 		log.Printf("镜像回 %d，走直连 host=%s station=%s uri=%q", code, host, station, r.RequestURI)
