@@ -210,10 +210,50 @@ func cacheable(r *http.Request, status int, hdr http.Header) bool {
 			return false
 		}
 	}
+	// 下载物不进存储：release 资产、源码包、LFS 对象，以及任何 attachment /
+	// 压缩类型的响应。它们按仓库分叉、按版本换 URL，客户端下完就不再回看，
+	// 存进来只会把 128MB 挤满，把会复用的页面资源（JS/CSS/图片）淘汰掉。
+	if isDownload(host, r, hdr) {
+		return false
+	}
 	if _, ok := cacheRespOK(hdr); !ok {
 		return false
 	}
 	return true
+}
+
+// isDownload 判定「这份响应是下载物，不该落进本地存储」。
+// 三类互相独立的事实，任一命中即排除，不靠路径猜测：
+//  1) 归档域：源码包（codeload）、release 资产与 LFS 对象（release-assets / objects）；
+//  2) 响应头写明 Content-Disposition: attachment；
+//  3) 压缩 / 归档类型，或路径以压缩后缀结尾。
+func isDownload(host string, r *http.Request, hdr http.Header) bool {
+	switch host {
+	case "codeload.github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com":
+		return true
+	}
+	if strings.Contains(strings.ToLower(hdr.Get("Content-Disposition")), "attachment") {
+		return true
+	}
+	ct := strings.ToLower(hdr.Get("Content-Type"))
+	for _, t := range []string{
+		"application/octet-stream",
+		"application/zip",
+		"application/x-gzip",
+		"application/gzip",
+		"application/x-tar",
+	} {
+		if strings.HasPrefix(ct, t) {
+			return true
+		}
+	}
+	p := strings.ToLower(r.URL.Path)
+	for _, e := range []string{".zip", ".tar.gz", ".tgz", ".tar", ".7z", ".gz"} {
+		if strings.HasSuffix(p, e) {
+			return true
+		}
+	}
+	return false
 }
 
 // cacheKey：域 + 路径 + query 折叠成 16 字节十六进制。
