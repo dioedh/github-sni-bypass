@@ -107,6 +107,29 @@ Magisk 常规版本能用，27 及以上走 Atomic Mount 路径，这是唯一�
 
 **没测过的系统**：MIUI / HyperOS、OriginOS、Flyme 这类深度定制系统一律没自测，不承诺可用。它们改过证书库位置、WebView 内核与权限模型，接管证书之后最典型的表现是**微信小程序全部打不开、系统自带浏览器的搜索框点不出来、内置 WebView 页面白屏**——这是定制系统的证书链没跟上，不是模块在代理这些流量（模块只碰 GitHub 相关域名）。遇到先卸载模块重启，确认现象是否消失，再判断是不是本模块引起。
 
+## 与 DNS 拦截模块共存（AdGuard Home 等）
+
+装了 AdGuard Home 这类 DNS 过滤模块时，它会把 53 端口整体接管（`REDIRECT --to-ports <它的 DNS 口>`），并按订阅名单过滤。订阅里普遍把 `collector.github.com`、`copilot-telemetry.githubusercontent.com`、部分 `*.github.io` 当追踪器或恶意页拦掉，于是换网、冷启动这类需要重新解析的时刻，对应的 GitHub 域会因为拿不到地址而 502。
+
+放行只需要在它的自定义规则里写一行正则例外：
+
+```
+@@/github/$important
+```
+
+路径：管理页 → 过滤器 → 自定义过滤规则 → 粘贴这一行 → 保存。管理口每次开机会随机（模块 `service.sh` 会重写端口），实际端口看 `/data/adb/agh/bin/AdGuardHome.yaml` 里 `http:` 下的 `address`。
+
+![AdGuard Home 自定义规则：填入 @@/github/$important 后保存](docs/adguard-custom-rules.webp)
+
+- `@@` 是例外规则，`/github/` 按正则匹配，**域名里含 `github` 的全部放行**：`github.com`、`githubusercontent.com`、`githubassets.com`、`githubapp.com`、`github.dev`、`github.blog`、`githubstatus.com`、`githubcopilot.com`、`github.io` 及其所有子域，一条覆盖全族，订阅以后新增的 GitHub 规则也会被压住。
+- `$important` 不能省：带该修饰的例外规则优先于任何不带它的拦截规则。
+- 别写成 `@@||github.com^` —— 那只覆盖 `github.com` 一个注册域，`githubusercontent.com` 这些同属 GitHub 的域仍然会被拦。
+- 放行范围按字符串判定，所以 `github` 只出现在“名字里”。若受管域名里将来加入不含 `github` 字样的域（如 `ghcr.io`），要另外补一条对应的例外。
+
+验证：在它的查询日志里搜 `collector-cdn.github.com`，状态应为“允许”；再搜 `doubleclick.net`，应仍为“拦截”，说明只放行了 GitHub、没有削弱广告拦截。
+
+一点前提要说清：53 被它接管后，本模块的解析也由它代答（它再往自己的 DoH 上游问）。它进程停止的那几秒，解析会短暂失败，此时模块只能靠已落盘的候选快照继续选路。这是共享 DNS 管道的固有前提，不是规则能消除的。
+
 ## 边界
 
 - 只处理 GitHub 相关域名，不做全局代理，其它 App 的上网路径不动。
