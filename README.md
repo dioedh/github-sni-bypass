@@ -119,7 +119,7 @@ Magisk 常规版本能用，27 及以上走 Atomic Mount 路径，这是唯一�
 
 路径：管理页 → 过滤器 → 自定义过滤规则 → 粘贴这一行 → 保存。管理口每次开机会随机（模块 `service.sh` 会重写端口），实际端口看 `/data/adb/agh/bin/AdGuardHome.yaml` 里 `http:` 下的 `address`。
 
-![AdGuard Home 自定义规则：填入 @@/github/$important 后保存](docs/adguard-custom-rules.webp)
+<p align="center"><img src="docs/adguard-custom-rules.webp" width="300" alt="AdGuard Home 自定义规则：填入 @@/github/$important 后保存"></p>
 
 - `@@` 是例外规则，`/github/` 按正则匹配，**域名里含 `github` 的全部放行**：`github.com`、`githubusercontent.com`、`githubassets.com`、`githubapp.com`、`github.dev`、`github.blog`、`githubstatus.com`、`githubcopilot.com`、`github.io` 及其所有子域，一条覆盖全族，订阅以后新增的 GitHub 规则也会被压住。
 - `$important` 不能省：带该修饰的例外规则优先于任何不带它的拦截规则。
