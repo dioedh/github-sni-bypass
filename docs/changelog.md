@@ -1,3 +1,147 @@
+## 6.2.4（build 391）：族内互借改为「不足 HINT_CAND_MAX 就触发」，单候选不再固化
+
+- **现象**：同一套建池逻辑下，`github.dev` 长期只有 1 条候选；`central / uploads / collector / education` 一度各只 1 条（重启后恢复到 8–10 条）。用户侧表现为「别的域都通，就这几个偶发整域不可用」。
+- **证据**：`meta.tab` 族映射显示 `github.dev` 属 `solo` 族（族地址 0 条），`central/uploads/collector/education` 属 `core` 族（68 条）；`hint_sysdns` 只问系统 DNS 一路，`github.dev` 仅回 1 条 `51.137.3.17`，DoH 回 `20.99.227.183`，两条实测均 302/svr=0 可用；池里只留 1 条，说明入池后没有补足。
+- **根因**：`lib/hint.sh` 的族内互借写的是 `[ -n "$_hb_line" ] || { … }`——**只要本域本轮有 1 条就不借**。于是「一次 DNS 抖动 → 当日只有 1 条 → 每轮沿用这 1 条 → 永远 1 条」被固化；`_hb_borrow` 的整行覆盖写法还会把本域当轮已验活地址冲掉。
+- **修法**：触发条件改为「本域候选数 < HINT_CAND_MAX（4）」，并把借来的地址**合并去重**进现有行（不再整行覆盖）。借来的地址照样过 `hint_score` 双枪 + 证书自证，判据一条没放松，只补冗余。
+- **影响面**：`lib/hint.sh`（+21/−3）。地址来源仍是官方 meta + 实时解析 + scan 活位，未引入第三方解析、未造地址。
+- **实测（v6.2.4/391 装机热激活，单域重建）**：`central.github.com` 10→4、`uploads.github.com` 8→4（收敛到 HINT_CAND_MAX，仍在多候选冗余）；`github.dev` 仍 1 条（solo 族无同族可借，属上游单地址事实，记录不阻塞）；`release-assets` 1 条（`RS_MIRROR_HARD` 设计如此，直连拿不到字节）。36 域巡检口径（uid2000、`--resolve` 钉回本机、`-m 8`）**失败 0**，池 56 行 / 36 域，ghrp 未重启（pid 10720，池已热同步）。
+
+## 6.1.3（build 380）：ciadpi 换上游 9109d63，-y 参数表开机真正 load，根治冷启动首枪慢
+
+- **现象**：开机（冷启动）后第一次访问 GitHub 慢——`ciadpi.params` 开机即被截断为 0 字节，分片参数表为空，首枪要对每个目标 IP 现场重撞 TLS 分片（`-A t,r,s,n`），表现为「开机后首次点开 GitHub 先转半天」。
+- **根因**：旧版 `bin/ciadpi` 的 `-y` 是半残废——二进制里搜不到任何 load 痕迹（无 `load_cache` / `cache ip count`），也搜不到信号处理（无 `on_cancel` / `on_hup` / `SIGHUP`）；实测开机把 `ciadpi.params` 截断为 0 字节、优雅退出也不回写。分片参数「关机不存、开机不读」，每次冷启动都从空表现场撞参。这正是 v6.1.2（warmLink 撞参）没覆盖的另一半：warmLink 只解决「切网后参数失效」，没解决「开机参数根本没存」。
+- **修法**：按 §3.3 直接搬上游 `hufrea/byedpi` 的 `9109d63`，该版 `-y` 已是双向——启动 `fopen("r")`+`load_cache` 读回、退出 `fopen("w")`+`dump_cache` 写盘、`SIGHUP→on_hup→dump_cache` 运行中写盘；且 `-L <0-3>`、`-T timeout`、`-y cache-dump` 与旧版完全一致，service.sh 启动参数一行不改。NDK r27c API35 clang 交叉编译 ARM64（旧版静态链接 146408 B，新版动态链接 77352 B，功能等价、只补 load/dump）。模块侧在 `lib/sentinel.sh` tick（60s）每轮 `kill -HUP` 一次触发运行中 dump，崩溃/断电最多丢一个 tick 周期；正常关机仍走 SIGTERM 退出 dump 保全部。
+- **影响面**：`bin/ciadpi`（替换）、`lib/sentinel.sh`（tick 内 +9 行）。service.sh 参数、nat 规则、证书链、镜像通道、竞速池未改。
+- **实测（真重启，v6.1.3/380 装机运行）**：
+  - **读回链路自证**：把 `ciadpi.params` 复制一份喂给一个新起的同参实例（`-p 18081 -y <副本>`），启动后 `kill -HUP` 落盘，副本 **9 行进 → 6 行出**（3 行被 TTL/无效行剔除），证明「启动即读 + 运行中 HUP 落盘」双向生效；不动在线服务，做完即清理，端口/文件零残留。
+  - **自动落盘**：哨兵 tick（60s）自动 HUP 生效，`ciadpi.params` 时间戳连续推进 00:31:02 → 00:33:05 → 00:38:25，文件稳定 887 B / 19 行（新格式 `0 <IP> 443 <lu> <epoch> <d> <host>`）。
+  - **重启时序**：00:34:07 下发 reboot → adb 上线 23.1 s → `sys.boot_completed=1` 31.5 s；00:34:42 `ciadpi started pid=21508` / `ghrp started pid=21660`，00:34:46 预热判定「快照可用 36/36，跳过建池，只撞分片参数表」，00:34:58 规则就位（网段 165、nat443 343、quic 287、mss 353）。距 reboot **36.9 s** 首次 GitHub 200（首枪 4.40 s；此前 00:34:37 一次 000/3 ms 是 ghrp 尚未监听，属开机窗口正常态）。
+  - **五项终极检测**：① ciadpi/ghrp 在位、`-c 72`、443 监听 2、`uid-owner 2000` 分流 1、缺排除段规则 0、段规则 344；② 六入口 200/200/200/200/200/301（gist 根路径 301 属语义正常、raw LICENSE 18431 B 真下到字节）；③ 40 并发 40/40 全 200，ghrp fd 峰值 80（上限 130），静置 8 s established 回落到 25、无单调上涨；④ `-u 3600`、params 每 tick 刷新、hint 快照 3307 B 在位；⑤ 蜂窝 就绪 884/572/649 ms（body 2.9–3.3 s 为 532 KB @≈1.3 Mbps，属带宽非模块），回 WiFi 0.957 s → 0.091 s，全程规则 344 不掉、无 502。
+  - **唯一 502**：`verify.ps1` 功能项 `codeload.github.com` 一次 502（开机后 1 分钟内 ghrp 尚在建快照/选路），当场连打 5 次全 200（0.29–0.88 s），属预热窗口非稳定态。
+  - **两项非缺陷提示**：`verify.ps1` 第 3 项报「post-fs-data 本次未执行」是工具时间口径问题——`run/pfd.start`、`run/pfd.end` 均在，时间戳显示 1971 是因为该阶段跑在系统校时之前；开机日志「证书巡检缺项：fenix_pref_missing gecko_profile_absent」是火狐 profile 在 App 启动前不存在，随后巡检 900 s 周期复位。
+- **参照**：§3.3 直接搬上游（`hufrea/byedpi` @ `9109d63`）；§30 分片参数是 ciadpi 传输层参数（对目标 IP 用哪种 TLS 切包），不是模块分流判定（哪些域走 ciadpi 反代仍是随包显式规则），缓存它≈DNS TTL 缓存、不改判定。
+
+## 6.1.2（build 379）：切网后立即撞 ciadpi 新链路分片参数，根治「切回 WiFi 15s/000」
+
+- **现象**：五项终极验收第 5 项 FAIL。v6.1.1/378 真机互切：蜂窝首枪 6.77s、二枪 4.72s；回 WiFi 首枪 15.0s、二枪 6.82s、三枪 000/15s 超时，第 4 枪才回到 0.11s。
+- **证据**：ghrp.log 切网后「链路切换…清空连接池与选路记忆」确实触发，但随后「慢请求就绪=4.476s/5.521s/14.97s」「上游失败 timeout awaiting response headers」成片；`ciadpi.params` 时间戳停在 4.5 小时前（本次开机与切网都未更新）。对照 6.0.7（build 374）实测「回 WiFi 2.03s/0.208s/0.311s」——退化明显，且性质从「传体慢」变成「首响应慢」。
+- **根因**：ciadpi 分片参数（`-A t,r,s,n` 对 TLS ClientHello 分片）按「目标 IP」缓存在内存（`-u 3600`），`-y` 参数表开机被截断、退出也不回写，它从不感知「链路（WiFi↔蜂窝）变了」。切网后旧链路参数在新链路失效（GFW 检测点/路径变了），TLS 握手被静默掐断，请求只能在首响应预算上挂死。6.0.7 只修了「建连旧出口」（egressIP/linkSettling），从没覆盖「分片参数跨链路失效」这一层；warmup.sh 的撞参只在开机触发，切网无人触发。以前 build 359 恰好竞速选出的 IP 参数能跨链路复用，后来权威 IP 池更新（20.x 共享前置增多），切网首选 IP 的参数必然失效，这个一直存在的缺口才暴露成 15s/000。
+- **修法**：`src/ghrp/main.go` 新增 `warmLink`，`watchLink` 检测到切网、`resetLinkState` 清完选路记忆后，异步对走真实 GitHub 边缘的域（scanDoms）并发 6 路做一轮「只握手、不发请求」的轻量 TLS（`dialUpstream` 握手成功即关），把新链路分片参数撞进 ciadpi 缓存，同时触发竞速重选优边；稳定窗（30s）内只撞一次，避免切网抖动重复撞。
+- **实测（v6.1.2/379 真重启）**：回 WiFi 首枪 0.866s（基线 4.33s）、二枪 0.208s、三枪 0.110s；就绪（`-r 0-0`）蜂窝 1.1s→0.71s→0.22s、回 WiFi 0.56s→0.10s→0.11s。就绪由修复前 4.5s/5.5s/14.97s 回到 0.4–1.4s。蜂窝完整 body 首枪 5.27s、二枪 7.64s 全在「传体」（532KB @ 90–130KB/s），与 6.0.7 口径一致，属蜂窝带宽非模块行为。切网撞参窗口内 4 个 `context canceled` 502（gist/raw/github.io），复测全部 301/302 恢复，非稳定态 502。
+- **影响面**：只 `src/ghrp/main.go`（+54 行）与 `bin/ghrp`（重编）。ciadpi、shell 脚本、nat 规则、证书链、镜像通道一行未改。
+
+## 6.0.8（build 375）：删掉「操作」按钮入口，模块只做全自动后台
+
+- **现象**：模块包里还带着 `action.sh`（158 行）。在面具管理器点「操作」只会在终端刷一屏状态文本（版本、三进程、443 监听、规则条数、缓存、证书、最近日志），点完即退，不改变任何状态。
+- **根因**：历史遗留。v1.4.7 之前它是 WebUI 页面入口（`page/` + `run.cgi` + httpd），那次改成纯函数回显后，入口本身被留下来当"排障窗口"。但本模块定位是全自动后台运行，正常状态不需要人点；真出问题时 adb 看日志比这更细。留着等于一个永远只有一个按钮、且点了不改任何东西的界面。
+- **修法**：`git rm action.sh`；连带删除 `lib/meta.sh` 的 `meta_status()` —— 全仓库唯一调用者就是 `action.sh` 的状态行，按 §12「零引用即删」一并清掉；`tools/check.local.ps1` 那条判据原是无条件读该文件，删后会整脚本崩溃，改成「存在才校验、不存在视为成立」。
+- **实测**：`sh -n lib/meta.sh` 通过（exit 0）；`tools/check.ps1` 0 项失败 / 2 项警告（套件漂移 + 未上传仓库，均为既有项）；删后全仓库 grep `meta_status` 命中 0。装机为整目录替换（`rm -rf $modDir; mv $stage $modDir`），设备上旧 `action.sh` 随之消失，不需单独清理。
+- **影响面**：`action.sh`（删）、`lib/meta.sh`（删一个函数，其余未动）、`tools/check.local.ps1`（判据容错）。转发、竞速、证书链、nat 规则、双栈落地、单实例锁一行未改。
+- **参照**：§12 零引用即删、规范 13.0 纯函数入口、骨架 `check.ps1` 第 11 项（只在有 `webroot/` 时才要求 `action.sh`，本模块无 `webroot/`，删除合规）。
+
+## 6.0.7（build 374）：单实例改成内核 flock；切网不再往「即将拆除的出口」上建连
+
+这一轮两条都是结构性缺陷，不是参数问题。
+
+### 一、单实例改用内核 flock 互斥，不再靠脚本巡检
+
+- **现象**：`pgrep -f ghrp` 曾数出 52 个「进程」，实际只有 1 个 `bin/ghrp`，其余 14 个是命令行里恰好含 `ghrp` 的 `sh`（`lib/ghrp-snap.sh` 等）、再加 magisk 与 app_process。按名字模糊匹配既会误报，也挡不住真的多实例。
+- **根因**：原先靠「启动前探测 + 多于一个就杀」的巡检式判据，天生有窗口——多出来的那个在窗口内已经在服务、在拨号、在写状态文件。且判据只覆盖脚本实例，`bin/ghrp` 归 `--stop` 单独处理，两者口径容易漂移。
+- **修法**：`ghrp` 在 `main` 里做任何事之前，对 `/data/local/tmp/ghrp.pid` 取 `flock(LOCK_EX|LOCK_NB)`。抢到才继续；抢不到说明已有实例持锁，读 pid、`SIGKILL` 结束它，最多等 5 秒拿锁接管。锁由内核维护，进程以任何方式消失（正常退出、`kill -9`、OOM、断电）都自动释放，不存在「锁残留」需要陈旧判定或回收脚本。
+- **实测**：直接重放同一命令行起第二个实例 → `ghrp.log` 记录 `单实例：已在运行的 ghrp pid=17055 已结束，本进程接管运行权`，旧 pid 消失、`pidfile` 改写为新 pid，全程 `bin/ghrp` 数量恒为 1。
+- **影响面**：只 ghrp。ciadpi 侧靠 1081 端口独占（第二个实例 bind 失败即退）与 `--stop` 的归属判据。
+
+### 二、切网后不再往「即将被拆除的出口」上建连
+
+- **现象**：蜂窝→WiFi 后头 1–2 枪必挂：第一轮 wifi2/wifi3 连续两次 `000/20s`，第二轮 wifi1 `000/15s`，随后 5.8s / 4.7s，第三枪才 0.5s。WiFi→蜂窝同形态（`cell_warm 15.0s`，打满 `--max-time`）。
+- **根因**：清连接池是对的（`watchLink` 500ms 采样 + `resetLinkState`），但**清池扔不掉正在建的连接**。Android 切网不是原子的：`18:31:15` 开 WiFi 后 uid0 路由仍在 `rmnet_data2`，池里 14 条连接源地址全是 `100.246.177.211`；`18:31:16` 才出现一瞬 `Network is unreachable` 并翻到 `wlan0`。在这 1 秒里拨出去的连接绑在即将被拆的接口上，接口一拆每个报文都被策略路由丢弃、TCP 什么都不回，请求只能在首响应预算（慢档 10s）上挂死，再叠换手期「等 25s」重试 → 15–20s 白屏。
+- **修法**：以出口地址为事实源。新增 `egressIP()`（UDP connect 只走路由查找、不发包，读回本地源地址）与 `waitEgressStable()`（连续两次采样到同一非空地址才算落定）。`dialUpstream` 在 `linkSettling()` 期间先等出口落定（上限 1.5s）再建连；`watchLink` 检测到链路指纹变化后，先置 `linkAt`、等出口落定、再 `resetLinkState`、再以落定时刻重算 30s 稳定窗。
+- **实测**：`ghrp.log` 出现 `出口落定在 100.246.177.211` 与 `出口落定在 192.168.1.60`，池内连接随之处处换源；回 WiFi 由「15–20s 超时」变为 **2.03s / 0.208s / 0.311s**。蜂窝侧首字节 0.41–2.48s 正常，总耗时 5.3–6.7s 全在「传体」：532KB 用 2.2–5.8s ≈ 90–240KB/s，属出口带宽（同机 `ping 8.8.8.8` 193ms、网关 8.5ms），非模块行为。
+- **影响面**：只本模块上游拨号路径，`linkSig` 判据未改。
+
+**参照**：Go 官方 `http.Transport.CloseIdleConnections` 明确「does not interrupt any connections currently in use」（pkg.go.dev/net/http），所以清池这条路做不到给在途连接兜底；`flock` 随进程消失由内核释放，与 6.0.6 里 mkdir 无主锁的对照一致（kindatechnical / interviewstack）。
+
+## 6.0.6（build 373）：uid 0 例外的锁把「没做成」当成功，规则缺了两天、日志还在报「已重建」
+
+- **uid 0 例外每 60 秒假报「已重建」，规则实际从 2026-12-20 起一条都没有**
+  - 现象：`log` 每 60 秒一条「优先级：uid 0 例外已重建为带 DNS(53) 放行的版本（原 0 条）」（18:02:16 / 18:03:16 / 18:04:17…），而 `iptables -t nat -S OUTPUT | grep -- '-j RETURN'` 为空、`--uid-owner 0 -j RETURN` 0 条；`log.1` 历史同类记录累计 1051 条。
+  - 根因：`probe.sh` 的 `ipt_uid0_sync` 用「mkdir 目录锁 → 清光所有 uid 0 RETURN → 插回链首」维护一条本来幂等的规则。锁目录 `/data/local/tmp/ghsni-ipt.lock.d` 没有属主、没有 pid、没有陈旧判定，`kill -9` / 断电时 `rmdir` 不执行就永久残留；而拿不到锁的分支写的是 `return 0`（当成「对方在改，交给它」）。2026-12-20 20:00 那一把锁残留之后，每次调用都 `mkdir` 失败 → `return 0`，`prio_guard` 里 `ipt_uid0_sync && log "已重建"` 见返回 0 就打日志——规则永远不插，日志永远说成功。**两个错叠加：把并发冲突当成功（失败不可见）；无主锁永不自愈（一次中断永久卡死）。**
+  - 修法：删掉整段锁与清空逻辑，改用 iptables 自己的幂等语义——`-C` 命中即存在、缺了才 `-I OUTPUT 1` 补一条、补不进去 `return 1` 交由调用方如实报错；同规格重复条修剪到一条（并发同时补插最多多一条等价规则，不影响匹配，下一轮自愈）。旧式无 `! --dport 53` 规格的残留先按精确规格清掉，否则与目标规格并存会让 `-D` 永远收敛不到一条。`sentinel.sh` 判据改为「正向且带 `! --dport 53`」计数（166 条 `! --uid-owner 0` 分流条不会被数进来），日志拆成成功与 `WARN 收敛失败` 两条，不再把失败写成成功。
+  - 同源一处：`ipt_uid0_pos` / `redir_anchor` / `ipt_uid0_ensure` 原来的 `/owner UID match 0/` 会命中 `!owner UID match 0`（166 条负向分流条的显示形式），取到的是分流条行号；改成精确排除 `!owner UID match`（不能写 `/!/{next}`——例外规则自身带 `! --dport 53`，显示为 `dpt:!53`）。
+  - 同源第二处：`sentinel.sh` 的 `hintfull.lk` 也是「mkdir + 后台子 shell 末尾 rmdir」，`kill -9` 后永久残留会让**周期全量刷新永远不再执行且无声**。按 `lib/hint.sh` 的 `hint.refresh.lk` 同口径补 30 分钟陈旧回收（`stat` 取不到时不判过期，避免误删活锁）。
+  - 实测：删残留锁后连调 `ipt_uid0_sync` 三次，`rc=0/0/0`、`ipt_uid0_cnt=1/1/1`（幂等）；`-L` 第 1 行为 `RETURN … tcp dpt:!53 owner UID match 0`，`ipt_uid0_pos=1`、`redir_anchor=2`、判据 `_un=1`；热重启后观察 130 秒（两个周期）「uid 0 例外」日志增量 **0**，规则稳定 1 条。
+  - 影响面：只本模块。`uninstall.sh` 增补回收 `/data/local/tmp/ghsni-ipt.lock.d`（`clean.sh` 的 `ghsni-*` 通配已覆盖）。
+  - 参照：`iptables -C` 幂等判存的序列见 macmyths「scripts can use it to avoid blindly adding duplicates」、simplified.guide 的 `--check` → `--insert` 两步；文件锁随进程死亡由内核释放、`mkdir` 锁 `kill -9` 必留残骸见 kindatechnical / interviewstack 的对照（本项目内正确范式早已存在于 `fallback.sh` 的 pid 判活 + 陈旧回收，`ipt_uid0_sync` 当年没跟上）。
+
+## 6.0.5（build 372）：四处只在热重启/长跑下才暴露的缺陷
+
+这一轮全部是「功能其实没坏、但运维动作和长时运行会撞上」的缺陷，逐条从根因改，不加兜底。
+
+- **脚本没有执行位（运维动作直接死）**
+  - 现象：`./service.sh --stop` 报 `can't execute: Permission denied`，热重启链路整条走不通。
+  - 根因：出包用 PowerShell `Compress-Archive`，zip 不记录 Unix 权限位；`customize.sh` 只给 `bin/` 设了权限，根目录与 `lib/` 下 28 个 `.sh` 全落成 0644。开机由 Magisk 以 `sh xxx.sh` 调用，所以日常使用完全正常，只有手动执行才暴露。
+  - 修法：`customize.sh` 的 `set_permissions` 里按目录派发 `0755`（`*.sh` 与 `lib/*.sh`），新增脚本自动带上，不再依赖打包工具是否保留权限。
+
+- **uid 0 例外每 60 秒删光重插一次**
+  - 现象：日志持续刷「规则链序：uid 0 例外被顶到重定向之后，已拉回链首」，单文件累计 324 条，每轮白抢一次 xtables 锁。
+  - 根因：`probe.sh` 的 `ipt_uid0_ensure` 用 `$2=="REDIRECT"` 取第一条 REDIRECT 当越位基准，命中的永远是本模块自己的 `--uid-owner 2000 --dport 443 -j REDIRECT --to-ports 1081` 分流条。那条必须占链首，于是 `uid0 所在行 < 分流条行` 恒不成立 → 每轮判越位。uid 0 与 uid 2000 互不匹配，顺序本来无冲突。
+  - 修法：判据改为「会拦 uid 0 的重定向」= 不带 `--uid-owner 2000` 的 REDIRECT，并统一到 `-S` 行号口径；`ipt_order_guard` 的 `_first` 同口径修正（否则外部跳转压在本模块规则上时永远报不出来）。实测 70 秒内计数零增长。
+
+- **ghrp-snap.sh 同 argv 双实例**
+  - 现象：`verify [5] 单实例` 判 FAIL，两个根进程（pid 5992 / 8117）互不为祖先。
+  - 根因：快照重建一轮要跑几分钟，热重启时上一轮没退、`service.sh` 又起一份，两份并发写同一个池。
+  - 修法：pid 文件判活互斥。只认「文件里的 pid 还在 `/proc` 里」，pid 已死就接管 —— `kill -9` 不执行任何 trap，靠 trap 清锁必然留下永久死锁。实测：活 pid 被拒（文件不被覆盖）、死 pid 被接管后正常执行并自清。
+
+- **objects / release-assets 整域 502（最长 16 秒）**
+  - 现象：`objects.githubusercontent.com` 返回 502/16.02s，ghrp 日志「上游全部候选失败（16 个）」「换边缘重放失败」。
+  - 根因两条，都在镜像通道上：
+    1. `hint_sysdns` 返回的是「空格分隔的一行」，而 `hint_mirror_fill` 用 `awk 'NF'` 按行处理，整行只有一个 `$1` → 镜像行恒定只写第一个地址。该站当时 4 个边缘全通，池里只有一个，抖掉就整域无路。
+    2. `mirrorTransport` 的缓存 key 只有 `mirror|站名`，transport 里捕获的是创建那一刻的 IP 切片 → 池刷新拿到新地址也永远命中旧 transport，继续往旧 IP 上 dial。
+  - 修法：① `hint_sysdns` 在结果为空或仅 1 条时再问一次并合并（DNS 缓存空、上游按轮询只回单个 A 是最常见情形，第二次一般就是全集；不内置任何地址、不跨轮累积）；② `hint_mirror_fill` 先 `tr ' ' '\n'` 再取，最多 4 条逗号拼接；③ `mirrorTransport` 的 key 带上本轮 IP 列表，同站换表时关掉并摘除旧条目。
+  - 实测：镜像行 4 IP（`104.18.40.152,172.64.154.60,104.18.33.196,104.18.42.163`），objects `405/0.63s–2.81s`（根路径 405 为该域正常语义）、release-assets `404/1.20s`，502 与 12 秒超时均消失。
+
+## 6.0.4（build 371）：开机清场 hint 工作目录，强杀残留不再躺一天
+
+- **现象**：6.0.3 真重启后，`state` 目录里留着 `.hb.1960`（3.4KB，17:12 生成，内含 `cand` / `ipl.api.github.com`），是上一轮热重启打断建池留下的工作目录。
+- **根因**：`hint_build` 末尾本来就有 `rm -rf "$_hb_dir"`，但被 kill -9 / 热重启打断时走不到那一行；原实现只剩 `find … -mmin +1440` 等一天再扫，等于让一次强杀在存储里躺满 24 小时。
+- **修法**：`service.sh` 拿到单实例锁、清掉残留脚本实例之后，立刻 `rm -rf "$STATE_DIR"/.hb.*`。这一刻服务还没起、没有任何 hint 在跑，删除是确定性的，不存在误删在途工作。`hint_build` 末尾的自删与 mmin 扫描都保留：前者管正常路径，后者管「开机之后又被强杀」的极端情形。
+- **实测**：见 v6.0.3 同轮终极检测（重启后 `.hb.*` 计数 0、`page-hb` / `.hmf.*` 计数 0）。
+
+## 6.0.3（build 370）：service.sh 的工作子壳拆成独立脚本，杜绝「孤儿 service.sh 冒充第二实例」
+
+- **现象**：真重启后的终极检测 `[5] 单实例` FAIL——ps 里同时有 4 份 `sh …/service.sh`（pid 11821 / 11869 / 11883 / 11915），四者互不为祖先，被判 4 份独立实例。
+- **根因（子壳继承 argv，主进程退出后成孤儿）**：`lib/ghrp.sh` 里「快照后台重建」与「冷启首撞预热」两段写成 `( … ) &` 内联子壳。子壳 fork 自 service.sh 就继承同一个 argv；主进程启动完成即退出，这些还在跑的子壳被 init 收养成 PPID=1 孤儿，在 ps 里与主进程同命令行、又互不为祖先 → 判据（互不为祖先才算独立实例）当场判 4 份。这正是 `lib/warmup.sh` / `lib/fftrust.sh` 注释里记过的老形态，当年只拆了那两处，这两段漏了。
+- **修法一（拆文件，不改语义）**：新增 `lib/ghrp-snap.sh`（快照重建）与 `lib/ghrp-warm.sh`（冷启首撞预热），逻辑原样搬出；`lib/ghrp.sh` 只剩 `sh "$MODDIR/lib/ghrp-snap.sh" "$_gp_live" &` 和 `sh "$MODDIR/lib/ghrp-warm.sh" &` 两行。argv 从此是各自脚本名，成孤儿也不冒充服务主进程。
+- **修法二（预热内部并发不再同 argv）**：预热每 6 路一批的并发从 `( curl … ) &` 改成 `sh -c '…' _ <模块目录> <域> <失败标记>`——域名进了命令行，每条命令行都不同，兄弟进程不会落进同一分组；argv 里也不含 `service.sh`。
+- **判据跟随实现**：`check.local.ps1` 第 32 条的 `$ok32pre` 改为「`ghrp.sh` 或 `ghrp-warm.sh` 任一处必须按逗号切分 `GHRP_DOMAINS`」——预热实现搬家后，原判据只认 `ghrp.sh` 会误报「纳管面缺项」。
+- **实测**：清场后 `service.sh --stop` → 重新拉起，`ps | grep service.sh | grep github-sni` 为空（无孤儿）、`ghrp-warm` / `ghrp-snap` 跑完即退（进程数 0）、核心 3 进程在位；`verify.ps1` 9 项 **0 失败 1 提示**，`[5] 单实例` 转 PASS。
+
+## 6.0.2（build 369）：镜像渠道分两档——只有两个下载域走镜像主路，其余 17 域镜像降为并行候选
+
+- **现象**：19 个静态域被镜像**串行替代**（`fa4744e` 把静态族一刀切扩到 20 域），镜像站一死这 19 个域同时归零；用户口径是「只有 objects / release-assets 这两个下载域该走镜像主路，其余域上的镜像应该像多一个 IP 节点那样参与竞速」。
+- **根因（配置里有 = 完全替代）**：`hint_skip_mirror` 只认 `RS_MIRROR`，凡在名单里的域一律跳过 IP 探测（`hint_build` 649 / `hint_fast` 1082 / `hint_mirror_direct_patch` 1215）；ghrp 侧 `serveMirror` 又是镜像串行优先、失败才回落。两层叠起来，名单就等于「这条域不走 IP 竞速」。
+- **修法一（配置分档）**：`config.conf` 新增 `RS_MIRROR_HARD="objects.githubusercontent.com release-assets.githubusercontent.com"`，`RS_MIRROR` 恢复 19 域名单。硬档理由仍是那两条：Fastly `185.199.x.133` 在本网络不可用、系统 DNS 只给 20.x 共享前置且对对象路径统一 301/400/405，镜像站是唯一可用上游。
+- **修法二（脚本侧）**：`hint_skip_mirror` 改为只认 `RS_MIRROR_HARD`；新增 `hint_in_mirror`（认 `RS_MIRROR` 等号左边，硬软都算）供 `hint_mirror_fill` 写镜像行。软镜像域从此既写 IP 候选行、也写镜像行，两者同池同 TTL 下发。
+- **修法三（ghrp 侧并行竞速）**：`mirror.go` 把原 `serveMirror` 拆成 `mirrorFetch`（改道 + 同站 3xx 跟随 + ≥400 判定，只抢响应头、不碰 `ResponseWriter`）与 `writeMirrorResp`（独占写回 + 指纹长缓存 + 可缓存对象落盘）。`ServeHTTP` 按域分档：`isAssetHost`（两个下载域）仍走 `serveMirror` 串行主路；其余软镜像域把镜像与直连**同时起跑**，先拿到合格响应头的那条上场，另一条 `drainRace` 关体收尾。镜像 3xx 出站 / 取回失败 / ≥400 只作废自己这一路，直连照常竞速——镜像站寿终不再带走这些域。
+- **不做的事**：没有把 19 个域从 `RS_MIRROR` 里删掉（那等于不接受镜像这条渠道），也没有给镜像加「按时间降级/兜底」之类的补丁——分档本身就是结构解。
+- **实测（PKR110，USB，6.0.2/369 热切）**：池 55 行、镜像域 **19/19** 在池、软档域同时有 IP 行与 `mirror:` 行；`avatars.githubusercontent.com/u/9919?s=40` 由镜像胜出 **200 / 1005B 真 PNG（40×40）**，`favicons` 镜像回 404 后立刻回落直连（200/4B，GitHub 对该路径本就是空响应）；`verify.ps1` 9 项 **0 失败 1 提示**（提示为 post-fs-data 本次未执行）；五项终极验收第 1、2、3、4 项全过（`-c 72` / `-u 3600` / 双栈 LISTEN 2 / 段规则 166 条 / 六入口 200 / 40 并发 40×200 / fd 30 线程 11 不涨 / 缓存二次命中 3.7ms），第 5 项蜂窝方向按要求跳过（tun 代理在役，测不到纯净蜂窝）。
+
+## 6.0.1（build 368）：面板整条删除改纯函数入口，临时件不再落持久目录，配置收成单一真源
+
+- **现象一（面板与「全自动」冲突）**：模块「操作」按钮会起本机回环 httpd（`page/cgi-bin/run.cgi`），页面关掉后靠心跳断自毁。用户口径：模块是全自动的，装上去就不该再有人去点页面。核对 `run.cgi` 的 5 个 op（`ping` / `state` / `tables` / `probe` / `fb`）后确认没有一个独占能力：`probe` 等价 `verify.sh`、`fb` 等价 `fallback.sh`、其余三个只是拼接状态文件。页面不是功能必需。
+- **修法一**：`git rm -r page/`（`index.html` 16,031B + `run.cgi` 6,406B）；`action.sh` 从 215 行重写成 143 行纯函数，删掉 `page_detach()` / `page_open()` 与「点操作开页面」分支，只保留把状态回显到管理器终端；`customize.sh` 去掉 page 权限段；`tools/deploy.ps1` 去掉对 `page/cgi-bin/*.cgi` 的 chmod；`lib/cacert.sh` 注释里的 `run.cgi` 改 `action.sh`。
+- **现象二（`.hmf.<pid>` 残留）**：设备上 `state` 目录留着 `.hmf.30236`（312B，12-21 01:27）、`.hmf.4694`（1,295B，12-21 00:46），内容是镜像站探测行 `域 mirror:站@ip`。
+- **根因二（不是「没人清」，是落错了地方）**：`hint_mirror_fill` 把并发子进程的结果先追加进 `$STATE_DIR/.hmf.$$`、末尾 `cat` 完再 `rm`。文件本身是纯临时件，生命周期却挂在一个「主进程走到最后一行」上；进程被 SIGKILL（sentinel 超时、`service.sh` 被杀）就接管不到，文件留成永久垃圾。放持久目录，等于让一次强杀在存储里刻一道痕。
+- **修法二（删掉这个文件，不是补清理）**：该函数两处调用（`hint_mirror_fill | awk`、`_hg_fill=$(hint_mirror_fill)`）消费的都是 stdout，中间文件多余。改为并发子 shell 直接 `printf` 到函数 stdout，删掉创建、追加、`cat`、`rm` 四处。没有临时件 → 强杀也不可能留渣，结构上不会复发。不做「按时间扫一遍清理」那种兜底。
+- **现象三（配置自相矛盾）**：`service.sh` 兜底 `${ST_ARG_AUTO_T:-5}` / `${ST_ARG_AUTO_CACHE:-604800}`，`config.conf` 给的是 `1` / `3600`；注释又写「跨重启保留」，而 `-u` 只管内存 TTL，跨重启靠的是 `-y` 落的 `ciadpi.params`。同一件事两处定义、两种说法。
+- **修法三**：`service.sh` 直接引用 `$ST_ARG_AUTO_SPEC/MODE/T/CACHE`，不再各留一份默认值；`config.conf` 写明「`-u` 是内存 TTL、跨重启靠 `-y` 文件，四项为唯一真源」。缺配置时就在拼参数处断掉、ciadpi 起不来、`service.sh` 记 ERROR，不再悄悄切一套残缺参数继续跑。
+- **现象四（5 个已无引用的配置项）**：`GHLOG_MAX`、`SVC_BUSY_MAX`、`ST_FB_EVERY`、`DOM_ASSET`、`DOM_STATIC` 全仓无运行期引用。`GHLOG_MAX` 尤其误导——`features.md` 说「`ghrp.log` 8MB（`GHLOG_MAX`）」，实际 `src/ghrp/main.go` 硬编码 `newRotLog(*logFile, 8<<20)`，改这个配置不会影响任何行为。
+- **修法四**：`config.conf` 删掉四项（327→313 行），`GHLOG_MAX` 连注释一起删；`DOM_ASSET`/`DOM_STATIC` 的两组说明与值一并删（`config.conf:215` 自己写着「只供面板分组展示与验收区分，不参与路由」，面板删了它们就没有存在理由），分组只留 `DOM_CORE` 控制面 13 域。`features.md:31` 改为「由 ghrp 自身轮转，写死不可配」。
+- **判据同步（不回退、不再自判失败）**：`check.local.ps1` 第 7 条从「三组并集 == 受管清单」改为「分组是受管清单的子集」（否则 36 域里 23 个资源域永远报缺漏）；第 32 条的 `$ok32cfg` 去掉 `$n32cfg -eq $gAll.Count`（分组已不是全量域的另一种写法），只守下限 18；`check.ps1` 删掉「`DOM_STATIC` 缺 opengraph」那条（变量已不存在，留着会恒 FAIL）。
+- **新增判据 40**：`config.conf` 必须有 `ST_ARG_AUTO_SPEC/MODE/T/CACHE` 且非空，`service.sh` 不许再出现 `${ST_ARG_AUTO_*:-…}` 兜底形态。两处任一违规直接 FAIL，防止「单一真源」被改回去。
+- **实测**：`tools/check.ps1 -Root .` → **0 项失败、1 项警告**（警告为既有套件漂移：套件号 44 相同但 `check.ps1` 与骨架内容不同，基线本就如此）。`sh -n` 28 个脚本全过，210 个函数定义零悬空，`shell 方言`扫描无 bashism，面板鉴权判据因无 httpd 自动跳过。
+- **影响面**：`action.sh`、`page/`（删）、`customize.sh`、`tools/deploy.ps1`、`lib/hint.sh`、`lib/cacert.sh`、`service.sh`、`config.conf`、`sentinel.sh`（仅注释）、`features.md`、`README.md`、`README.txt`、`tools/check.ps1`、`tools/check.local.ps1`。转发、竞速、证书链、nat 规则、双栈落地一行未改。
 ## 5 系最终版（build 366）：证书有效期与设备时钟解耦，白屏时间窗消除
 
 - **现象（用户报的就是这一条）**：打开站内搜索页（`github.com/search?q=三国杀&type=repositories`）页面是白的，但内容其实已经加载出来；刷新几次就正常。

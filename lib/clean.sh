@@ -43,7 +43,7 @@ CLEAN_ARGS_MAX=16384
 cargs() { head -c "$CLEAN_ARGS_MAX" "/proc/$1/cmdline" 2>/dev/null | tr '\0' ' '; }
 for p in $(pgrep -f "sentinel" 2>/dev/null); do
   case "$(cargs "$p")" in
-    *"/data/adb/modules/github-sni-bypass/lib/sentinel.sh"*) ;;
+    *"/data/adb/modules/github-sni-bypass/"*"sentinel.sh"*) ;;
     *)
       _cwd=$(readlink "/proc/$p/cwd" 2>/dev/null)
       case "$_cwd" in

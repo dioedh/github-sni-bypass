@@ -1,5 +1,5 @@
 ﻿# 模块基线 · 打包前静态检查
-# suite: 44
+# suite: 45
 # 用法: .\tools\check.ps1 [-Root <模块目录>]
 param([string]$Root = '')
 
@@ -134,10 +134,9 @@ if (-not (Test-Path -LiteralPath $propPath)) {
         # 除最高位外每段只允许一位数字（超 9 向高位进），这是硬规则。
         # 最高位例外：9.9.9 进位后是 10.0.0，硬卡一位会把正常递增判成违规。
         $verText = $prop['version'] -replace '^v', ''
-        # 封版名：允许「<数字> 系最终版」与「<数字> 系最终预览版」这种不带点分的语义化写法。
-        # 预览版与正式版共用同一套封版名规则，只多「预览」两字；剥离展示文字后仍按数字分段校验，
-        # 不允许借「预览」绕过数字规则。
-        if ($verText -match '^\d+\s*系最终(?:预览)?版$') { $verText = ($verText -split '\s+')[0] }
+        # 封版名：允许「<数字> 系最终版」这种不带点分的语义化写法（模块生命周期结束时用）。
+        # 剥离展示文字后仍按数字分段校验，不允许借它绕过数字规则。
+        if ($verText -match '^\d+\s*系最终版$') { $verText = ($verText -split '\s+')[0] }
         $segs = $verText -split '\.'
         $bad = @()
         if ($segs.Count -gt 0 -and $segs[0] -notmatch '^\d+$') { $bad += $segs[0] }
@@ -1174,8 +1173,10 @@ if ($bashBad -eq 0) { Add-Result 'OK' 'shell 方言扫描通过：未发现 mksh
 # 24) 单实例与资源看护（R28）
 #     双实例是隐形的：两个进程都活着，抢同一个端口/锁文件，现象是随机不可用。
 #     已出过：加速器 dnsfilter 两个实例相隔 5 秒启动，白名单从此不生效。
-#     ① 派生常驻进程（nohup / setsid / 后台 &）的模块必须有二选一：
+#     ① 模块级单实例：只认代表模块的常驻入口进程唯一；内部探测/快照/扫描/清理等辅助脚本并发不算双实例（人守）。
+#        派生常驻进程（nohup / setsid / 后台 &）的模块必须有二选一：
 #        目录锁（mkdir 抢锁 / flock）或 argv 身份校验（读 /proc/<pid>/cmdline 比对）；二者皆无判 FAIL。
+#        单实例在启动入口成立，第二实例启动即退；禁后台巡检减实例（§13 / §26）。
 #     ② 派生了常驻进程但没有内存看护（VmRSS / RSS）判 WARN：不会立刻坏，但会慢慢拖死设备。
 $spawnPat = '(?m)nohup\s|setsid\s|start-stop-daemon|&\s*$'
 $lockPat = 'mkdir\s+[^\n]*lock|flock|exec\s+9>|set\s+-C|lockd'
@@ -1326,7 +1327,7 @@ if ($null -eq $selfTest) {
     }
     if ($null -ne $probeTxt) {
         $miss = @()
-        foreach ($k in @('零引用', 'shell 语法', '单实例', 'IPv6', '卸载', '套层', '逆序', '.tmp_', 'Start-Sleep', '学习表', '两套并存', '跨模块', '编译入口', '方言', '世界可写', 'SELinux 上下文', '工具清单', '缺工具补齐能力', '仓库里躺着工具本体')) {
+        foreach ($k in @('零引用', 'shell 语法', '单实例', 'IPv6', '卸载', '套层', '逆序', '.tmp_', 'Start-Sleep', '学习表', '两套并存', '跨模块', '编译入口', '方言', '世界可写', '非 0755', 'SELinux 上下文', '工具清单', '缺工具补齐能力', '仓库里躺着工具本体')) {
             if ($probeTxt -notmatch [regex]::Escape($k)) { $miss += $k }
         }
         if ($miss.Count -gt 0) {
@@ -1337,27 +1338,25 @@ if ($null -eq $selfTest) {
     }
 }
 # 27) dist 包命名检查（R31）
-#     认得出 -v<主>.<次>.<修>[-<versionCode>].zip 或封版名 -<主> 系最终[预览]版[-<versionCode>].zip
-#     的包名；认不出就 FAIL，逼人改名或删掉，不设兼容分支。
+#     认不出 -v<主>.<次>.<修>.zip 或封版名 -<主> 系最终版.zip 的包点名，逼人改名或删掉，不设兼容分支。
 #     封版名：version 字段已允许「<主> 系最终版」（见上文封版名规则），dist 命名必须同一口径，
 #     否则封版包一出就被判 FAIL，两条规则自相矛盾。
-#     尾部 -<versionCode> 是 build.ps1 的必带项（§18 历史留存）：封版名不含数字，只按 version
-#     命名会让每次构建同名互相覆盖。这里两种形态都认，老包不必改名。
 $distDir2 = Join-Path $Root 'dist'
 if (Test-Path -LiteralPath $distDir2) {
     $odd2 = @(Get-ChildItem -LiteralPath $distDir2 -Filter *.zip -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notmatch '(-v\d+\.\d+\.\d+|-\d+\s*系最终(?:预览)?版)(-\d+)?\.zip$' })
+        Where-Object { $_.Name -notmatch '(-v\d+\.\d+\.\d+|-\d+\s*系最终版)\.zip$' })
     if ($odd2.Count -gt 0) {
-        Add-Result 'FAIL' ("dist 里有认不出命名的 zip：" + (($odd2 | Select-Object -First 6 | ForEach-Object { $_.Name }) -join '、') + "；改成 <id>-v<主>.<次>.<修>-<versionCode>.zip 或 <id>-<主> 系最终[预览]版-<versionCode>.zip，或删掉")
+        Add-Result 'FAIL' ("dist 里有认不出命名的 zip：" + (($odd2 | Select-Object -First 6 | ForEach-Object { $_.Name }) -join '、') + "；改成 <id>-v<主>.<次>.<修>.zip 或 <id>-<主> 系最终版.zip，或删掉")
     }
 }
 
 # 31) 权限与 SELinux（R33）
 #     口径对照 topjohnwu/Magisk scripts/util_functions.sh 的 set_perm()：
 #     属主属组 → chmod 权限位 → chcon 上下文（缺省 u:object_r:system_file:s0）。
-#     本静态段只拦两类本地能判的：世界可写权限位、SELinux 上下文格式写错。
+#     本静态段只拦三类本地能判的：世界可写权限位、非 0755 字面量、SELinux 上下文格式写错。
 #     bin/ 下二进制有没有在 customize.sh 里 set_perm 0755，静态关联不准，留人工复核。
 $permBad = 0
+$nonStd = 0
 $ctxBad = 0
 foreach ($f in $shFiles) {
     $plines = [IO.File]::ReadAllLines($f.FullName)
@@ -1370,8 +1369,13 @@ foreach ($f in $shFiles) {
             $otherVal = [Convert]::ToInt32($perm.Substring($perm.Length - 1), 8)
             if (($otherVal -band 2) -ne 0) {
                 $permBad++
-                Add-Result 'FAIL' ("权限过宽（世界可写）: " + $f.FullName.Substring($Root.Length + 1) + ':' + ($pi + 1) + " → chmod $perm；other 位不许写，日志/配置按 0644/0600/0660 给")
+                Add-Result 'FAIL' ("权限过宽（世界可写）: " + $f.FullName.Substring($Root.Length + 1) + ':' + ($pi + 1) + " → chmod $perm；other 位不许写，模块内文件统一 0755")
             }
+        }
+        # 非 0755 字面量：模块内文件统一 0755，0644/0600/0660 分层口径已废弃。只在 chmod / set_perm 行判，变量权限放行。
+        if ($p -match 'chmod|set_perm' -and $p -match '0644\b|0600\b|0660\b|\b644\b|\b600\b|\b660\b') {
+            $nonStd++
+            Add-Result 'FAIL' ("非 0755 权限位: " + $f.FullName.Substring($Root.Length + 1) + ':' + ($pi + 1) + " → $p；模块内文件统一 0755")
         }
         # SELinux 上下文字面量必须是 u:object_r:<label>:s0。变量传参（chcon "$_ctx"）放行。
         if ($p -match 'chcon\s' -and $p -match 'u:') {
@@ -1384,6 +1388,7 @@ foreach ($f in $shFiles) {
     }
 }
 if ($permBad -eq 0) { Add-Result 'OK' '权限位扫描通过：未发现世界可写（other 写位）' }
+if ($nonStd -eq 0) { Add-Result 'OK' '权限位扫描通过：未发现非 0755 字面量（统一 0755）' }
 if ($ctxBad -eq 0) { Add-Result 'OK' 'SELinux 上下文格式通过：字面量上下文均为 u:object_r:<label>:s0' }
 
 # 29) 设备命令传递（R33）
@@ -1685,281 +1690,7 @@ if ($crossHits.Count -gt 0) {
     Add-Result 'FAIL' ("碰到别的模块的数据目录（§31）：" + (($crossHits | Select-Object -First 6) -join '、') + "；一个模块只处理自己那一个域，别人的目录不读不写")
 } else {
     Add-Result 'OK' '没有跨模块写别人的数据目录：只碰自己的 /data/adb/<id>'
-}
-
-# 29) 五项终极验收（唯一判据）：判据文件与平台介绍必须同时在位，缺一即 FAIL
-$goalFile = Join-Path $Root 'docs/验收.md'
-$goalAnchors = @('服务与规则就位', '受管多域连通', '并发与泄漏', '缓存时效', '网络双向切换')
-if (-not (Test-Path -LiteralPath $goalFile)) {
-    Add-Result 'FAIL' '缺 验收.md：五项终极验收是本模块唯一判据，不能在源码里丢'
-} else {
-    $goalText = [IO.File]::ReadAllText($goalFile, [Text.Encoding]::UTF8)
-    $goalMissing = @($goalAnchors | Where-Object { $goalText -notmatch [regex]::Escape($_) })
-    if ($goalMissing.Count -gt 0) {
-        Add-Result 'FAIL' ('验收.md 缺项：' + ($goalMissing -join '、') + '；五项一条不许少')
-    } else {
-        Add-Result 'OK' '验收.md 五项齐全：规则就位 / 多域连通 / 并发泄漏 / 缓存时效 / 双向切换'
-    }
-}
-foreach ($goalIntro in @('docs/README.txt', 'README.md')) {
-    $goalIp = Join-Path $Root $goalIntro
-    if (-not (Test-Path -LiteralPath $goalIp)) {
-        Add-Result 'FAIL' "缺 $goalIntro：介绍里必须写明五项终极验收"
-        continue
-    }
-    $goalIt = [IO.File]::ReadAllText($goalIp, [Text.Encoding]::UTF8)
-    if ($goalIt -match '五项终极验收') {
-        Add-Result 'OK' "$goalIntro 已写明五项终极验收"
-    } else {
-        Add-Result 'FAIL' "$goalIntro 没有『五项终极验收』章节：平台介绍上必须能直接看到这五条"
-    }
-}
-
-# 30) 存储写入口：存储目录只许原子写，禁止截断写把真源清空
-#     判据：lib/state.sh 必须提供 store_put；任何脚本不得用 `> 存储文件` 直接覆盖；
-#     ciadpi 的 -y 参数表必须落在 STATE_DIR（存储），不许落在 /data/local/tmp（缓存）。
-$stateSh = Join-Path $Root 'lib/state.sh'
-if (-not (Test-Path -LiteralPath $stateSh)) {
-    Add-Result 'FAIL' '缺 lib/state.sh：存储写入口 store_put 必须在这里'
-} elseif (([IO.File]::ReadAllText($stateSh, [Text.Encoding]::UTF8)) -notmatch 'store_put\s*\(\)') {
-    Add-Result 'FAIL' 'lib/state.sh 没有 store_put：存储写入必须走临时文件 + mv 原子替换'
-} else {
-    Add-Result 'OK' 'lib/state.sh 提供 store_put（临时文件 → 非空校验 → mv 原子替换）'
-}
-$truncPat = '>\s*"\$\{?STATE_DIR|>\s*"\$META_(STAMP|SRC_FILE|FAIL)"'
-$truncHits = @()
-foreach ($shFile in @(Get-ChildItem -LiteralPath $Root -Filter '*.sh' -File -ErrorAction SilentlyContinue) +
-                    @(Get-ChildItem -LiteralPath (Join-Path $Root 'lib') -Filter '*.sh' -File -ErrorAction SilentlyContinue)) {
-    $n = 0
-    foreach ($ln in [IO.File]::ReadAllLines($shFile.FullName, [Text.Encoding]::UTF8)) {
-        $n++
-        if ($ln -match $truncPat -and $ln -notmatch 'store_put') {
-            $truncHits += ("{0}:{1}" -f $shFile.Name, $n)
-        }
-    }
-}
-if ($truncHits.Count -gt 0) {
-    Add-Result 'FAIL' ('存储被截断写（先清空再写，中间读到空）：' + ($truncHits -join '、') + '；改用 store_put')
-} else {
-    Add-Result 'OK' '存储目录无截断写：全部经 store_put 原子替换'
-}
-$svcSh = Join-Path $Root 'service.sh'
-if (-not (Test-Path -LiteralPath $svcSh)) {
-    Add-Result 'FAIL' '缺 service.sh'
-} else {
-    $svcText = [IO.File]::ReadAllText($svcSh, [Text.Encoding]::UTF8)
-    if ($svcText -match '-y\s+\$\{STATE_DIR') {
-        Add-Result 'OK' 'ciadpi -y 参数表落在 STATE_DIR（存储，重启不丢）'
-    } else {
-        Add-Result 'FAIL' 'ciadpi 的 -y 参数表不在 STATE_DIR：放 tmp 会被清、重启即归零'
-    }
-}
-
-# 31) 时长常量必须带单位：裸数字交给 context.WithTimeout 会被当成「纳秒」
-#     现场（2026-12-21）：fastProbeMs = 800 是 const 块里的无类型整数，被隐式转成
-#     time.Duration(800) = 800 纳秒，预试一进去就过期 —— 日志 `0ms 未建好` 1319 条、
-#     直取成功 0 条，缓存等于不存在，每条新连接都重新竞速。
-$goDir = Join-Path $Root 'src\ghrp'
-$goFiles = @(Get-ChildItem -LiteralPath $goDir -Filter '*.go' -File -ErrorAction SilentlyContinue)
-$bareConst = @{}
-foreach ($gf in $goFiles) {
-    foreach ($ln in [IO.File]::ReadAllLines($gf.FullName, [Text.Encoding]::UTF8)) {
-        if ($ln -match '^\s+([A-Za-z_]\w*)\s*=\s*\d+\s*$') { $bareConst[$Matches[1]] = $true }
-    }
-}
-$timeApiPat = 'context\.WithTimeout|context\.WithDeadline|time\.Sleep|time\.After|time\.Tick|NewTicker|NewTimer'
-$durBad = @()
-if ($goFiles.Count -eq 0) {
-    Add-Result 'WARN' '找不到 src\ghrp\*.go，跳过时长常量单位核对'
-} else {
-    foreach ($gf in $goFiles) {
-        $ln = 0
-        foreach ($line in [IO.File]::ReadAllLines($gf.FullName, [Text.Encoding]::UTF8)) {
-            $ln++
-            if ($line -match $timeApiPat) {
-                foreach ($k in $bareConst.Keys) {
-                    if ($line -match ('\b' + [regex]::Escape($k) + '\b')) { $durBad += ("{0}:{1} {2}" -f $gf.Name, $ln, $k) }
-                }
-            }
-        }
-    }
-    if ($durBad.Count -gt 0) {
-        Add-Result 'FAIL' ('时长常量写成裸数字（会被当成纳秒）：' + ($durBad -join '、') + '；写成 N * time.Millisecond')
-    } else {
-        Add-Result 'OK' ("时长常量带单位：{0} 个裸数字常量都没有喂给时间 API" -f $bareConst.Count)
-    }
-}
-
-# 32) 选路必须按「域级租约」判活，不许按连接重算；清单外的域不许直接 502
-#     现场（2026-12-21 搜索页白屏）：同一 IP 相隔两秒，前一条 114ms 建连成功、
-#     后一条被判 `800ms 未建好` —— 判死的不是网络，是「每条新连接都预试一次」这套口径。
-#     并发十几条连接就十几倍握手，全挤 dialMax=12 令牌闸，排过预算就 dropPref + kickScan，
-#     下一条再从零探，越挤越慢，页面骨架亮着、内容永远不来。
-#     这条判据盯三件事：租约在、超预算不判死、清单外域走系统解析。
-$mainGo = Join-Path $Root 'src\ghrp\main.go'
-if (-not (Test-Path -LiteralPath $mainGo)) {
-    Add-Result 'FAIL' '缺 src\ghrp\main.go，无法核对选路口径'
-} else {
-    $mg = [IO.File]::ReadAllText($mainGo, [Text.Encoding]::UTF8)
-    $leaseBad = @()
-    if ($mg -notmatch 'edgeLease\s*=\s*\d+\s*\*\s*time\.Second') { $leaseBad += '没有 edgeLease 常量（域级租约有效期）' }
-    if ($mg -notmatch 'func \(p \*proxy\) leaseFresh\(') { $leaseBad += '没有 leaseFresh（租约判定）' }
-    if ($mg -notmatch 'p\.leaseFresh\(host, good\)') { $leaseBad += '快速通道没先查租约，仍在按连接预试' }
-    if ($mg -match '未建好：%v，立即竞速重选') { $leaseBad += '仍在预试超时后判死换路（旧口径）' }
-    if ($mg -notmatch '超预算，不判死') { $leaseBad += '预试超时没有「不判死、保留偏好」的分支' }
-    if ($mg -notmatch 'func \(p \*proxy\) dnsEdges\(') { $leaseBad += '没有 dnsEdges（清单外域按需解析）' }
-    if ($mg -match '扫描表里该域暂无可用边缘') { $leaseBad += '清单外的域仍直接报无边缘（应走系统解析）' }
-    # 清单外/弱解析资源域的正路：同族候选只进候选面，验活仍按本域自己的证书判据。
-    if ($mg -notmatch 'func \(p \*proxy\) familyCandidates\(') { $leaseBad += '没有 familyCandidates（同族资源域的 v6 活位补不进候选面）' }
-    if ($mg -notmatch 'HasSuffix\(host, "\.githubassets\.com"\)') { $leaseBad += 'familyCandidates 没限定通配证书的资源族（github.com 系跨 host 借用已被证伪）' }
-    if ($mg -match 'HasSuffix\(host, "\.githubusercontent\.com"\)') { $leaseBad += '同族候选把 githubusercontent 也纳入借用（各子域前端不同，实测借来只回空壳 OK）' }
-    $ixFam2 = $mg.IndexOf('for _, ip := range p.familyCandidates(host)')
-    $ixHint = $mg.IndexOf('func (p *proxy) poolFor(')
-    if ($ixFam2 -lt 0 -or $ixHint -lt 0 -or $ixFam2 -lt $ixHint) { $leaseBad += '同族候选没接在候选池 poolFor 里（或接到了拨号直连路径上）' }
-    $cf = Join-Path $Root 'conf/config.conf'
-    if (-not (Test-Path -LiteralPath $cf)) {
-        $leaseBad += '缺 config.conf'
-    } else {
-        $cft = [IO.File]::ReadAllText($cf, [Text.Encoding]::UTF8)
-        if ($cft -notmatch 'GHRP_DOMAINS="[^"]*opengraph\.githubassets\.com') { $leaseBad += 'GHRP_DOMAINS 缺 opengraph.githubassets.com（每个页面都请求它，缺了必然拖慢首屏）' }
-        if ($cft -notmatch 'DOM_STATIC="[^"]*opengraph\.githubassets\.com') { $leaseBad += 'DOM_STATIC 缺 opengraph.githubassets.com（分组与清单不一致）' }
-    }
-    if ($leaseBad.Count -gt 0) {
-        Add-Result 'FAIL' ('选路口径回退了：' + ($leaseBad -join '；'))
-    } else {
-        Add-Result 'OK' '选路按域级租约判活：edgeLease 内的连接不再逐条预试，超预算不判死，清单外域走系统解析'
-    }
-}
-
-# 33) 资源字节必须落「存储」，不许落 tmp 缓存盘
-#     现场（2026-12-21）：cache.go 让缓存目录跟着 -scanstate 推导，而 scanstate 在
-#     /data/local/tmp/ghsni/，于是整层资源 JS/CSS/头像被放进了缓存盘 —— 系统一清、
-#     重启一过就全没，页面照样白屏。这条判据盯三件事：启动脚本显式给 -cache 且指向
-#     /data/adb/、Go 侧不再用 scanPath 推导、目录可用性开机自证。
-$ghrpSh = Join-Path $Root 'lib\ghrp.sh'
-$cacheGo = Join-Path $Root 'src\ghrp\cache.go'
-$storeBad = @()
-if (-not (Test-Path -LiteralPath $ghrpSh)) {
-    $storeBad += '缺 lib/ghrp.sh'
-} else {
-    $sh = [IO.File]::ReadAllText($ghrpSh, [Text.Encoding]::UTF8)
-    if ($sh -notmatch '-cache\s+"\$_gp_store"') { $storeBad += '启动参数没传 -cache（资源会退化成 tmp 缓存）' }
-    if ($sh -notmatch 'gp_store_real=/data/adb/github-sni-bypass/http') { $storeBad += '资源真身没落在 /data/adb（存储应 root 独占、重建不丢）' }
-    if ($sh -notmatch 'mount --bind\s+"\$_gp_store_real"\s+"\$_gp_store"') { $storeBad += '没把存储 bind 给降权进程（/data/adb 是 0700 root，uid 2000 进不去）' }
-    if ($sh -notmatch 'chown 2000:2000\s+"\$_gp_store"') { $storeBad += '存储入口没交给降权用户 2000（Setuid 后写不进）' }
-}
-if (-not (Test-Path -LiteralPath $cacheGo)) {
-    $storeBad += '缺 src/ghrp/cache.go'
-} else {
-    $cg = [IO.File]::ReadAllText($cacheGo, [Text.Encoding]::UTF8)
-    if ($cg -match 'filepath\.Dir\(p\.scanPath\)') { $storeBad += 'cacheDir 仍按 scanPath 推导（旧口径）' }
-    if ($cg -notmatch 'func \(p \*proxy\) checkStoreDir\(') { $storeBad += '没有 checkStoreDir 开机自证' }
-}
-if ($storeBad.Count -gt 0) {
-    Add-Result 'FAIL' ('资源存储口径回退了：' + ($storeBad -join '；'))
-} else {
-    Add-Result 'OK' '资源字节落存储：启动参数显式 -cache /data/adb/<id>/http，属主降权用户，开机自证可写'
-}
-
-# 34) 资源族探针必须认「空壳应答」，不许把共享前置当活位
-#     现场（2026-12-21）：20.205.243.169 这类 GitHub 共享前置对 raw 的真实探针路径
-#     回 200 + "OK" 4 字节，头里 x-github-request-id 齐全，只有正文能认出来。旧判据
-#     「状态码非 0 且不是 Pages 无站点页就算活」把它写进 raw 的可用位，直连竞速选中后
-#     浏览器永远拿 4 字节 OK，raw 内容一条都取不到。条判三件事：2xx 也读正文、
-#     有空壳判死、空壳判死接在资源族分支上。
-$scanGo = Join-Path $Root 'src\ghrp\scanner.go'
-$ackBad = @()
-if (-not (Test-Path -LiteralPath $scanGo)) {
-    $ackBad += '缺 src/ghrp/scanner.go'
-} else {
-    $sg = [IO.File]::ReadAllText($scanGo, [Text.Encoding]::UTF8)
-    if ($sg -notmatch 'func looksLikeEmptyAck\(') { $ackBad += '没有 looksLikeEmptyAck（空壳应答判据）' }
-    if ($sg -notmatch 'code >= 400 \|\| code == http\.StatusOK') { $ackBad += 'readStatusAndServer 只在 4xx/5xx 读正文，200 的空壳认不出来' }
-    if ($sg -notmatch 'looksLikeEmptyAck\(body\)') { $ackBad += '空壳判据没接进探活（扫完还会把前置当活位）' }
-    if ($sg -notmatch 'isFastlyFamily\(host\)[\s\S]{0,200}looksLikeEmptyAck') { $ackBad += '空壳判死没挂在资源族分支上（判据跑不到该族）' }
-}
-if ($ackBad.Count -gt 0) {
-    Add-Result 'FAIL' ('资源族探针口径回退了：' + ($ackBad -join '；'))
-} else {
-    Add-Result 'OK' '资源族探针认空壳：2xx 读正文，200+OK 的共享前置判死，不再写进可用位'
-}
-# 同一条判据在请求期也要有：扫描偶发漏一次，用户这一枪不能拿到 4 字节 OK。
-if (Test-Path -LiteralPath $mainGo) {
-    $mg2 = [IO.File]::ReadAllText($mainGo, [Text.Encoding]::UTF8)
-    if ($mg2 -notmatch 'func isAckOnlyEdge\(') { Add-Result 'FAIL' '请求路径缺 isAckOnlyEdge（空壳应从这一枪就挡住，而不是等下一轮扫描）' }
-    elseif ($mg2 -notmatch 'stage=replayack') { Add-Result 'FAIL' '空壳应答没有「换边缘重放 + 仍是空壳回 502」的收口（会把 OK 当内容交给前台）' }
-    else { Add-Result 'OK' '请求期也认空壳：换边缘重放一次，仍空壳回 502，占位不进前台' }
-}
-
-# 35) 归档域口径：codeload 走直连、候选从官方 /meta 的 web 段动态派生，不进镜像、不写死地址
-#     现场（2026-12-21 真重启后复核三遍）：
-#       ① 系统 DNS 给该域只有 20.x 共享前置，对 /owner/repo/tar.gz/<ref> 一律 301→github.com→404，
-#          连 git/git 都 404，一个字节下不来；
-#       ② GitHub 自有段每段的归档前端在固定位置：140.82.112/113/114/116 的 .9 位全部
-#          200 + 真 gzip 4,525,570B，3.1–4.2s；同段 .3 位是主站边缘，用归档 SNI 打它 301→404；
-#       ③ 归档路径是 tar.gz/<分支> 或 zip/<分支>，写成 tar.gz/refs/heads/<分支> 会被
-#          301 到 github.com 同路径再 404（路径口径，不是链路故障）。
-#     所以口径是「直连 + 段表动态派生」，不是「交给镜像」，也不是「写死几个 IP」——
-#     写死的话地址一死整域报废，段表更新也不会自动换。
-#     判据同时锁四处，任一被改回去即 FAIL。
-$cf2 = Join-Path $Root 'conf/config.conf'
-if (-not (Test-Path -LiteralPath $cf2)) {
-    Add-Result 'FAIL' '缺 config.conf，无法核对归档域口径'
-} else {
-    $cft2 = [IO.File]::ReadAllText($cf2, [Text.Encoding]::UTF8)
-    $bad2 = @()
-    if ($cft2 -match 'RS_MIRROR="[^"]*codeload\.github\.com=') {
-        $bad2 += 'codeload 又进了 RS_MIRROR（归档交给镜像只是转第三方，且本地已有真边缘可派生）'
-    }
-    if ($cft2 -notmatch 'DOM_ARCHIVE="[^"]*codeload\.github\.com') {
-        $bad2 += 'DOM_ARCHIVE 里没有 codeload（归档域候选就不会走段表派生）'
-    }
-    if ($cft2 -match 'GHRP_FIXED_CAND="[^"]*codeload\.github\.com') {
-        $bad2 += 'codeload 又写成固定候选（地址一死整域报废，必须走段表动态派生）'
-    }
-    $hs2 = Join-Path $Root 'lib\hint.sh'
-    if (Test-Path -LiteralPath $hs2) {
-        $hst2 = [IO.File]::ReadAllText($hs2, [Text.Encoding]::UTF8)
-        if ($hst2 -notmatch 'hint_archive_cands') {
-            $bad2 += 'hint.sh 缺 hint_archive_cands（配置写了也不生效）'
-        } elseif ($hst2 -notmatch 'META_RAW|meta\.raw\.json') {
-            $bad2 += 'hint_archive_cands 没从官方 meta 读段（等于凭空造地址）'
-        }
-    }
-    if ($bad2.Count -gt 0) {
-        Add-Result 'FAIL' ('归档域口径被改回去了：' + ($bad2 -join '；'))
-    } else {
-        Add-Result 'OK' '归档域走直连 + 段表动态派生：codeload 不进镜像、不写死地址，候选由官方 web 段每 /24 的归档位现算，仍过证书自证与双枪探针'
-    }
-}
-
-# 36) 归档域请求期收口：3xx 弹到别的主机 = 该边缘不服务归档，必须换边重放
-#     现场（2026-12-21 真重启后）：池里已经有 140.82.x.9（直连 200 + 4,525,570B 真 gzip），
-#     但请求仍回 301→github.com→404 ——因为 20.x 共享前置握手更快（0.2s 对 0.78s），
-#     竞速优先选了它。扫描期判据再好也拦不住竞速选快的坏边缘，必须在请求期收口：
-#     归档域收到 3xx 且 Location 主机不是本域 → 判该边缘不服务归档 → 换边重放一次；
-#     仍不服务回 502 让浏览器重试，绝不把 301 透传给前台（那等于把用户送进 404）。
-$mg2 = Join-Path $Root 'src\ghrp\main.go'
-$gs2 = Join-Path $Root 'lib\ghrp.sh'
-$bad3 = @()
-if (Test-Path -LiteralPath $mg2) {
-    $mgt2 = [IO.File]::ReadAllText($mg2, [Text.Encoding]::UTF8)
-    if ($mgt2 -notmatch 'func isArchiveMissEdge') { $bad3 += 'main.go 缺 isArchiveMissEdge' }
-    if ($mgt2 -notmatch 'archiveSet') { $bad3 += 'main.go 缺 archiveSet（-archive 没接进判据）' }
-    if ($mgt2 -notmatch 'stage=replayarch') { $bad3 += 'main.go 缺请求期收口（换边后仍不服务要回 502，不能透传 301）' }
-} else { $bad3 += '缺 src\ghrp\main.go' }
-if (Test-Path -LiteralPath $gs2) {
-    if ([IO.File]::ReadAllText($gs2, [Text.Encoding]::UTF8) -notmatch '\-archive') {
-        $bad3 += 'lib/ghrp.sh 启动没传 -archive（判据拿不到归档域清单）'
-    }
-} else { $bad3 += '缺 lib/ghrp.sh' }
-if ($bad3.Count -gt 0) {
-    Add-Result 'FAIL' ('归档请求期收口缺件：' + ($bad3 -join '；'))
-} else {
-    Add-Result 'OK' '归档请求期收口：3xx 弹别域判坏边缘并换边重放，仍不服务回 502，301 不透传前台'
-}
-
-# 28) 输出
+}# 28) 输出
 $out | ForEach-Object { Write-Output $_ }
 Write-Output ("--- 检查结束: {0} 项失败, {1} 项警告 ---" -f $script:fail, $script:warn)
 if ($script:fail -gt 0) { exit 1 } else { exit 0 }

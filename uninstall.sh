@@ -17,7 +17,7 @@ if [ -f /data/adb/github-sni-bypass/st.pid ]; then
 fi
 # v3.1.0：只杀本模块的哨兵。裸匹配 sentinel.sh 会把 /data/adb/agh-coexist 的同名哨兵一起杀掉，
 # 卸载本模块却让隔壁模块失去自愈，属于跨模块误伤。
-for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/github-sni-bypass\/sentinel\.sh/ && !/awk/ {print $1}'); do
+for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/github-sni-bypass\/[^ ]*sentinel\.sh/ && !/awk/ {print $1}'); do
   kill -9 "$p" 2>/dev/null
 done
 
@@ -41,6 +41,9 @@ done
 while iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
 # v2.2.1：uid 0 例外已改为放过 53 的形式，卸载时两种规格都要清
 while iptables -t nat -D OUTPUT -p tcp ! --dport 53 -m owner --uid-owner 0 -j RETURN 2>/dev/null; do :; done
+# v6.0.6：v6.0.5 及更早的 ipt_uid0_sync 用 mkdir 目录锁，kill -9 后会残留，
+# 卸载必须收走，否则残留锁对后续任何版本都是「拿不到锁」状态（零残留口径，§32）
+rm -rf /data/local/tmp/ghsni-ipt.lock.d
 
 # v1.6.5：撤掉 MSS clamp 的 mangle 规则（按 comment 精确删，不动别的模块）
 n_mss=0
@@ -103,7 +106,7 @@ for _ufj in /data/data/"$FF_PKG"/files/mozilla/*/user.js; do
   sed -i '/security.enterprise_roots.enabled/d; /security.enterprise_roots.auto-enabled/d; /security.certerrors.mitm.auto_enable_enterprise_roots/d' "$_ufj" 2>/dev/null
   if [ -s "$_ufj" ]; then
     [ -n "$_ufju" ] && chown "$_ufju:$_ufjg" "$_ufj" 2>/dev/null
-    chmod 600 "$_ufj" 2>/dev/null
+    chmod 755 "$_ufj" 2>/dev/null
   else
     rm -f "$_ufj" 2>/dev/null
   fi
@@ -113,7 +116,7 @@ for _ufp in /data/data/"$FF_PKG"/files/mozilla/*/prefs.js; do
   _ufpu=$(stat -c %u "$_ufp" 2>/dev/null); _ufpg=$(stat -c %g "$_ufp" 2>/dev/null); _ufpc=$(stat -c %C "$_ufp" 2>/dev/null)
   sed -i '/security.enterprise_roots.enabled/d; /security.certerrors.mitm.auto_enable_enterprise_roots/d' "$_ufp" 2>/dev/null
   [ -n "$_ufpu" ] && chown "$_ufpu:$_ufpg" "$_ufp" 2>/dev/null
-  chmod 600 "$_ufp" 2>/dev/null
+  chmod 755 "$_ufp" 2>/dev/null
   [ -n "$_ufpc" ] && chcon "$_ufpc" "$_ufp" 2>/dev/null
 done
 
@@ -130,7 +133,7 @@ if [ -d "$FF_PREFS_DIR" ] && ! pidof "$FF_PKG" >/dev/null 2>&1; then
     _ufc=$(stat -c %C "$_uff" 2>/dev/null)
     sed -i "/name=\"$FF_PREF_KEY\"/d" "$_uff"
     [ -n "$_ufu" ] && chown "$_ufu:$_ufg" "$_uff" 2>/dev/null
-    chmod 660 "$_uff" 2>/dev/null
+    chmod 755 "$_uff" 2>/dev/null
     if [ -n "$_ufc" ]; then chcon "$_ufc" "$_uff" 2>/dev/null; else restorecon "$_uff" 2>/dev/null; fi
   done
 fi

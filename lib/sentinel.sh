@@ -50,7 +50,7 @@ STPID=/data/adb/github-sni-bypass/st.pid
 # 比我新的（残留/重复）直接清掉。启动方向单一，没有抢占竞态。
 _me=$$
 _peer=""
-for _p in $(ps -A -o PID,ARGS 2>/dev/null | grep -F "$MODDIR/lib/sentinel.sh" | grep -v grep | awk '{print $1}'); do
+for _p in $(ps -A -o PID,ARGS 2>/dev/null | grep -E "$MODDIR/[^ ]*sentinel\.sh" | grep -v grep | awk '{print $1}'); do
   [ "$_p" = "$_me" ] && continue
   if [ "$_p" -lt "$_me" ]; then
     _peer="$_p"
@@ -152,10 +152,17 @@ prio_guard() {
   # 实测 63 秒一次、单日 76 次清插，白抢 xtables 锁（agh-coexist / gsnishaper 也在改 nat 表）并刷日志。
   # 而 v3.3.5 起 443 重定向全部带「! --uid-owner 0」，root 出站已不匹配本模块，这条 RETURN 只是双保险，
   # 位置无关紧要；真正要守的是「恰好一条 + 规格带 ! --dport 53」（否则 root 的 TCP DNS 会被一起 RETURN）。
-  _un=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--uid-owner 0' | grep -- '-j RETURN' | grep -c -- '! --dport 53')
+  # 判据：正向（不带 `!`）且带 `! --dport 53` 的 uid 0 RETURN 必须恰好一条。
+  # 166 条 443 规则都带 `! --uid-owner 0`，不排除负向就会把分流条数进来。
+  _un=$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '-j RETURN' | grep -- '--uid-owner 0' | grep -v -- '! --uid-owner' | grep -c -- '! --dport 53')
   if [ "${_un:-0}" != "1" ]; then
-    # v3.0.5：改为调用公共实现（清光再插一条，带锁），不再自带一份删不掉的旧规格。
-    ipt_uid0_sync && log "优先级：uid 0 例外已重建为带 DNS(53) 放行的版本（原 ${_un:-0} 条）"
+    # v6.0.6：日志必须反映真实结果。旧写法 `ipt_uid0_sync && log "已重建"`，
+    # 而旧实现在拿不到锁时返回 0，于是每 60 秒打一条「已重建」、规则却一条没插（僵尸锁卡死现场）。
+    if ipt_uid0_sync; then
+      log "优先级：uid 0 例外已收敛为带 DNS(53) 放行的版本（原 ${_un:-0} 条）"
+    else
+      log "WARN 优先级：uid 0 例外收敛失败（iptables 不可用或被占用），原 ${_un:-0} 条"
+    fi
   fi
   # 判据只认「接管规则」。本模块自己那条出站进 ciadpi 的
   # `-m owner --uid-owner 2000 -p tcp --dport 443 -j REDIRECT --to-ports 1081`
@@ -194,8 +201,8 @@ prio_guard() {
 # 残留限制：ghrp 二进制不支持运行期重载上游，换节点必须重启进程，这一下有断连窗口；
 # 无断连的活动池实时选路要换选路实现，不在本模块二进制边界内。
 HG_NEXT=0
-# _hg_is_core：控制面域才计入致命陈旧；资源域（asset/static）被链路封死换池也救不回，
-# 不应触发整池重建与 ghrp 重启（回归 config.conf:143「分组不触发换 IP/节点」口径）。
+# _hg_is_core：控制面域才计入致命陈旧；DOM_CORE 之外的资源域被链路封死换池也救不回，
+# 不应触发整池重建与 ghrp 重启（回归 config.conf 域名分组「不参与路由、不触发换 IP/节点」口径）。
 # DOM_CORE 为空（配置漂移）时保守判为致命，避免漏判控制面故障。
 _hg_is_core() {
   [ -z "$DOM_CORE" ] && return 0
@@ -262,8 +269,7 @@ ghrp_health_guard() {
       (
         hint_refresh $hg_badlist $hg_asset_list
         # 热快照必须落在 /data/local/tmp：/data/adb 下 adb_data_file 标签，uid2000 的 ghrp 读不到
-        cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni/hint 2>/dev/null
-        chmod 0644 /data/local/tmp/ghsni/hint 2>/dev/null
+        hint_pool_sync
       ) >/dev/null 2>&1 &
     fi
     # 落地状态不在这里判：本函数的探针带 --resolve 钉回 127.0.0.1，hosts 没接管时它照样全通，
@@ -285,8 +291,7 @@ ghrp_health_guard() {
   log "上游连续 $hg_streak 轮陈旧：重建快照并原地热重载（不重启 ghrp）"
   hint_refresh
   # 快照热文件放 /data/local/tmp：/data/adb 下是 adb_data_file 标签，降权到 uid2000 的 ghrp 读不到（实测 EACCES）。
-  cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni/hint 2>/dev/null
-  chmod 0644 /data/local/tmp/ghsni/hint 2>/dev/null
+  hint_pool_sync
   _hg_carry=$(cat /data/adb/github-sni-bypass/hint.carry 2>/dev/null)
   [ -n "$_hg_carry" ] && log "本轮 $_hg_carry 个域本轮候选全灭，按域覆盖保持沿用上轮已验活条目"
   if [ -z "$(pidof ghrp)" ]; then
@@ -350,14 +355,24 @@ hint_periodic_guard() {
   [ $((_hpg_now - _hpg_last)) -ge "$_hpg_every" ] || return 0
   # 单实例：上一轮全量还没跑完就不叠第二轮（锁目录由后台子 shell 收尾时删除）
   _hpg_lk=/data/local/tmp/ghsni/hintfull.lk
+  # v6.0.6：残留锁回收。后台子 shell 被 kill -9 / 断电时 rmdir 不执行，锁永久留下，
+  # 之后每轮 mkdir 都失败、静默 return 0 —— 周期全量刷新从此永远不再执行且没有任何日志。
+  # 与 lib/hint.sh 的 hint.refresh.lk 同一口径：按 30 分钟判过期（单轮实测约 5 分钟，远超）。
+  # stat 取不到（目录刚被收尾删除）时不判过期，避免误删正在用的锁。
+  if [ -d "$_hpg_lk" ]; then
+    _hpg_mt=$(stat -c %Y "$_hpg_lk" 2>/dev/null)
+    case "$_hpg_mt" in ''|*[!0-9]*) _hpg_mt=0 ;; esac
+    if [ "$_hpg_mt" -gt 0 ] && [ $(( $(date +%s) - _hpg_mt )) -gt 1800 ]; then
+      rmdir "$_hpg_lk"
+    fi
+  fi
   mkdir "$_hpg_lk" 2>/dev/null || return 0
   pr_set hint_last_full "$_hpg_now"
   log "候选池周期全量刷新（周期 ${_hpg_every}s）→ 后台执行"
   (
     hint_refresh
     # 热快照必须落在 /data/local/tmp：/data/adb 下 adb_data_file 标签，uid2000 的 ghrp 读不到
-    cp -f /data/adb/github-sni-bypass/hint-all /data/local/tmp/ghsni/hint 2>/dev/null
-    chmod 0644 /data/local/tmp/ghsni/hint 2>/dev/null
+    hint_pool_sync
     _hpg_carry=$(cat /data/adb/github-sni-bypass/hint.carry 2>/dev/null)
     [ -n "$_hpg_carry" ] && log "周期刷新：$_hpg_carry 个域本轮候选全灭，按域覆盖沿用上轮已验活条目"
     log "候选池周期全量刷新完成"
@@ -416,6 +431,10 @@ tick() {
       purity_reconcile >> "$LOG" 2>&1
     fi
   fi
+  # 池文件同步（purity 收尾 + 全局兜底）：purity 对账用 mv 重写 hint-all 后没有 cp 跟随，
+  # 这里补上即时同步；同时兜底——任何后台路径（重建 / 补位）若其即时同步未生效，
+  # 下一轮 tick 也会把 hint-all 的最新内容喂给 ghrp，热副本不再停留启动旧池。
+  hint_pool_sync
   # 火狐信任巡检：用户库登记 + 企业根开关都可能被火狐自身抹掉（升级、清数据、
   # 运行中退出回写覆盖 shared_prefs），按 ST_CERT_EVERY 周期复用同一个 ff_trust 入口。
   if type ff_trust >/dev/null 2>&1 && [ "${ST_CERT:-1}" = "1" ]; then
@@ -428,6 +447,13 @@ tick() {
       fi
     fi
   fi
+  # 分片参数持久化（崩溃兼容）：ciadpi 的 -y 参数表只在正常退出才写盘（SIGTERM→on_cancel→
+  # dump_cache）；崩溃/断电没有退出钩子，参数会全丢、冷启动又回到现场撞参。这里每轮 tick
+  # （60s）发一次 SIGHUP，触发 on_hup→dump_cache 运行中写盘，崩溃最多丢一个 tick 周期。
+  # 边界（§30）：分片参数是 ciadpi 传输层参数（对目标 IP 用哪种 TLS 切包），不改模块分流判定
+  # （哪些域走 ciadpi 反代仍是随包显式规则）；缓存它≈DNS TTL 缓存，可 review、可复现。
+  # 也不是巡检/自愈（§26/§13）：不查状态、不拉活，只把 ciadpi 已持有的参数落进存储。
+  for _p in $(pidof ciadpi 2>/dev/null); do kill -HUP "$_p" 2>/dev/null; done
 }
 
 while true; do

@@ -37,7 +37,7 @@ ghrp_start() {
   # 日志落点由 lib/state.sh 的 GHLOG_PATH 给（/data/local/tmp，uid2000 可写）。
   # 旧实现放在 $STATE_DIR 下：/data/adb 是 0700 root，降权后的 ghrp 打不开，
   # 首次轮转把 fd 关掉后就再也重开不了，日志永久静默。
-  : >> "$GHLOG_PATH" 2>/dev/null; chown 2000:2000 "$GHLOG_PATH" 2>/dev/null; chmod 0600 "$GHLOG_PATH" 2>/dev/null
+  : >> "$GHLOG_PATH" 2>/dev/null; chown 2000:2000 "$GHLOG_PATH" 2>/dev/null; chmod 0755 "$GHLOG_PATH" 2>/dev/null
   for p in $(pidof ghrp); do kill -9 "$p" 2>/dev/null; done
   _i=0
   while [ $_i -lt 15 ] && [ -n "$(pidof ghrp)" ]; do sleep 0.2; _i=$((_i+1)); done
@@ -82,8 +82,7 @@ ghrp_start() {
   _gp_scan=/data/local/tmp/ghsni/scan
   # 先清旧副本再写：上一轮被杀时留下的快照不该继续被任何人读到（shell_data_file 对其他应用可读）。
   rm -f "$_gp_live" 2>/dev/null
-  cp -f /data/adb/github-sni-bypass/hint-all "$_gp_live" 2>/dev/null
-  chmod 0644 "$_gp_live" 2>/dev/null
+  hint_pool_sync
   # 日志时间：Android 没有 /etc/localtime，/system/usr/share/zoneinfo 只有打包的 tzdata 单文件，
   # GOOS=linux 交叉编译的 Go 读不到 IANA 条目，time.Local 一律回落 UTC，日志比 busybox date
   # 早 8 小时。实测 2026-12-19：TZ=Asia/Shanghai、TZ=UTC-8、ZONEINFO=zoneinfo.zip、TZ 指 tzdata
@@ -129,7 +128,11 @@ ghrp_start() {
     -seed "$_gp_seed" \
     </dev/null >/dev/null 2>&1 &
   _i=0
-  while [ $_i -lt 30 ]; do
+  # 30s 窗口，与 ghrp 内部等 ::1 的上界（main.go loopback6Wait）对齐。
+  # 开机早期 lo 上还没有 ::1，ghrp 会在绑端口前有界等它；旧实现这里只等 3s，
+  # 于是 ghrp 还在等、service.sh 已经判失败并摘掉 443 接管（2026-12-23 20:52 真重启现场），
+  # 摘掉之后没有第二次补挂，整站一直是系统基线。窗口必须盖住对方的等待上界。
+  while [ $_i -lt 300 ]; do
     _ghrp_v4_live && [ -n "$(pidof ghrp)" ] && break
     sleep 0.1; _i=$((_i+1))
   done
@@ -139,51 +142,16 @@ ghrp_start() {
     # 快照后台重建：启动已经完成，这里不占启动窗口。重建结果写回 hint-all 后覆盖
     # -hintfile 快照，ghrp 的 watchHint 在 20s 内原地换池，不 kill 进程、不断在途连接。
     # 失败只留日志：旧快照仍是本轮实测过的值，不会把上游池放空。
-    (
-      _rb_hint=$(hint_get 2>/dev/null)
-      seed_get >/dev/null 2>&1
-      if [ -n "$_rb_hint" ]; then
-        cp -f "${STATE_DIR:-/data/adb/github-sni-bypass}/hint-all" "$_gp_live" 2>/dev/null
-        chmod 0644 "$_gp_live" 2>/dev/null
-        pb_logf ghrp "快照后台重建完成，已热喂 $_gp_live（ghrp 20s 内换池）"
-      else
-        pb_logf ghrp "WARN 快照后台重建为空，沿用启动快照"
-      fi
-    ) >/dev/null 2>&1 &
+    # 快照重建已拆成独立脚本（lib/ghrp-snap.sh）：子壳直接 fork 会继承 service.sh 的 argv，
+    # 主进程退出后成孤儿就被判「第二份 service.sh」。独立脚本 argv 是自己的名字。
+    sh "$MODDIR/lib/ghrp-snap.sh" "$_gp_live" >/dev/null 2>&1 &
     # 冷启首撞惩罚是真缺陷：ghrp 只在被撞到时才知道某个边缘是坏的，所以每个域的
     # 第一个真实请求要替用户先踩一次坑（实测 raw.githubusercontent.com 首撞 502/5.0s，
     # 同域第二发就 0.19s）。这里在启动后立刻把清单里每个域各打一发，让坏边缘在用户
     # 请求之前就被标记掉；只写日志，不影响启动结果。
+    # 实现已拆成独立脚本 lib/ghrp-warm.sh（同 snapshot 的理由：子壳继承 argv 会成孤儿被判多实例）。
     if command -v curl >/dev/null 2>&1 && [ -f /data/adb/github-sni-bypass/ca/ca.crt ]; then
-      (
-        _w_fail=0
-        _w_n=0
-        # GHRP_DOMAINS 是逗号分隔（config.conf 的写法），必须切分后再遍历。
-        # 旧写法 `for _d in $GHRP_DOMAINS` 把整串当一个 token，只撞 1 次、必失败，
-        # 日志常年是「预热完成：1 域各撞一次，失败 1」——冷启首撞惩罚防护等于空转。
-        # 并发（v5.9.5 返工）：原来是逐个串行 curl、每个 --max-time 8，35 域实测
-        # 82 秒（23:12:21 起、23:13:43 才报完成）。这段时间它和用户开机后打开 GitHub
-        # 的请求抢同一条链路，就是「开了机要挂好久才上得去」的直接来源。
-        # 现在每 6 路一批、批内 wait 收齐，最坏 6 批 × 8s = 48s，常态十几秒。
-        _w_flag=/data/local/tmp/ghsni-warm.fail
-        : > "$_w_flag" 2>/dev/null
-        _w_i=0
-        for _d in $(printf '%s' "${GHRP_DOMAINS:-}" | tr ',' ' '); do
-          _w_n=$((_w_n+1))
-          (
-            curl -s -o /dev/null --max-time 8 --cacert /data/adb/github-sni-bypass/ca/ca.crt --resolve "$_d:443:127.0.0.1" "https://$_d/" 2>/dev/null || echo "$_d" >> "$_w_flag"
-          ) &
-          _w_i=$((_w_i+1))
-          if [ "$_w_i" -ge 6 ]; then
-            wait
-            _w_i=0
-          fi
-        done
-        wait
-        _w_fail=$(grep -c . "$_w_flag" 2>/dev/null || echo 0)
-        rm -f "$_w_flag" 2>/dev/null
-        pb_logf ghrp "预热完成：$_w_n 域各撞一次，失败 ${_w_fail:-0}"
-      ) >/dev/null 2>&1 &
+      sh "$MODDIR/lib/ghrp-warm.sh" >/dev/null 2>&1 &
     fi
     return 0
   fi

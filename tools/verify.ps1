@@ -410,7 +410,12 @@ $probe = Join-Path $Root 'verify.sh'
 # 所以 FAIL 后触发一次模块入口，再复测一次；模块自己的 verify.sh 负责等自身内核就绪。
 function Invoke-ProbeOnce {
     param([string]$Local, [string]$Remote)
+    # adb 把 "1 file pushed" 写到 stderr；在 Stop 偏好下会被当成异常抛出，
+    # 于是把成功的 push 记成检测失败。这一行单独放宽，其余保持 Stop。
+    $__pref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     & $Adb -s $Device push $Local $Remote 2>&1 | Out-Null
+    $ErrorActionPreference = $__pref
     $pc = @'
 export MODDIR=__MOD__
 export MODPATH=__MOD__

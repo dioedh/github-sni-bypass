@@ -48,6 +48,25 @@ cover_within() { # cidr-or-ip -> 0 = 在覆盖内
 # probe.sh v3.3.6 与 nofrag / ghrp_out 早已用 -w，唯独规则对账这一层漏了，这里统一收口。
 _ipt() { iptables -w 5 "$@"; }
 
+# 规则对账全局锁（根因修复，2026-12-23 真重启后实测 334 条/去重 164）：
+# 之前只靠 iptables -w 5 串行化单条命令，串行不了「先 -C 查重、再 -I 插入」这个两步。
+# 多入口并发（service.sh 三次对账 + meta_load + sentinel prio_guard 删光重插）各自查到
+# 不存在、各自插入，静态段规则 163→333。flock 是进程级互斥、进程被杀内核自动释放，
+# 锁文件落 /data/local/tmp（shell_data_file 标签，uid2000 与 root 都能建）。
+# 实测要点：toybox 0.8.11 flock 只支持 [-sxun] fd（无 -w）；mksh 执行外部命令时 exec 打开
+# 的 fd>=3 默认 CLOEXEC 不传给子进程，必须显式 `8<&8` 复制过去，否则 flock 报 Bad fd。
+RULE_LOCK=${RULE_LOCK:-/data/local/tmp/ghsni/rule.lock}
+rule_lock() { # 拿排他锁（阻塞等待）：成功 0，失败 1。锁由 fd 8 持有，rule_unlock 或进程退出释放。
+  exec 8>"$RULE_LOCK" 2>/dev/null || return 1
+  flock 8 8<&8 2>/dev/null || { exec 8>&- 2>/dev/null; return 1; }
+  return 0
+}
+rule_unlock() {
+  flock -u 8 8<&8 2>/dev/null
+  exec 8>&- 2>/dev/null
+  return 0
+}
+
 # 卸掉一族规则里「目标已不在覆盖内」的条目
 # cover_rule_purge <nat|filter|mangle> <要匹配的注释名> [是否也删动态项]
 cover_rule_purge() {
@@ -92,30 +111,57 @@ cover_rules_sync() { # [force] -> 0 = 覆盖已与规则一致
   # force 用于「动态 /32 刚写进去，MSS 要跟着补」这类规则集扩大的场景。
   _crs_ck=$(cksum "${META_FILE:-/data/adb/github-sni-bypass/meta.cidrs}" 2>/dev/null | awk '{print $1"-"$2}')
   _crs_applied=$(cat "$COVER_APPLIED" 2>/dev/null)
-  # 只数「指向当前接管端口」的条：旧口径数所有 --dport 443，导致端口换过之后
-  # 旧端口那批规则把计数顶上去了，快路径直接 return，迁移永远不执行。
-  _crs_have=$(_ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "--to-ports $_crs_port")
+  # 只数「指向当前接管端口」的条（去重后、排除动态 /32）：旧口径数所有 --dport 443
+  # 且含重复，端口换过后旧端口规则会把计数顶上去、并发插入的重复（163→333）也会把
+  # 计数顶上去，快路径恒 return，迁移与去重永远不执行。
+  _crs_have=$(_ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -v -- '--comment ghsni-dyn' \
+    | grep -- "--to-ports $_crs_port" | sort -u | grep -c .)
+  # 含重复的总数，与去重数之差 = 重复条数；>0 说明并发窗口插重过，必须走清理收口。
+  _crs_total=$(_ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -v -- '--comment ghsni-dyn' \
+    | grep -c -- "--to-ports $_crs_port")
+  _crs_dup=$((_crs_total - _crs_have))
   # 指向「别的端口」的接管残留（端口迁移、旧构建遗留）必须挡住快路径：
   # 否则条数已达标就 return，迁移与清理永远不执行，两套规则长期并存。
   _crs_stale=$(_ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' \
     | grep -v -- '--comment ghsni-dyn' | grep -v -- "--uid-owner ${GHRP_UID:-2000}" \
     | grep -vc -- "--to-ports $_crs_port")
   if [ "$1" != "force" ] && [ -n "$_crs_ck" ] && [ "$_crs_ck" = "$_crs_applied" ] \
-     && [ "${_crs_have:-0}" -ge "$_crs_want" ] && [ "${_crs_stale:-0}" -eq 0 ]; then
+     && [ "${_crs_have:-0}" -ge "$_crs_want" ] && [ "${_crs_stale:-0}" -eq 0 ] \
+     && [ "${_crs_dup:-0}" -eq 0 ]; then
     return 0
   fi
 
-  # 一、nat 443：补缺。每条都插在 redir_anchor 指的位置（uid0 RETURN 之后），
+  # 一、nat 443：补缺 + 去重。每条都插在 redir_anchor 指的位置（uid0 RETURN 之后），
   # 位置每插一条都要重算，否则新规则会把自己顶到放行规则前面。
+  # 根因修复（2026-12-23）：这里加全局锁串行化整个「查重-插入」复合操作——之前 -w 5
+  # 只锁单条命令，多入口并发（service 三次 + meta_load + sentinel prio_guard）各自
+  # 查到不存在、各自插入，静态段 163→333。补缺同时按段去重：同段同端口规则 >1 删到
+  # 剩 1（并发窗口已产生的重复在这里收口），=0 才插一条。
   _crs_n=0
+  if ! rule_lock; then
+    return 1
+  fi
   for _c in $_crs_exp; do
-    _ipt -t nat -C OUTPUT -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$_c" --dport 443 \
-      -j REDIRECT --to-ports "$_crs_port" 2>/dev/null && continue
-    _p=$(redir_anchor 2>/dev/null); case "$_p" in ''|*[!0-9]*) _p=0 ;; esac
-    [ "$_p" = "0" ] && break
-    _ipt -t nat -I OUTPUT "$_p" -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$_c" --dport 443 \
-      -j REDIRECT --to-ports "$_crs_port" 2>/dev/null && _crs_n=$((_crs_n + 1))
+    _c_cnt=$(_ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -v -- '--comment ghsni-dyn' \
+      | grep -Fc -- "-d $_c ")
+    case "$_c_cnt" in ''|*[!0-9]*) _c_cnt=0 ;; esac
+    if [ "$_c_cnt" -gt 1 ]; then
+      # 去重：只留第一条，删多余（tail -n +2 从第 2 条起删，规避并发插入的重复固化）。
+      _ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -v -- '--comment ghsni-dyn' \
+        | grep -F -- "-d $_c " | tail -n +2 | while read -r _dl; do
+            set -- $_dl; shift
+            _ipt -t nat -D "$@" 2>/dev/null
+          done >/dev/null 2>&1
+      _crs_n=$((_crs_n + 1))
+    elif [ "$_c_cnt" -eq 0 ]; then
+      # 补缺：该段无规则，插一条。
+      _p=$(redir_anchor 2>/dev/null); case "$_p" in ''|*[!0-9]*) _p=0 ;; esac
+      [ "$_p" = "0" ] && break
+      _ipt -t nat -I OUTPUT "$_p" -p tcp -m owner ! --uid-owner 0 -m owner ! --uid-owner "${GHRP_UID:-2000}" -d "$_c" --dport 443 \
+        -j REDIRECT --to-ports "$_crs_port" 2>/dev/null && _crs_n=$((_crs_n + 1))
+    fi
   done
+  rule_unlock
   # 未补齐绝不进入清理：清理删的是旧规则，若新规则因抢锁失败没插上，先删后插会变成
   # 「163 段全空」的空窗（实测启动并发时 161→0）。删除必须以插入到位为前提。
   _crs_ok0=$(_ipt -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 443' | grep -c -- "! --uid-owner ${GHRP_UID:-2000}")

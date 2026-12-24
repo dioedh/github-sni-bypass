@@ -33,7 +33,7 @@
 2. `iptables -t nat` 只把云端网段里的出站 TCP 443 重定向过来，`uid 0` 提前 RETURN，防止代理自己的上游连接死循环；网段管不到的 GitHub IP 由动态 `/32` 规则补齐；
 3. ciadpi 拆 TLS 记录，走原本线路发出去；
 4. hosts 先于 DNS 生效，把受管域指到本机回环，由 ghrp 反代终结 TLS 后按上游选好的边缘回源；
-5. `lib/sentinel.sh` 定时看住上面所有环节。
+5. `sentinel.sh` 定时看住上面所有环节。
 
 受管域中 `release-assets.githubusercontent.com` 与 `objects.githubusercontent.com` 仍受管、仍由 nat 按 IP 段重定向进 ghrp，但不写 hosts：保留火狐解析到的真实边缘地址作原始目的，ghrp 直连该边缘，不走自选边。
 
@@ -49,17 +49,18 @@ adb shell su -c "magisk --install-module /data/local/tmp/github-sni-bypass.zip"
 
 安装后开机生效（模块在 `sys.boot_completed` 后启动）。
 
-## 状态查看
+## 操作入口
 
-模块只在后台运行，没有图形界面，面具「操作」按钮不提供页面。查状态用验收脚本：
+点模块的「操作」按钮：直接打印当前状态（进程、443 监听、规则条数、网段、证书、最近日志）。模块没有网页界面，也不起任何页面服务。
 
 ```sh
-adb shell su -c "sh /data/adb/modules/github-sni-bypass/verify.sh"
+# 同样的状态，命令行版
+adb shell su -c "sh /data/adb/modules/github-sni-bypass/action.sh"
 ```
 
 ## 配置
 
-编辑 `/data/adb/modules/github-sni-bypass/conf/config.conf`，主要分组：
+编辑 `/data/adb/modules/github-sni-bypass/config.conf`，主要分组：
 
 - **分片 / 端口**：`ARGS_BASE`、`CIPORT`、`TCP_PORT`。
 - **上游选路**：`HINT_POOL_MAX`、`HINT_CAND_MAX`、`HINT_PARA`、`HINT_STABLE_TO`、`TCP_TO`、`NEG_TTL`、`TTL_MIN` / `TTL_MAX`、`SEED_MAX`、`DYN_RULES` / `DYN_MAX` / `DYN_SUFFIX`。

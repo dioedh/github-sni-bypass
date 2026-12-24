@@ -43,6 +43,7 @@ REPLACE="
 ##########################################################################################
 
 set_permissions() {
+
   # bin/ 下的权限按目录内容派生，不再逐个点文件名。
   # 根因（v5.8.1 现场）：v4.9.4 起这里写的是 ghrp / ciadpi 两条 set_perm，等价于把「bin 里有几个
   # 二进制」抄了一份清单；后来新增 bin/sysdns 时清单没跟着改，它装成 0644，
@@ -54,9 +55,20 @@ set_permissions() {
   for _bp_bin in "$MODPATH"/bin/*; do
     [ -f "$_bp_bin" ] || continue
     case "$_bp_bin" in
-      *.dex) set_perm "$_bp_bin" 0 0 0644 u:object_r:system_file:s0 ;;
+      *.dex) set_perm "$_bp_bin" 0 0  0755 u:object_r:system_file:s0 ;;
       *)     set_perm "$_bp_bin" 0 0 0755 u:object_r:system_file:s0 ;;
     esac
+  done
+
+  # 脚本也要 st（可执行）位，不能指望 zip 里带着。
+  # 根因（v6.0.5 现场）：出包用 PowerShell Compress-Archive，zip 不写 Unix 权限位，
+  # 装机后模块根目录与 lib 下 30 个 .sh 全部落成 0644。开机由 Magisk 以 `sh xxx.sh`
+  # 调用，所以功能看起来正常；但运维手动 `./service.sh --stop` 直接
+  # `can't execute: Permission denied`，热重启链路整条走不通（实测 17:32 复现）。
+  # 权限在这里按目录派发，出包工具换不换都不影响：新增任何 .sh 都不必再改这段。
+  for _bp_sh in "$MODPATH"/*.sh "$MODPATH"/lib/*.sh; do
+    [ -f "$_bp_sh" ] || continue
+    set_perm "$_bp_sh" 0 0 0755 u:object_r:system_file:s0
   done
 
   # Note that all files/folders in magisk module directory have the $MODPATH prefix - keep this prefix on all of your files/folders
@@ -65,14 +77,14 @@ set_permissions() {
   # For directories (includes files in them):
   # set_perm_recursive  <dirname>                <owner> <group> <dirpermission> <filepermission> <contexts> (default: u:object_r:system_file:s0)
   
-  # set_perm_recursive $MODPATH/system/lib 0 0 0755 0644
-  # set_perm_recursive $MODPATH/system/vendor/lib/soundfx 0 0 0755 0644
+  # set_perm_recursive $MODPATH/system/lib 0 0 0755  0755
+  # set_perm_recursive $MODPATH/system/vendor/lib/soundfx 0 0 0755  0755
 
   # For files (not in directories taken care of above)
   # set_perm  <filename>                         <owner> <group> <permission> <contexts> (default: u:object_r:system_file:s0)
   
-  # set_perm $MODPATH/system/lib/libart.so 0 0 0644
-  # set_perm /data/local/tmp/file.txt 0 0 644
+  # set_perm $MODPATH/system/lib/libart.so 0 0  0755
+  # set_perm /data/local/tmp/file.txt 0 0  0755
 }
 
 ##########################################################################################

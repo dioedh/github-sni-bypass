@@ -35,7 +35,7 @@ _wu_bad=""
 # 注释还写着「两个 gist 域不进这一轮」，而清单里明明有这两个域——加域时要改两处，
 # 漏一处就是静默漂移（§7 单一真源：这个值要改的时候只许改一个地方）。
 _wu_list=$(printf '%s' "${GHRP_DOMAINS}" | tr ',' ' ')
-[ -n "$_wu_list" ] || { log "预热跳过：config.conf 的 GHRP_DOMAINS 为空"; exit 0; }
+[ -n "$_wu_list" ] || { log "预热跳过：conf/config.conf 的 GHRP_DOMAINS 为空"; exit 0; }
 
 # 落盘快照复用（v5.9.1）：ghrp 每次建连都会把「域 → 好 IP」写进 /data/local/tmp/ghsni/hint。
 # 上一轮留下的快照只要新鲜且覆盖面够，开机/热重启就该直接接管，不该再联网重扫一遍——
@@ -60,11 +60,20 @@ if [ -f "$HINT" ] && [ "$_wu_need" -gt 0 ]; then
   _hint_t=$(date -r "$HINT" +%s 2>/dev/null || echo 0)
   [ "$_hint_t" -gt 0 ] 2>/dev/null || _hint_t=0
   _age=$(( $(date +%s) - _hint_t ))
+  # 快照必须晚于本次系统启动：真重启后 WiFi/蜂窝重新附着，快照是旧链路写的候选，
+  # 在新链路上大多失效。现场（2026-12-23 20:38:59）：快照 4s 前（重启前一刻）写的、
+  # 覆盖 36/36 域，被当新鲜接管，紧接着 github.com 16 候选反复全灭、连续 502。
+  # 用 uptime 反推启动时刻，比快照晚即判旧链路：热重启（只重启 ghrp）不受影响。
+  _boot_up=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
+  [ "$_boot_up" -gt 0 ] 2>/dev/null || _boot_up=0
+  _boot_at=$(( $(date +%s) - _boot_up ))
   _have=0
   for _wd in $_wu_list; do
     grep -q "^$_wd " "$HINT" 2>/dev/null && _have=$((_have + 1))
   done
-  if [ "$_age" -lt "$HINT_TTL" ] && [ "$_have" -ge $(( _wu_need * 9 / 10 )) ]; then
+  if [ "$_hint_t" -lt "$_boot_at" ] 2>/dev/null; then
+    log "预热建池：快照早于本次系统启动（快照 ${_hint_t} < 启动 ${_boot_at}），旧链路候选不接管"
+  elif [ "$_age" -lt "$HINT_TTL" ] && [ "$_have" -ge $(( _wu_need * 9 / 10 )) ]; then
     _wu_light=1
     log "预热：快照可用（$_have/$_wu_need 域，${_age}s 前），跳过建池，只撞分片参数表"
   else

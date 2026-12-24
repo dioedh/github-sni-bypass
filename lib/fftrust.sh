@@ -69,7 +69,7 @@ ff_pref_js() {
     # 用户看到的就是红页；开了之后火狐会自己把企业根打开再连一次。
     printf '%s\n' 'user_pref("security.certerrors.mitm.auto_enable_enterprise_roots", true);' >> "$_ffu_j"
     [ -n "$_pju" ] && chown "$_pju:$_pjg" "$_ffu_j" 2>/dev/null
-    chmod 600 "$_ffu_j" 2>/dev/null
+    chmod 755 "$_ffu_j" 2>/dev/null
     [ -n "$_pjc" ] && chcon "$_pjc" "$_ffu_j" 2>/dev/null
     # prefs.js：双保险（运行中被退出回写覆盖时，user.js 兜着）。
     if grep -q 'security.enterprise_roots.enabled' "$_ffp" 2>/dev/null; then
@@ -122,7 +122,7 @@ ff_pref_fix_one() {
   sed -i "s#.*name=\"$FF_PREF_KEY\".*#    <boolean name=\"$FF_PREF_KEY\" value=\"true\" />#" "$_fp"
   rm -f "$_fp.tmp" 2>/dev/null
   chown "$_ffu:$_ffg" "$_fp" 2>/dev/null
-  chmod 660 "$_fp" 2>/dev/null
+  chmod 755 "$_fp" 2>/dev/null
   if [ -n "$_ffc" ]; then chcon "$_ffc" "$_fp" 2>/dev/null; else restorecon "$_fp" 2>/dev/null; fi
   if grep -q "name=\"$FF_PREF_KEY\" value=\"true\"" "$_fp" 2>/dev/null; then
     ff_immutable_lock "$_fp" 火狐开关库
@@ -228,7 +228,7 @@ ff_ca_ensure_der() {
     rm -f "$_fced_t" 2>/dev/null
   else
     mv -f "$_fced_t" "$CA_DER" 2>/dev/null || { rm -f "$_fced_t" 2>/dev/null; return 1; }
-    chmod 644 "$CA_DER" 2>/dev/null
+    chmod 755 "$CA_DER" 2>/dev/null
   fi
   return 0
 }
@@ -292,7 +292,7 @@ ff_ca_audit() {
 # ff_ca_install → 幂等补装，任何一步失败返回 1。
 # 顺序：官方 store 登记 → 同一张 CA 写进两个用户库目录（keychain + per-user）→
 #       权限/上下文跟随各目录自适应 → 火狐两处开关 → 落根指纹戳。
-# 权限口径照 RootCAInjector：chown 跟随目录属主、chmod 644、
+# 权限口径照 RootCAInjector：chown 跟随目录属主、chmod 755、
 #   有 SELinux 标签就沿用目录的标签，没有才 restorecon -RF —— 不硬编码任何标签。
 ff_ca_install() {
   [ -f "$HELPER" ] && [ -f "$CA_PEM" ] || { log "ERROR 证书补装缺 helper 或 ca.crt"; return 1; }
@@ -317,7 +317,7 @@ ff_ca_install() {
     cmp -s "$CA_DER" "$_fcd/$_fci_h" 2>/dev/null || cp -f "$CA_DER" "$_fcd/$_fci_h" 2>/dev/null
     _fci_own=$(stat -c '%u:%g' "$_fcd" 2>/dev/null)
     [ -n "$_fci_own" ] && chown "$_fci_own" "$_fcd"/* 2>/dev/null
-    chmod 644 "$_fcd"/* 2>/dev/null
+    chmod 755 "$_fcd"/* 2>/dev/null
     _fci_cx=$(stat -c %C "$_fcd" 2>/dev/null)
     if [ -n "$_fci_cx" ]; then
       chcon "$_fci_cx" "$_fcd"/* 2>/dev/null

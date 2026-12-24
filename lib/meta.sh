@@ -144,7 +144,7 @@ meta_store() {
 meta_sync_public() {
   [ -s "$META_RAW" ] || return 0
   cp -f "$META_RAW" /data/local/tmp/ghsni/meta.json 2>/dev/null &&
-    chmod 644 /data/local/tmp/ghsni/meta.json 2>/dev/null
+    chmod 755 /data/local/tmp/ghsni/meta.json 2>/dev/null
   echo "${1:-meta}" > /data/local/tmp/ghsni/meta.src 2>/dev/null
   return 0
 }
@@ -277,20 +277,4 @@ meta_load() {
     cover_rules_sync >/dev/null 2>&1
   fi
   return 0
-}
-
-# 状态行（页面 / 命令行共用）
-meta_status() {
-  _mv=$(printf '%s\n' "${GH_COVER:-}" | grep -c .)
-  _m6=$(printf '%s\n' "${GH_V6_COVER:-}" | grep -c .)
-  _mh_age=$((${GH_META_AGE:-0} / 3600))
-  case "${GH_META_SRC:-none}" in
-    meta)   _mh="云端网段 ${_mv} 条 + IPv6 ${_m6} 段（/meta 直连，${_mh_age} 小时前）" ;;
-    doh)    _mh="云端网段 ${_mv} 条 + IPv6 ${_m6} 段（/meta 经 DoH 打通，${_mh_age} 小时前）" ;;
-    ripe)   _mh="云端网段 ${_mv} 条 + IPv6 ${_m6} 段（RIPE ASN 前缀，${_mh_age} 小时前）" ;;
-    derive) _mh="本地派生网段 ${_mv} 条 + IPv6 ${_m6} 段（远端不可达，按在用 IP 折算）" ;;
-    stale)  _mh="网段 ${_mv} 条 + IPv6 ${_m6} 段，已过期 ${_mh_age} 小时（刷新失败，继续用旧值）" ;;
-    *)      _mh="无云端网段（仅按在用上游 IP 逐条覆盖）" ;;
-  esac
-  echo "$_mh"
 }

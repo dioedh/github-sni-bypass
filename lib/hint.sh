@@ -216,8 +216,25 @@ hint_sysdns() {
   [ -x "$_hy_bin" ] || return 1
   _hy_srv=$(sysdns_servers 2>/dev/null | tr '\n' ' ')
   [ -n "$_hy_srv" ] || return 1
-  _hy_out=$($_hy_bin -t "$_hy_t" "$_hy_d" $_hy_srv 2>/dev/null \
-    | awk 'NF && !s[$0]++' | head -n 4 | tr '\n' ' ')
+  _hy_q_once() {
+    $_hy_bin -t "$_hy_t" "$_hy_d" $_hy_srv 2>/dev/null \
+      | awk 'NF && !s[$0]++' | head -n 4 | tr '\n' ' '
+  }
+  _hy_out=$(_hy_q_once)
+  # 只拿到 0/1 条时再问一次：DNS 缓存空、上游按轮询只回单个 A 是最常见的情形，
+  # 第二次一般命中系统缓存就是全集。单条地址的代价是实打实的——实测 17:40
+  # objects 整域 502，池里 mirror 行只带 1 个 IP，而该站另外 3 个地址当时都可连。
+  # 这里只做「再问一次并合并」，不内置任何地址，也不跨轮累积经验。
+  case "$_hy_out" in
+    *' '*) : ;;
+    *)
+      _hy_retry=$(_hy_q_once)
+      if [ -n "$_hy_retry" ]; then
+        _hy_out=$(printf '%s %s\n' "$_hy_out" "$_hy_retry" | tr ' ' '\n' \
+          | awk 'NF && !s[$0]++' | head -n 4 | tr '\n' ' ')
+      fi
+      ;;
+  esac
   _hy_out=${_hy_out% }
   [ -n "$_hy_out" ] && { printf '%s' "$_hy_out"; return 0; }
   return 1
@@ -552,13 +569,27 @@ hint_score() {
 # 历史留案 pool / rs-map 旧直连选路层已退役：shell 层不再读写这些文件。
 # pool/ 目录现存的带计数文件由 ghrp 二进制自身回写，仅供其内部复用，本层不读取。
 
-# hint_skip_mirror：镜像映射的静态域（RS_MIRROR 等号左边）不进 IP 候选面。
-# 它们不走 GitHub 边缘（ghrp 把请求改道镜像站），逐 IP 探活必失败，只会把启动期
-# 实测时间和「全部候选失败」噪声白耗在这批域上。真源是 config 的 RS_MIRROR，这里不另抄清单。
+# hint_skip_mirror：硬镜像域（RS_MIRROR_HARD）不进 IP 候选面。
+# 只有 objects / release-assets 两族：系统 DNS 对它们只给 20.x 共享前置、对对象路径
+# 一律 301/400/405，直连拿不到字节，镜像站是唯一可用上游；逐 IP 探活必失败，
+# 只会把启动期实测预算和「全部候选失败」噪声白耗在这两个域上。
+# 其余镜像域（RS_MIRROR 里除这两个之外的软镜像域）照常做 IP 候选竞速，
+# 镜像只是多出来的一条渠道——判定真源是 config 的 RS_MIRROR_HARD，不另抄清单。
 hint_skip_mirror() {
+  [ -n "${RS_MIRROR_HARD:-}" ] || return 1
+  for _hsm in $RS_MIRROR_HARD; do
+    [ "$_hsm" = "$1" ] && return 0
+  done
+  return 1
+}
+
+# hint_in_mirror：该域在镜像名单里（RS_MIRROR 等号左边），硬档软档都算。
+# hint_mirror_fill 用它决定给哪些域写 mirror 行：软镜像域既要 IP 候选行，
+# 也要镜像行，两者同池同 TTL 一起下发。
+hint_in_mirror() {
   [ -n "${RS_MIRROR:-}" ] || return 1
-  for _hsm in $RS_MIRROR; do
-    [ "${_hsm%%=*}" = "$1" ] && return 0
+  for _him in $RS_MIRROR; do
+    [ "${_him%%=*}" = "$1" ] && return 0
   done
   return 1
 }
@@ -611,7 +642,7 @@ hint_build() {
       "$HINT_ACK_FILE" > "$HINT_ACK_FILE.$$" 2>/dev/null \
       && mv -f "$HINT_ACK_FILE.$$" "$HINT_ACK_FILE" 2>/dev/null
   fi
-  # 被 kill -9 中断的那一轮会把 .hb.<pid> 留在原地，久了堆一堆垃圾目录。
+  # 被 kill -9 中断的那一轮会把 .hb.<pid> 工作目录留在原地，久了堆垃圾目录。
   # 只清一天前的（不碰本次自己的和正在跑的），成本一次 find。
   find "${STATE_DIR:-/data/adb/github-sni-bypass}" -maxdepth 1 -name '.hb.*' -type d -mmin +1440 -exec rm -rf {} + 2>/dev/null
   rm -rf "$_hb_dir" 2>/dev/null
@@ -712,7 +743,17 @@ hint_build() {
     _hb_fx=$(for _hb_fc in ${GHRP_FIXED_CAND:-}; do
         [ "${_hb_fc%%=*}" = "$_hb_x" ] && printf '%s\n' "${_hb_fc#*=}" | tr ',' '\n'
       done 2>/dev/null)
-    _hb_list=$( { echo "$_hb_d6"; echo "$_hb_d4"; printf '%s\n' "$_hb_ap"; printf '%s\n' "$_hb_ar"; printf '%s\n' "$_hb_fx"; } | awk 'NF && !seen[$0]++' )
+    # 扫描活位（ghrp 上一轮实测通过的「域 IP」）并入候选面、排最前。根因修复
+    # 2026-12-23：之前候选面只有 DNS+权威表+归档+固定，不读 ghrp 的 scan 落盘，
+    # 两条实测数据流不互通——ghrp 已验活的 IP 进不了池，开机初期 shell 侧探针大面积
+    # 失败时池只剩 2 条，请求期 16 条候选全灭 → 502。FastGithub IPAddressService 同口径：
+    # 旧地址保留 + 新解析合并去重。scan 活位不是「压过池」：照样过下面 hint_score
+    # 证书自证与双枪，通过才入池，不通过当场淘汰（与 DNS/权威表候选同一待遇）。
+    _hb_scan=
+    if [ -f "${GHSNI_ROOT:-/data/local/tmp/ghsni}/scan" ]; then
+      _hb_scan=$(awk -v d="$_hb_x" '$1 == d && NF >= 2 { print $2 }' "${GHSNI_ROOT:-/data/local/tmp/ghsni}/scan" 2>/dev/null)
+    fi
+    _hb_list=$( { printf '%s\n' "$_hb_scan"; echo "$_hb_d6"; echo "$_hb_d4"; printf '%s\n' "$_hb_ap"; printf '%s\n' "$_hb_ar"; printf '%s\n' "$_hb_fx"; } | awk 'NF && !seen[$0]++' )
     # 段间轮转入探：Fastly 共享段按 /24 分桶交错，避免后段 PoP 被顺序截断挤出配额；
     # 自有段（20./140.82.）在 balance 内保持优先，不参与轮换。
     # 资产回源域例外（参数 1）：那两个 host 的自有段（AFD）只会回跨域 301，
@@ -950,7 +991,14 @@ hint_build() {
     # 一进池就抢跑，ghrp 请求期判空壳换边后仍空壳，整域稳定 502。
     # 这与已撤销的 Go 侧 familyCandidates 是同一类错误，只是发生在 shell 层：
     # 修法统一成「池里每条都必须对本域真测过」，借来的照样过 hint_score。
-    [ -n "$_hb_line" ] || {
+    # 触发口径（2026-12-24 根因修）：原来只在「本轮一条都没有」时才借，于是本域只剩
+    # 1 条时借路被跳过——那 1 条就成了永久状态，本域永远不会回到多候选冗余
+    # （现场：github.dev 长期 1 条、central/uploads 一度 1 条）。候选面天生窄的域
+    # （内容族、solo 族）一次 DNS 抖动就会掉进这个状态。改成「不足 HINT_CAND_MAX 条就借」，
+    # 借来的同样过 hint_score 双枪，不放松任何判据，只把冗余补回来。
+    _hb_have=0
+    [ -n "$_hb_line" ] && _hb_have=$(printf '%s' "$_hb_line" | sed 's/^[^ ]* //' | tr ';' '\n' | grep -c .)
+    if [ "${_hb_have:-0}" -lt "${HINT_CAND_MAX:-4}" ]; then
       _hb_fam=$(hint_family_of "$_hb_x")
       if [ -n "$_hb_fam" ]; then
         _hb_borrow=$(hint_family_borrow "$_hb_fam" "$_hb_x")
@@ -967,12 +1015,23 @@ hint_build() {
             fi
           done
           if [ -n "$_hb_bl" ]; then
-            _hb_line="$_hb_x $_hb_bl"
+            if [ -z "$_hb_line" ]; then
+              _hb_line="$_hb_x $_hb_bl"
+            else
+              # 已有行是「域 ip1;ip2;」，借来的是「ip3;ip4;」：直接拼接再按分号去重，
+              # 不覆盖已有候选（旧写法整行覆盖，会把本域当轮已验活的地址丢掉）。
+              _hb_line=$(printf '%s%s' "$_hb_line" "$_hb_bl" | awk '{
+                  d = $1; sub(/^[^ ]*[ ]?/, "");
+                  n = split($0, a, ";"); out = "";
+                  for (i = 1; i <= n; i++) if (a[i] != "" && a[i] != " " && !seen[a[i]]++) out = out a[i] ";"
+                  if (out != "") printf "%s %s", d, out
+                }')
+            fi
             _hb_borrowed=$((_hb_borrowed + 1))
           fi
         fi
       fi
-    }
+    fi
     # 空壳黑名单统一过滤：best / rest / 沿用快照 / 族内互借四条来源都在这里过一遍。
     # 只剔 TTL 内实测「200 + OK」的地址；超时、丢包这类软失败仍按原口径垫后（降级不剔除不变）。
     if [ -n "$_hb_line" ] && [ -s "${HINT_ACK_FILE:-/nonexistent}" ]; then
@@ -1227,30 +1286,30 @@ hint_mirror_direct_patch() {
 # 这 20 个域会整块缺席，头像/图片只能回落直连空壳。按 6 路并发把等待压在 2s 量级，
 # 不让「秒级首份池」退化成串行等 20 次探测。
 hint_mirror_fill() {
-  _hmf_f=${STATE_DIR:-/data/adb/github-sni-bypass}/.hmf.$$
-  : > "$_hmf_f" 2>/dev/null
   _hmf_n=0
   _hmf_lastst=""
   _hmf_lastip=""
   for _hmf_x in $(echo "${GHRP_DOMAINS:-}" | tr ',' ' '); do
-    hint_skip_mirror "$_hmf_x" || continue
+    hint_in_mirror "$_hmf_x" || continue
     _hmf_st=$(hint_mirror_station "$_hmf_x" 2>/dev/null)
     [ -n "$_hmf_st" ] || continue
     # 站 IP 随池下发：ghrp 代取要按 IP dial（降权后做不了 DNS），同一站只解析一次。
     # 解析不到就不写这一行——没有 IP 的镜像条目在 ghrp 侧等于不可用，写进去只是假活。
     if [ "$_hmf_st" != "$_hmf_lastst" ]; then
       _hmf_lastst=$_hmf_st
-      _hmf_lastip=$(hint_sysdns "$_hmf_st" A 2>/dev/null | awk 'NF' | head -4 | awk '{printf "%s%s", (NR>1 ? "," : ""), $1}')
+      # hint_sysdns 的输出是「空格分隔的一行」，必须先去空格切行再取。
+      # 旧写法直接 `awk 'NF'` 按行处理，整行只有一个 $1 → 永远只取到第一个地址，
+      # 镜像行于是恒定单 IP（现场：objects 池内 mirror:gh-proxy.com@104.18.40.152 一条，
+      # 该站另有 3 个边缘同时可连，却一个都没进池；那一个抖掉就整域 502）。
+      _hmf_lastip=$(hint_sysdns "$_hmf_st" A 2>/dev/null | tr ' ' '\n' | awk 'NF' | head -4 | awk '{printf "%s%s", (NR>1 ? "," : ""), $1}')
     fi
     [ -n "$_hmf_lastip" ] || continue
     ( hint_mirror_probe "$_hmf_x" >/dev/null 2>&1 \
-        && printf '%s mirror:%s@%s\n' "$_hmf_x" "$_hmf_st" "$_hmf_lastip" >> "$_hmf_f" ) &
+        && printf '%s mirror:%s@%s\n' "$_hmf_x" "$_hmf_st" "$_hmf_lastip" ) &
     _hmf_n=$((_hmf_n + 1))
     [ $((_hmf_n % 6)) -eq 0 ] && wait
   done
   wait
-  cat "$_hmf_f" 2>/dev/null
-  rm -f "$_hmf_f" 2>/dev/null
 }
 
 
@@ -1277,12 +1336,12 @@ hint_get() {
   if [ -n "$_hg_fast" ]; then
     _hg_ft=$_hg_f.$$
     printf '%s\n' "$_hg_fast" > "$_hg_ft" 2>/dev/null && mv -f "$_hg_ft" "$_hg_f" 2>/dev/null
-    chmod 644 "$_hg_f" 2>/dev/null
+    chmod 755 "$_hg_f" 2>/dev/null
     # 第二段：后台按同一份系统 DNS 清单做实测收敛，跑完覆盖（失败保留 fast 表）。
     ( _hg_bg=$(hint_build); [ -n "$_hg_bg" ] || exit 0
       _hg_bt=$_hg_f.$$
       printf '%s\n' "$_hg_bg" > "$_hg_bt" 2>/dev/null && mv -f "$_hg_bt" "$_hg_f" 2>/dev/null
-      chmod 644 "$_hg_f" 2>/dev/null ) >/dev/null 2>&1 &
+      chmod 755 "$_hg_f" 2>/dev/null ) >/dev/null 2>&1 &
     cat "$_hg_f"
     return 0
   fi
@@ -1292,7 +1351,7 @@ hint_get() {
     # 落盘必须带行尾换行：池是多行文本，写方不带换行时消费方的 `while read`
     # 会丢掉最后一行（purity 清洗因此把整池清成 0 字节）。
     printf '%s\n' "$_hg_new" > "$_hg_t" 2>/dev/null && mv -f "$_hg_t" "$_hg_f" 2>/dev/null
-    chmod 644 "$_hg_f" 2>/dev/null
+    chmod 755 "$_hg_f" 2>/dev/null
     printf '%s\n' "$_hg_new"
   elif [ -s "$_hg_f" ]; then
     # 本轮构建为空（启动早期 meta/DoH 未就绪、或全部候选一时探死）时，
@@ -1345,7 +1404,7 @@ seed_get() {
   _sg_new=$(seed_build)
   if [ -n "$_sg_new" ]; then
     printf '%s' "$_sg_new" > "$_sg_f.$$" 2>/dev/null && mv -f "$_sg_f.$$" "$_sg_f" 2>/dev/null
-    chmod 644 "$_sg_f" 2>/dev/null
+    chmod 755 "$_sg_f" 2>/dev/null
     printf '%s' "$_sg_new"
   elif [ -s "$_sg_f" ]; then
     # 本轮种子为空但旧种子非空：沿用旧值，不删兜底后端（同 hint_get 的防空池保护）。
@@ -1393,7 +1452,7 @@ hint_refresh() {
     else
       printf '%s\n' "$_hr_new" > "$_hr_t" 2>/dev/null && mv -f "$_hr_t" "$_hr_f" 2>/dev/null
     fi
-    chmod 644 "$_hr_f" 2>/dev/null
+    chmod 755 "$_hr_f" 2>/dev/null
   fi
   # seed 是整表的派生物，单域补位不动它
   if [ -z "$_hrf_doms" ]; then
@@ -1401,12 +1460,33 @@ hint_refresh() {
     if [ -n "$_sg_new" ]; then
       _sg_f=$STATE_DIR/seed
       printf '%s' "$_sg_new" > "$_sg_f.$$" 2>/dev/null && mv -f "$_sg_f.$$" "$_sg_f" 2>/dev/null
-      chmod 644 "$_sg_f" 2>/dev/null
+      chmod 755 "$_sg_f" 2>/dev/null
     fi
   fi
   # 只释放本次持锁的那一份；嵌套调用（HINT_REFRESH_LOCKED 已置）不动别人的锁
   if [ -n "$_hrf_lk" ]; then
     rmdir "$_hrf_lk" 2>/dev/null
     HINT_REFRESH_LOCKED=
+  fi
+}
+
+# 池文件同步（v6.0.10 根因修）：把权威池 hint-all 热喂给 ghrp 读的热副本 /data/local/tmp/ghsni/hint。
+# 旧口径这个 cp 散落在 ghrp_start / ghrp-snap.sh / 健康巡检 / 周期刷新共 5 处，且 purity 对账用 mv
+# 重写 hint-all 后没有任何 cp 跟随——启动时镜像探测失败、mirror 行缺失，之后 hint-all 恢复了
+# mirror 行也无人再喂给 ghrp，ghrp 停在启动旧池回落直连，发布资产下载 502 / 首字节 13.6s
+# （2026-12-22 实测：镜像直连 5.6s 下完 4.3MB，改前走模块 502）。收敛成唯一入口：所有写 hint-all
+# 的路径统一走这里；内容变了才 cp（cmp 判差异，避免 mtime 抖动触发 ghrp 无谓重读）；cp 失败显式报。
+hint_pool_sync() {
+  [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
+  _hps_src=${STATE_DIR:-/data/adb/github-sni-bypass}/hint-all
+  _hps_dst=/data/local/tmp/ghsni/hint
+  [ -f "$_hps_src" ] || return 0
+  if cmp -s "$_hps_src" "$_hps_dst" 2>/dev/null; then
+    return 0
+  fi
+  if cp -f "$_hps_src" "$_hps_dst" 2>>"${LOG:-/data/adb/github-sni-bypass/log}"; then
+    chmod 0755 "$_hps_dst" 2>/dev/null
+  else
+    pb_logf hint "池文件同步失败：hint-all 未热喂 ghsni/hint（ghrp 继续用旧池）"
   fi
 }

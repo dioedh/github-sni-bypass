@@ -19,12 +19,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"crypto/tls"
@@ -33,20 +33,34 @@ import (
 // mirrorTransport 取连镜像站的出站 Transport（按站缓存，连接池跨请求复用）。
 // 每次请求都新建 Transport 会把 TLS 握手与连接池全部丢掉，98 个静态资源就是 98 次握手。
 func (p *proxy) mirrorTransport(station string, ips []string) *http.Transport {
-	key := "mirror|" + station
+	// key 必须带上这一轮的 IP 列表。旧写法只按 station 做 key，transport 里
+	// 捕获的是创建那一刻的 ips 切片——池刷新后哪怕拿到新地址，命中旧 key 也只会
+	// 继续往那批旧 IP 上 dial（实测：镜像行 4 个边缘都通，进程仍报取回失败）。
+	key := "mirror|" + station + "|" + strings.Join(ips, ",")
 	p.upMu.Lock()
 	defer p.upMu.Unlock()
 	if tr, ok := p.ups[key]; ok {
 		return tr
 	}
-	var mu sync.Mutex
-	idx := 0
+	// 同站换了 IP 列表：先关掉并摘除旧条目，否则按站名累积的 transport 会一直挂在 map 里。
+	oldPrefix := "mirror|" + station + "|"
+	for k, v := range p.ups {
+		if k != key && strings.HasPrefix(k, oldPrefix) {
+			v.CloseIdleConnections()
+			delete(p.ups, k)
+		}
+	}
 	tr := &http.Transport{
 		// 上游也走 h2：镜像站挂在 Cloudflare 后面，h2 多路复用能让几十个资源共用一个连接。
 		ForceAttemptHTTP2: true,
 		MaxIdleConns:       64,
 		MaxIdleConnsPerHost: 64,
 		IdleConnTimeout:    90 * time.Second,
+		// 这条通道原来只有 dial 8s，握手与响应头不设限：镜像站半死不活时（TCP 通、
+		// 一个字节不回）请求会一直挂着，直连那一枪已经失败，用户只能看白屏。
+		// 两个上限取与上游同一档（headerSlow 10s），不为了镜像单独放宽口径。
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: headerSlow,
 		// 原始压缩体透传，避免本进程解压再压（大 JS 解压一次要多花几十毫秒）。
 		DisableCompression: true,
 		TLSClientConfig: &tls.Config{
@@ -55,25 +69,52 @@ func (p *proxy) mirrorTransport(station string, ips []string) *http.Transport {
 			MinVersion: tls.VersionTLS12,
 			NextProtos: []string{"h2", "http/1.1"},
 		},
+		// 并行竞速拨号（2026-12-24 现场）：池里 mirror 行的多个地址是同一个镜像站的
+		// 不同边缘（Cloudflare），本就该同时打、谁快用谁。
+		// 旧写法按 ips[idx%n] 串行试、每个超时 8s：蜂窝下实测池里 104.18.42.54 连 TCP
+		// 都不通，撞上就白等 8s，两轮旋转再叠响应头 10s，于是 github.githubassets.com
+		// 单次请求 18s 才吐 502（2026-12-24 11:47 日志 wait=18180ms）。
+		// 这里不落黑名单、不记死地址：死的那条自然被最快成功的碾过，只在本次请求内被淘汰，
+		// 与「池里只留本轮能用的地址、命中一条达到要求的」同口径。
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			var lastErr error
 			n := len(ips)
 			if n == 0 {
 				return nil, &net.OpError{Op: "dial", Net: network, Err: errNoMirrorIP}
 			}
-			for i := 0; i < n; i++ {
-				mu.Lock()
-				ip := ips[idx%n]
-				idx++
-				mu.Unlock()
-				d := net.Dialer{Timeout: 8 * time.Second}
-				c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
-				if err == nil {
-					return c, nil
-				}
-				lastErr = err
+			type dialRes struct {
+				c   net.Conn
+				err error
 			}
-			return nil, lastErr
+			ch := make(chan dialRes, n)
+			dctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			for i := 0; i < n; i++ {
+				go func(ip string) {
+					d := net.Dialer{Timeout: dialPerIPSlow}
+					c, err := d.DialContext(dctx, "tcp", net.JoinHostPort(ip, "443"))
+					ch <- dialRes{c: c, err: err}
+				}(ips[i])
+			}
+			var firstErr error
+			for i := 0; i < n; i++ {
+				r := <-ch
+				if r.err == nil {
+					cancel()
+					// 收掉其余还在路上的结果：连上的必须关，否则句柄外泄。
+					go func(rest int) {
+						for j := 0; j < rest; j++ {
+							if rr := <-ch; rr.c != nil {
+								rr.c.Close()
+							}
+						}
+					}(n - i - 1)
+					return r.c, nil
+				}
+				if firstErr == nil {
+					firstErr = r.err
+				}
+			}
+			return nil, firstErr
 		},
 	}
 	p.ups[key] = tr
@@ -157,10 +198,15 @@ var headerPass = []string{
 }
 
 // serveMirror 代取镜像内容。返回 true 表示响应已写出（含错误页），调用方直接返回；
-// 返回 false 表示镜像这条路这次没成，调用方继续走原有直连竞速。
-func (p *proxy) serveMirror(w http.ResponseWriter, r *http.Request, host, station string, ips []string, out *http.Request) bool {
+// mirrorFetch 只做「把这条请求打到镜像站、拿到一个合格响应头」，不碰 ResponseWriter。
+// 拆成两段是为了让软镜像域和直连并行竞速（2026-12-22 用户口径）：两条通道各自只抢响应头，
+// 谁先给出合格响应头谁上场写回，另一条就地丢弃。镜像站从此只是「多出来的一条渠道」，
+// 等同于多一个节点；它倒了，这条域照旧走直连竞速，不会被单点带走。
+// 硬镜像域（objects / release-assets）仍由 serveMirror 串行使用：那两族直连拿不到字节，
+// 镜像就是唯一上游。
+func (p *proxy) mirrorFetch(r *http.Request, out *http.Request, host, station string, ips []string) (*http.Response, error) {
 	// 必须在副本上改写目标：out 是调用方的请求对象，就地改成镜像站以后，
-	// 一旦这里返回 false（镜像 404 / 取回失败），调用方拿着同一个 out 去直连回落，
+	// 一旦这里返回失败（镜像 404 / 取回失败），调用方拿着同一个 out 去直连回落，
 	// Host/SNI 已经是镜像站，却连的是原域的候选 IP——实测报
 	// `certificate is valid for *.githubusercontent.com, not gh-proxy.com`，
 	// 回落直连整条路作废，页面资源只能等重放超时（仓库页 20–30s）。
@@ -181,26 +227,26 @@ func (p *proxy) serveMirror(w http.ResponseWriter, r *http.Request, host, statio
 	}
 
 	tr := p.mirrorTransport(station, ips)
-	t0 := time.Now()
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
 		log.Printf("镜像取回失败 host=%s station=%s: %v", host, station, err)
-		return false
+		return nil, err
 	}
 	// 镜像站对少数路径会回 3xx（把对象转到自己的另一条路径）。这个 3xx 不能原样交给浏览器：
 	// Location 一旦指向镜像域，浏览器按 CSP 会直接拒绝（与 302 时代同一个失败面）。
-	// 这里只跟随「同站」重定向，最多 3 跳；跨站的一律不跟，交给下面的回落直连——
+	// 这里只跟随「同站」重定向，最多 3 跳；跨站的一律不跟，交给直连——
 	// 宁可这一条慢，也不把资源甩到 CSP 之外的域上（甩过去的结果是页面缺件，比慢更糟）。
 	for hop := 0; hop < 3 && resp.StatusCode >= 300 && resp.StatusCode < 400; hop++ {
 		loc := resp.Header.Get("Location")
 		resp.Body.Close()
 		if loc == "" {
-			break
+			log.Printf("镜像 3xx 无 Location，放弃镜像 host=%s station=%s", host, station)
+			return nil, errMirrorMiss
 		}
 		nu, perr := req.URL.Parse(loc)
 		if perr != nil || !strings.EqualFold(nu.Host, station) {
-			log.Printf("镜像 3xx 指向站外，不跟（回落直连）host=%s loc=%q", host, loc)
-			return false
+			log.Printf("镜像 3xx 指向站外，不跟（走直连）host=%s loc=%q", host, loc)
+			return nil, errMirrorMiss
 		}
 		nr := req.Clone(req.Context())
 		nr.URL = nu
@@ -208,19 +254,31 @@ func (p *proxy) serveMirror(w http.ResponseWriter, r *http.Request, host, statio
 		resp, err = tr.RoundTrip(nr)
 		if err != nil {
 			log.Printf("镜像跟随 3xx 失败 host=%s loc=%q: %v", host, loc, err)
-			return false
+			return nil, err
 		}
 	}
 
 	// 镜像站对某些文件本身就是 404（实测 githubassets 的 tile-gradient webp、favicon），
-	// 这类不算「镜像坏了」，但也不该把 404 当最终答案——回落直连再试一次，
-	// 直连若也 404 才是真不存在。5xx/429 同理回落。
+	// 这类不算「镜像坏了」，但也不该把 404 当最终答案——直连再试一次，
+	// 直连若也 404 才是真不存在。5xx/429 同理。
+	// 硬镜像域（objects / release-assets）例外：那两族直连拿不到字节（Fastly 被墙），
+	// 镜像就是唯一上游。镜像回 4xx/5xx 就是最终答案，直接透传，回落直连只会白等超时
+	// （现场：objects 根路径镜像回 404 → 回落直连 → 12s 超时，而正确行为是 404 秒回）。
 	if resp.StatusCode >= 400 {
+		if isAssetHost(host) {
+			return resp, nil
+		}
 		code := resp.StatusCode
 		resp.Body.Close()
-		log.Printf("镜像回 %d，回落直连 host=%s station=%s uri=%q", code, host, station, r.RequestURI)
-		return false
+		log.Printf("镜像回 %d，走直连 host=%s station=%s uri=%q", code, host, station, r.RequestURI)
+		return nil, errMirrorMiss
 	}
+	return resp, nil
+}
+
+// writeMirrorResp 把镜像取回的响应原样回吐给客户端，顺带做指纹资源长缓存与可缓存对象落盘。
+// 只有一条通道能调它（谁先拿到合格响应头谁调），所以这里可以独占 ResponseWriter。
+func (p *proxy) writeMirrorResp(w http.ResponseWriter, r *http.Request, host, station string, resp *http.Response, t0 time.Time) {
 	defer resp.Body.Close()
 
 	for _, h := range headerPass {
@@ -240,6 +298,7 @@ func (p *proxy) serveMirror(w http.ResponseWriter, r *http.Request, host, statio
 	}
 	w.WriteHeader(resp.StatusCode)
 	var n int64
+	var err error
 	if r.Method != http.MethodHead {
 		if cacheable(r, resp.StatusCode, resp.Header) {
 			// 可缓存对象一次性读进内存（上限 cacheMaxObj），写回客户端的同时落盘：
@@ -268,7 +327,39 @@ func (p *proxy) serveMirror(w http.ResponseWriter, r *http.Request, host, statio
 	} else {
 		log.Printf("镜像代取 %s%s via %s -> %d %d 字节 %.0fms", host, r.RequestURI, station, resp.StatusCode, n, float64(time.Since(t0).Microseconds())/1000)
 	}
+}
+
+// serveMirror 是硬镜像域（RS_MIRROR_HARD：objects / release-assets）的串行通道：
+// 镜像主路，这条没成就返回 false 让调用方回落直连竞速。
+// 软镜像域不走这里——它们由 ServeHTTP 起两条并行通道竞速，镜像只是多一个候选。
+func (p *proxy) serveMirror(w http.ResponseWriter, r *http.Request, host, station string, ips []string, out *http.Request) bool {
+	t0 := time.Now()
+	resp, err := p.mirrorFetch(r, out, host, station, ips)
+	if err != nil {
+		return false
+	}
+	p.writeMirrorResp(w, r, host, station, resp, t0)
 	return true
+}
+
+// errMirrorMiss 表示这条镜像路本次没给合格响应（不是镜像坏了，只是这次不走它）。
+var errMirrorMiss = errors.New("mirror 未提供合格响应")
+
+// raceRes 是一条并行通道抢到的结果（软镜像域的直连/镜像竞速用）。
+type raceRes struct {
+	resp *http.Response
+	err  error
+}
+
+// drainRace 收掉没上场的那条通道：响应体必须关，否则连接会一直挂在池子里。
+func drainRace(ch chan raceRes) {
+	select {
+	case r := <-ch:
+		if r.resp != nil {
+			r.resp.Body.Close()
+		}
+	case <-time.After(20 * time.Second):
+	}
 }
 
 // mirrorSplit 把池里的镜像条目值拆成「站名 + IP 列表」。

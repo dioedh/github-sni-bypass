@@ -111,16 +111,38 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 if (-not (Test-Path -LiteralPath $DistDir)) { New-Item -ItemType Directory -Path $DistDir | Out-Null }
-# 包名必须带 versionCode：封版名「5 系最终预览版」不含数字，只按 version 命名时每次构建都同名，
-# 下一行就会把上一版包删掉——与「dist 历史版本一律全保留」正好相反（build 362 实测踩到：
-# 361 的包被打包过程直接覆盖）。versionCode 是唯一键，钉在文件名里，同名只可能同版本重打。
-$zipPath = Join-Path $DistDir ("{0}-{1}-{2}.zip" -f $id, $ver, $code)
-if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+# 包名 = <id>-v<主>.<次>.<修>.zip，与骨架 R31 判据同一口径（check.ps1 只认这个形状）。
+# 唯一键是 version 本身：本脚本第 3 段只做递增，version 与 versionCode 一一对应且同步 +1，
+# 所以「同名」只可能是同一版本重打，那本来就该覆盖。
+# 历史上 361 事故是封版名「5 系最终预览版」不含数字，全都没数字才会互相覆盖；
+# 现在 version 恒为 v<主>.<次>.<修> 形状，带数字，不再有这个问题，versionCode 不必再进文件名。
+# 防止手填造成撞名：下面直接比对已存在包的内嵌 module.prop 版本，不一致就换个名字不覆盖。
+$zipPath = Join-Path $DistDir ("{0}-{1}.zip" -f $id, $ver)
+if (Test-Path -LiteralPath $zipPath) {
+    $oldVer = ''
+    try {
+        $oz = [IO.Compression.ZipFile]::OpenRead($zipPath)
+        $oe = $oz.Entries | Where-Object { $_.FullName -eq 'module.prop' } | Select-Object -First 1
+        if ($null -ne $oe) {
+            $sr = New-Object IO.StreamReader($oe.Open())
+            $oldTxt = $sr.ReadToEnd(); $sr.Close()
+            $m = [regex]::Match($oldTxt, '(?m)^versionCode=(\d+)\s*$')
+            if ($m.Success) { $oldVer = $m.Groups[1].Value }
+        }
+        $oz.Dispose()
+    } catch { $oldVer = '' }
+    if ($oldVer -ne '' -and $oldVer -ne "$code") {
+        $zipPath = Join-Path $DistDir ("{0}-{1}-{2}.zip" -f $id, $ver, $code)
+        Write-Output "[包名] 已存在同名包但 versionCode=$oldVer ≠ 当前 $code，改存 $([IO.Path]::GetFileName($zipPath))，不覆盖"
+    } else {
+        Remove-Item -LiteralPath $zipPath -Force
+    }
+}
 
 # 排除按"规则"来，不靠文件名清单：清单法漏一个名字，那个文件就会跟着包上手机。
 # 加一个 install-adb.ps1 就得回来补一行，漏掉的代价是开发脚本被发到用户设备上执行。
 $excludeNames = @('install.zip', '.gitattributes', '.gitignore', 'placeholder')
-$excludeDirs = @('dist', 'tools', '.git', 'src', 'run', 'docs')   # run/ 运行时打点；docs/ 仓库文档不进包
+$excludeDirs = @('dist', 'tools', '.git', 'src', 'run', 'docs')   # run/ 是运行时打点目录，属设备侧产物；docs/ 是开发文档，不进包
 $excludeExt = @('.ps1', '.md')   # 开发侧脚本与文档，一律不进包
 
 $files = Get-ChildItem -LiteralPath $Root -Recurse -File | Sort-Object FullName
