@@ -1,6 +1,6 @@
 id=github-sni-bypass
 name=GitHub SNI Bypass (ciadpi)
-version=v6.1.3
-versionCode=380
+version=v6.2.4
+versionCode=391
 author=Delete&
 description=ColorOS 专用 GitHub 加速模块（Magisk）。本机 443 回环反向代理接管 GitHub 受管子域，SNI 分片绕过阻断，自签 CA 注入系统信任锚；全站子域收敛至本机 TLS 端点，链路稳定。其他机型与面具版本自测。
