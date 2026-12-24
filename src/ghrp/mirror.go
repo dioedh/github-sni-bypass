@@ -32,16 +32,11 @@ import (
 
 // mirrorTransport 取连镜像站的出站 Transport（按站缓存，连接池跨请求复用）。
 // 每次请求都新建 Transport 会把 TLS 握手与连接池全部丢掉，98 个静态资源就是 98 次握手。
-func (p *proxy) mirrorTransport(station string, ips []string, h1 bool) *http.Transport {
+func (p *proxy) mirrorTransport(station string, ips []string) *http.Transport {
 	// key 必须带上这一轮的 IP 列表。旧写法只按 station 做 key，transport 里
 	// 捕获的是创建那一刻的 ips 切片——池刷新后哪怕拿到新地址，命中旧 key 也只会
 	// 继续往那批旧 IP 上 dial（实测：镜像行 4 个边缘都通，进程仍报取回失败）。
-	// 协议档也进 key：硬档走 h1.1、软档走 h2，两条不能共用同一个连接池。
-	proto := "h2"
-	if h1 {
-		proto = "h1"
-	}
-	key := "mirror|" + station + "|" + proto + "|" + strings.Join(ips, ",")
+	key := "mirror|" + station + "|" + strings.Join(ips, ",")
 	p.upMu.Lock()
 	defer p.upMu.Unlock()
 	if tr, ok := p.ups[key]; ok {
@@ -55,23 +50,12 @@ func (p *proxy) mirrorTransport(station string, ips []string, h1 bool) *http.Tra
 			delete(p.ups, k)
 		}
 	}
-	// 协议按档分（2026-12-24 现场实测）：
-	//   硬档（objects / release-assets：下载物）走 HTTP/1.1。镜像站挂在 Cloudflare 后面，
-	//     到 CF 边缘的 RTT 实测 231ms，h2 的流控窗口在这个延迟下把大文件吞吐压到
-	//     约 64KB/0.23s ≈ 280KB/s：同一个 4MB release 资产，5 秒只下到 896KB（220KB/s）、
-	//     整包 19s；而同一 URL 用 h1.1 直取 5 秒就拉完 4MB（>800KB/s）。日志里反复出现的
-	//     `http2: timeout awaiting response headers` 也是这条通道 h2 层的问题。
-	//   软档（静态小资源）继续走 h2：几十个 JS/CSS 共用一个连接，小文件不受窗口限制，
-	//     多路复用的收益才是主要的。
-	nextProtos := []string{"h2", "http/1.1"}
-	if h1 {
-		nextProtos = []string{"http/1.1"}
-	}
 	tr := &http.Transport{
-		ForceAttemptHTTP2:   !h1,
-		MaxIdleConns:        64,
+		// 上游也走 h2：镜像站挂在 Cloudflare 后面，h2 多路复用能让几十个资源共用一个连接。
+		ForceAttemptHTTP2: true,
+		MaxIdleConns:       64,
 		MaxIdleConnsPerHost: 64,
-		IdleConnTimeout:     90 * time.Second,
+		IdleConnTimeout:    90 * time.Second,
 		// 这条通道原来只有 dial 8s，握手与响应头不设限：镜像站半死不活时（TCP 通、
 		// 一个字节不回）请求会一直挂着，直连那一枪已经失败，用户只能看白屏。
 		// 两个上限取与上游同一档（headerSlow 10s），不为了镜像单独放宽口径。
@@ -83,7 +67,7 @@ func (p *proxy) mirrorTransport(station string, ips []string, h1 bool) *http.Tra
 			ServerName: station,
 			RootCAs:    p.roots,
 			MinVersion: tls.VersionTLS12,
-			NextProtos: nextProtos,
+			NextProtos: []string{"h2", "http/1.1"},
 		},
 		// 并行竞速拨号（2026-12-24 现场）：池里 mirror 行的多个地址是同一个镜像站的
 		// 不同边缘（Cloudflare），本就该同时打、谁快用谁。
@@ -242,7 +226,7 @@ func (p *proxy) mirrorFetch(r *http.Request, out *http.Request, host, station st
 		req.URL.RawPath = ""
 	}
 
-	tr := p.mirrorTransport(station, ips, isAssetHost(host))
+	tr := p.mirrorTransport(station, ips)
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
 		log.Printf("镜像取回失败 host=%s station=%s: %v", host, station, err)
@@ -348,9 +332,6 @@ func (p *proxy) writeMirrorResp(w http.ResponseWriter, r *http.Request, host, st
 // serveMirror 是硬镜像域（RS_MIRROR_HARD：objects / release-assets）的串行通道：
 // 镜像主路，这条没成就返回 false 让调用方回落直连竞速。
 // 软镜像域不走这里——它们由 ServeHTTP 起两条并行通道竞速，镜像只是多一个候选。
-// 硬档两族（下载物）的出站固定走 h1.1（见 mirrorTransport），下载地址始终留在原域、
-// 由本进程代取回吐：镜像站原生 5 秒拉完 4MB，本进程只多一段本地回环，不再被 h2
-// 流控窗口拖成 19 秒。
 func (p *proxy) serveMirror(w http.ResponseWriter, r *http.Request, host, station string, ips []string, out *http.Request) bool {
 	t0 := time.Now()
 	resp, err := p.mirrorFetch(r, out, host, station, ips)
