@@ -368,12 +368,8 @@ func mirrorURL(station, host string, r *http.Request) string {
 
 // probeMirror 用 Range 0-0 确认镜像站这条资源现在能取（只花一个响应头的时间）。
 // 探通了才敢 302：跳过去以后本进程就管不到了，镜像站若半死不活，用户只会拿到一个死链。
-// 上限压到 3s：探活只是一次判断，镜像站要 3 秒还不出头，就当作不可用交给代取，
-// 不能让用户在点击后先白等一轮 headerSlow（10s）。
 func (p *proxy) probeMirror(r *http.Request, out *http.Request, host, station string, ips []string) bool {
-	ctx, cancel := context.WithTimeout(out.Context(), 3*time.Second)
-	defer cancel()
-	req := out.Clone(ctx)
+	req := out.Clone(out.Context())
 	req.Method = http.MethodGet
 	req.Body = nil
 	req.ContentLength = 0
