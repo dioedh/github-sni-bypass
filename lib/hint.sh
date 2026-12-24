@@ -1323,6 +1323,18 @@ hint_get() {
   fi
   # 第一段：系统 DNS 直出，秒级可用。
   _hg_fast=$(hint_fast)
+  # 开机首轮常跑在网络刚起来那一刻（bootprobe：up≤11s 全 000，up=24s 才 200），
+  # 系统 DNS 还没可用，此时镜像探测整轮全灭，写下的池会整块缺 mirror 行；而缓存分支
+  # 在 TTL 内直接返回、不做重建，那段窗口里下载只能走直连。首份池为空就等网络，
+  # 最多 30s；等到就直接构建出带镜像行的完整池。ghrp 早已用启动快照起来，这里等待不阻塞它。
+  if [ -z "$_hg_fast" ]; then
+    _hg_w=0
+    while [ -z "$_hg_fast" ] && [ "$_hg_w" -lt 30 ]; do
+      sleep 2
+      _hg_w=$((_hg_w + 2))
+      _hg_fast=$(hint_fast)
+    done
+  fi
   # 镜像域没有旧 mirror 行可沿用（首次安装 / 换了镜像站）时，这一份会整块缺 20 行静态域。
   # 用并发探测补齐并按域合并（镜像行优先），代价是一次秒级等待，换回「首份池就完整」。
   _hg_fill=$(hint_mirror_fill)
