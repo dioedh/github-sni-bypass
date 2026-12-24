@@ -52,10 +52,10 @@ func (p *proxy) mirrorTransport(station string, ips []string) *http.Transport {
 	}
 	tr := &http.Transport{
 		// 上游也走 h2：镜像站挂在 Cloudflare 后面，h2 多路复用能让几十个资源共用一个连接。
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        64,
+		ForceAttemptHTTP2: true,
+		MaxIdleConns:       64,
 		MaxIdleConnsPerHost: 64,
-		IdleConnTimeout:     90 * time.Second,
+		IdleConnTimeout:    90 * time.Second,
 		// 这条通道原来只有 dial 8s，握手与响应头不设限：镜像站半死不活时（TCP 通、
 		// 一个字节不回）请求会一直挂着，直连那一枪已经失败，用户只能看白屏。
 		// 两个上限取与上游同一档（headerSlow 10s），不为了镜像单独放宽口径。
@@ -334,72 +334,12 @@ func (p *proxy) writeMirrorResp(w http.ResponseWriter, r *http.Request, host, st
 // 软镜像域不走这里——它们由 ServeHTTP 起两条并行通道竞速，镜像只是多一个候选。
 func (p *proxy) serveMirror(w http.ResponseWriter, r *http.Request, host, station string, ips []string, out *http.Request) bool {
 	t0 := time.Now()
-	// 下载物（release 资产）由本进程把浏览器送到镜像站：302 到「站名 + /https://原域 + 原路径 + 原 query」，
-	// 浏览器里那条下载记录的地址前缀就是镜像站，字节由镜像站直给，不再经本进程中转。
-	// 安全面：这一族只回 attachment 下载（顶层导航），浏览器不渲染、不参与 script-src / img-src 校验；
-	// 2026-12-20 被 CSP 打回的是 githubassets 的 script/style（页面内资源），不是下载。
-	// 兜底不丢：跳之前用 Range 0-0 探一次镜像站，探不通就照旧代取，代取再没成才回落直连。
-	if isReleaseAssetHost(host) && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-		if p.probeMirror(r, out, host, station, ips) {
-			http.Redirect(w, r, mirrorURL(station, host, r), http.StatusFound)
-			log.Printf("镜像直跳 host=%s station=%s url=%s", host, station, r.RequestURI)
-			return true
-		}
-		log.Printf("镜像探活未过，改代取 host=%s station=%s", host, station)
-	}
 	resp, err := p.mirrorFetch(r, out, host, station, ips)
 	if err != nil {
 		return false
 	}
 	p.writeMirrorResp(w, r, host, station, resp, t0)
 	return true
-}
-
-// isReleaseAssetHost 报告该域是否为「用户点下载」的 release 资产域。
-// 与 objects 分开：objects 还被 issue 图片当 <img> 引用，受 img-src CSP 约束，不能跳转。
-func isReleaseAssetHost(host string) bool {
-	return strings.EqualFold(host, "release-assets.githubusercontent.com")
-}
-
-// mirrorURL 拼镜像站的直取地址：站名 + /https://原域 + 原路径 + 原 query。
-func mirrorURL(station, host string, r *http.Request) string {
-	return "https://" + station + "/https://" + host + r.URL.RequestURI()
-}
-
-// probeMirror 用 Range 0-0 确认镜像站这条资源现在能取（只花一个响应头的时间）。
-// 探通了才敢 302：跳过去以后本进程就管不到了，镜像站若半死不活，用户只会拿到一个死链。
-func (p *proxy) probeMirror(r *http.Request, out *http.Request, host, station string, ips []string) bool {
-	req := out.Clone(out.Context())
-	req.Method = http.MethodGet
-	req.Body = nil
-	req.ContentLength = 0
-	req.Header.Set("Range", "bytes=0-0")
-	req.URL.Scheme = "https"
-	req.URL.Host = station
-	req.Host = station
-	raw := r.URL.EscapedPath()
-	if raw == "" {
-		raw = "/"
-	}
-	req.URL.Path = "/https://" + host + r.URL.Path
-	if raw != r.URL.Path {
-		req.URL.RawPath = "/https://" + host + raw
-	} else {
-		req.URL.RawPath = ""
-	}
-	tr := p.mirrorTransport(station, ips)
-	resp, err := tr.RoundTrip(req)
-	if err != nil {
-		log.Printf("镜像探活失败 host=%s station=%s: %v", host, station, err)
-		return false
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 1))
-	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
-		return true
-	}
-	log.Printf("镜像探活回 %d host=%s station=%s", resp.StatusCode, host, station)
-	return false
 }
 
 // errMirrorMiss 表示这条镜像路本次没给合格响应（不是镜像坏了，只是这次不走它）。
