@@ -1,5 +1,5 @@
 ﻿# 模块基线 · 打包前静态检查
-# suite: 45
+# suite: 48
 # 用法: .\tools\check.ps1 [-Root <模块目录>]
 param([string]$Root = '')
 
@@ -294,7 +294,27 @@ foreach ($f in $scan) {
     if ($crlf -gt 0) { $encIssues++; Add-Result 'FAIL' "CRLF 换行会导致 shell 执行失败: $rel ($crlf 处)" }
     if ($bom) { $encIssues++; Add-Result 'FAIL' "文件带 UTF-8 BOM，shell 会报错: $rel" }
 }
-if ($encIssues -eq 0) { Add-Result 'OK' '换行符与 BOM 检查通过（全部 LF、无 BOM）' }
+# .ps1 有自己的约定：UTF-8 BOM + CRLF（.editorconfig 里 charset=utf-8-bom）。
+# 以前这里显式排除了 tools\，骨架自己的工具脚本缺 BOM 就一直查不到
+# （2026-12-28 实测：模块基线\tools\verify.ps1 是 16 个 .ps1 里唯一没有 BOM 的）。
+# 只在「被查目录就是骨架自身的 模块基线」时扫 tools\*.ps1：模块包里 tools\ 不进包，
+# 真实模块不因这条红；骨架自己的工具缺 BOM，PowerShell 5.1 会把中文按 GBK 解析崩掉。
+$parentDir = Split-Path -Parent $Root
+$isSkelHere = (Test-Path -LiteralPath (Join-Path $parentDir '大纲.md')) -and
+    (Test-Path -LiteralPath (Join-Path $parentDir 'PC骨架')) -and
+    (Test-Path -LiteralPath (Join-Path $parentDir 'LSP骨架'))
+if ($isSkelHere) {
+    foreach ($f in (Get-ChildItem -LiteralPath (Join-Path $Root 'tools') -Filter *.ps1 -File -ErrorAction SilentlyContinue)) {
+        $b = [IO.File]::ReadAllBytes($f.FullName)
+        $hasBom = ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)
+        $crlf = 0
+        for ($i = 1; $i -lt $b.Length; $i++) { if ($b[$i] -eq 10 -and $b[$i-1] -eq 13) { $crlf++ } }
+        if (-not $hasBom) { $encIssues++; Add-Result 'FAIL' ("脚本缺 UTF-8 BOM（5.1 会把中文按 GBK 解析）: tools\" + $f.Name) }
+        if ($crlf -eq 0) { $encIssues++; Add-Result 'FAIL' ("脚本不是 CRLF 换行: tools\" + $f.Name) }
+    }
+}
+
+if ($encIssues -eq 0) { Add-Result 'OK' '换行符与 BOM 检查通过（模块内 LF 无 BOM；骨架 tools 下 .ps1 带 BOM）' }
 
 # 8) 测试/调试/热更脚本不该进包
 #    模块包会被 Magisk 整体落到设备上，包内每个 .sh 都是"会在手机上执行"的代码。
@@ -810,9 +830,20 @@ if ($null -eq $idxPath) {
     $idxText = [IO.File]::ReadAllText($idxPath, [Text.Encoding]::UTF8)
 
     # ① 索引复述了套件号：数字是副本，必然与脚本首行脱节
-    $dupSuite = [regex]::Matches($idxText, '#\s*suite\s*:?\s*\d+')
-    if ($dupSuite.Count -gt 0) {
-        Add-Result 'FAIL' ('大纲.md 复述了套件号（' + (($dupSuite | ForEach-Object { $_.Value }) -join '、') + '）：数字只许存在脚本首行，索引只能写"见脚本首行"')
+    #    范围不只 大纲.md：根 README 与三条线 README 一样会手抄，
+    #    2026-12-28 实测 README.md 与 PC骨架\README.md 各抄了 14 / 8 两处，旧判据只读 大纲.md 一处都查不到。
+    $dupFiles = New-Object System.Collections.Generic.List[string]
+    foreach ($md in (Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Filter *.md -ErrorAction SilentlyContinue)) {
+        $relMd = $md.FullName.Substring($repoRoot.Length + 1)
+        # 第三方参考、产物目录里的文档不属于本仓库索引
+        if ($relMd -match '^(\.git|_上游参考)\\' -or $relMd -match '\\dist\\') { continue }
+        # CHANGELOG 里的号是「当时涨到几」的事实陈述；执行者约束.md 是条款正文，举例必然出现套件号
+        if ($md.Name -in @('CHANGELOG.md', '执行者约束.md')) { continue }
+        $mt = [IO.File]::ReadAllText($md.FullName, [Text.Encoding]::UTF8)
+        foreach ($h in [regex]::Matches($mt, '#\s*suite\s*:?\s*\d+')) { $dupFiles.Add($relMd + '：' + $h.Value) }
+    }
+    if ($dupFiles.Count -gt 0) {
+        Add-Result 'FAIL' ('索引里手抄了套件号（' + ($dupFiles -join '、') + '）：数字只许存在脚本首行，索引只能写"见脚本首行"')
     } else {
         Add-Result 'OK' '索引未复述套件号（套件号只有脚本首行一处）'
     }
@@ -1016,7 +1047,7 @@ if ($isSkel) {
 $lifecycleNames = @('service.sh', 'post-fs-data.sh', 'boot-completed.sh', 'customize.sh', 'uninstall.sh', 'action.sh', 'verify.sh', 'build.ps1', 'check.ps1', 'check.local.ps1')
 # 手动入口：靠人敲的脚本没有调用点，按名字登记，否则会被误判成死代码。
 # 只许登记人直接执行的工具，业务逻辑脚本不许往这里加。
-$manualEntry = @('install.ps1', 'deploy.ps1', 'restart.ps1', 'mark-uploaded.ps1', 'release-check.ps1', 'run-3x.ps1', 'selftest-check.ps1', 'sync-to-module.ps1', 'verify-upload.ps1')
+$manualEntry = @('install.ps1', 'deploy.ps1', 'restart.ps1', 'mark-uploaded.ps1', 'release-check.ps1', 'run-3x.ps1', 'selftest-check.ps1', 'sync-to-module.ps1', 'verify-upload.ps1', 'accept.ps1')
 $lifecycleNames = @($lifecycleNames + $manualEntry)
 # -LiteralPath 下 -Include 不生效（通配过滤只作用于 -Path），扩展名必须在 Where-Object 里判，
 # 否则非代码文件（.md/.txt/.json/...）会被一起纳进死代码扫描，把人读文档误判成零引用。
@@ -1184,12 +1215,24 @@ $identPat = '/proc/[^\n]*cmdline|is_guard|\bargv\b'
 $rssPat = 'VmRSS|RSS|rss'
 $shAll = ''
 foreach ($f in $shFiles) { $shAll += $corpus[$f.FullName] + "`n" }
-$spawns = [bool]($shAll -match $spawnPat)
+# 单实例判据只看「代表模块的常驻入口」service.sh / post-fs-data.sh：拼全文会把别的脚本的锁
+# 算到入口头上（selfcheck.sh 自带 mkdir 锁，就把 service.sh 没锁盖住），也会把 boot-completed.sh
+# 那种「拉起一次性自检」的一次性派生误当常驻（§28 注释第一句本来就是这么分的）。
+$entryAll = ''
+foreach ($f in $shFiles) {
+    if ($f.Name -in @('service.sh', 'post-fs-data.sh')) { $entryAll += $corpus[$f.FullName] + "`n" }
+}
+$spawns = [bool]($entryAll -match $spawnPat)
+# R28 的 ① 管的是"代表模块的常驻入口进程"、② 管的是"常驻进程的内存看护"。有次数上限的派生
+# （例如「等 sys.boot_completed，最多等 N 次就退」这种开机完成等待）不是常驻进程：它最多活几十秒
+# 就自己退了，内存看护对它没有意义，硬塞一段 VmRSS 轮询是凑数。锁照样要——热重启重拉 service.sh
+# 会撞上同一份等待，抢不到锁就不重复拉（见下方 ①）。
+$boundedSpawn = [bool]($shAll -match '-ge\s+\d+\s*\]\s*&&\s*(exit|break)')
 if (-not $spawns) {
     Add-Result 'OK' '未派生常驻进程（纯安装期模块），单实例与资源看护不适用'
 } else {
-    $hasLock = [bool]($shAll -match $lockPat)
-    $hasIdent = [bool]($shAll -match $identPat)
+    $hasLock = [bool]($entryAll -match $lockPat)
+    $hasIdent = [bool]($entryAll -match $identPat)
     if ($hasLock -or $hasIdent) {
         $how = @()
         if ($hasLock) { $how += '目录锁' }
@@ -1198,7 +1241,9 @@ if (-not $spawns) {
     } else {
         Add-Result 'FAIL' '派生了常驻进程，却既没有目录锁也没有 argv 身份校验：重复启动会产生双实例，抢端口/抢锁后表现为随机不可用'
     }
-    if ($shAll -match $rssPat) {
+    if ($boundedSpawn) {
+        Add-Result 'OK' '派生的是一次性等待进程（设了次数上限、跑完自退），内存看护不适用'
+    } elseif ($shAll -match $rssPat) {
         Add-Result 'OK' '有内存看护代码（VmRSS / RSS）'
     } else {
         Add-Result 'WARN' '派生了常驻进程，但没有内存看护（VmRSS / RSS）：内核跑飞时没人拉回来（mosdns 曾涨到 7.45 GB 拖死设备）'
@@ -1327,7 +1372,7 @@ if ($null -eq $selfTest) {
     }
     if ($null -ne $probeTxt) {
         $miss = @()
-        foreach ($k in @('零引用', 'shell 语法', '单实例', 'IPv6', '卸载', '套层', '逆序', '.tmp_', 'Start-Sleep', '学习表', '两套并存', '跨模块', '编译入口', '方言', '世界可写', '非 0755', 'SELinux 上下文', '工具清单', '缺工具补齐能力', '仓库里躺着工具本体')) {
+        foreach ($k in @('零引用', 'shell 语法', '单实例', 'IPv6', '卸载', '套层', '逆序', '.tmp_', 'Start-Sleep', '学习表', '两套并存', '跨模块', '真重启', '编译入口', '方言', '世界可写', '非 0755', 'SELinux 上下文', '工具清单', '缺工具补齐能力', '仓库里躺着工具本体', '索引手抄套件号')) {
             if ($probeTxt -notmatch [regex]::Escape($k)) { $miss += $k }
         }
         if ($miss.Count -gt 0) {
@@ -1646,7 +1691,7 @@ if ($learnHits.Count -gt 0) {
 } else {
     Add-Result 'OK' ("未发现学习表类机制（扫了 " + $shAll.Count + " 个 .sh）：判定只来自随包发布的显式配置")
 }
-# 36) 打补丁 / 两套并存（§3.4 压症状、§3.5 兜底）：形式层判据
+# 36) 原生实现外面加层 / 两套并存（§3.4 挡症状、§3.5 兜底）：形式层判据
 #     改名留旧实现是"兜底"最常见的落地方式：包内同时躺着 service.sh 与 service_old.sh，
 #     主路径坏了就切旧的那套顶上，谁在跑哪一套没人说得清。这一条只拦形式。
 #     "改的是不是导致问题的那处判断"机器判不了，仍然只能人看（§3.4 第 5 段）。
@@ -1670,7 +1715,8 @@ $selfId = ''
 if ($prop.ContainsKey('id')) { $selfId = $prop['id'] }
 $crossHits = @()
 if ($selfId) {
-    $sysDirRe = '^(magisk|modules|modules_update|service\.d|post-fs-data\.d|module)$'
+    # boot-completed.d 与 service.d / post-fs-data.d 同性质：管理器自己的钩子目录，不是别人的模块数据目录
+    $sysDirRe = '^(magisk|modules|modules_update|service\.d|post-fs-data\.d|boot-completed\.d|module)$'
     foreach ($sf5 in $shAll) {
         $ln5 = 0
         foreach ($l5 in [IO.File]::ReadAllLines($sf5.FullName, [Text.Encoding]::UTF8)) {
@@ -1690,7 +1736,70 @@ if ($crossHits.Count -gt 0) {
     Add-Result 'FAIL' ("碰到别的模块的数据目录（§31）：" + (($crossHits | Select-Object -First 6) -join '、') + "；一个模块只处理自己那一个域，别人的目录不读不写")
 } else {
     Add-Result 'OK' '没有跨模块写别人的数据目录：只碰自己的 /data/adb/<id>'
-}# 28) 输出
+}
+
+# 38) 真重启只归验收流程（§15）
+#     热重启重启的是进程，安装收尾只做一次热激活，两者都不碰设备重启；真重启只在验收链路里
+#     出现一次，入口是骨架根 tools\accept.ps1。别的脚本里冒出 reboot，就是又拿"重启设备"去顶
+#     某个流程的收尾或救场，属 §3.5 兜底禁令的落地形态——静态能拦就先拦。
+#     只扫 PowerShell：设备侧脚本（base64 传过去的 sh、二进制里的 reboot）静态看不到，人守。
+$rbUsers = @()
+$rbRoots = @($Root)
+if ($repoRoot -and ($repoRoot.TrimEnd('\') -ne $Root.TrimEnd('\'))) { $rbRoots += $repoRoot }
+foreach ($rbRoot in $rbRoots) {
+    $rbFiles = @(Get-ChildItem -LiteralPath $rbRoot -Recurse -File -Filter *.ps1 -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '\\dist\\|\\\.git\\' })
+    foreach ($f in $rbFiles) {
+        # 判据自身与自检脚本里必然提到 reboot（本段说明与探针），跳过
+        if ($f.Name -in @('accept.ps1', 'check.ps1', 'selftest-check.ps1')) { continue }
+        $lns = [IO.File]::ReadAllText($f.FullName) -split "`n"
+        for ($i = 0; $i -lt $lns.Count; $i++) {
+            $ln = $lns[$i]
+            if ($ln -match '^\s*#') { continue }
+            if ($ln -notmatch '(?i)\breboot\b') { continue }
+            if ($ln -notmatch '(?i)(?:adb(?:\.exe)?|\$adb|\$Adb|\bDev\b)') { continue }
+            $rbUsers += ($f.FullName.Substring($rbRoot.Length + 1) + ':' + ($i + 1))
+        }
+    }
+}
+if ($rbUsers.Count -gt 0) {
+    Add-Result 'FAIL' ('真重启写进了非验收入口（§15）：' + (($rbUsers | Select-Object -First 6) -join '、') + '；真重启只许出现在 tools\accept.ps1，热重启与安装收尾都不碰设备重启')
+} else {
+    Add-Result 'OK' '真重启只归验收流程入口：热重启 / 装机 / 检测脚本里没有重启设备的调用'
+}
+
+# 39) 检测链长在模块自己身上（§38）：开机自跑一遍，结论落盘，执行者只读不代跑
+#     判的是"模块自己能不能证明自己"，不是"执行者会不会敲命令"：
+#     入口在、开机钩子里只拉一次、按 boot_id 去重、有界、有结论行、不是常驻巡检。
+$sc = Join-Path $Root 'selfcheck.sh'
+if (-not (Test-Path -LiteralPath $sc)) {
+    Add-Result 'FAIL' '没有 selfcheck.sh：检测链不在模块里，只能靠人在外面一条条敲，人一撤就没检测（§38）'
+} else {
+    $scCode = ((([IO.File]::ReadAllText($sc)) -split "`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    $scIssues = @()
+    $hookHit = $false
+    foreach ($h in @('boot-completed.sh', 'service.sh')) {
+        $hp = Join-Path $Root $h
+        if (Test-Path -LiteralPath $hp) {
+            $hc = ((([IO.File]::ReadAllText($hp)) -split "`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+            # 判「真的调用」，不判「提到」：if [ -f "…/selfcheck.sh" ] 这种存在性判断本身含
+            # selfcheck.sh，拿它当证据会让「删掉调用行」的探针失效。
+            if ($hc -match '(?m)^\s*(?:exec\s+)?(?:sh|bash|\.)\s+[^\r\n]*selfcheck\.sh') { $hookHit = $true }
+        }
+    }
+    if (-not $hookHit) { $scIssues += '开机钩子里没有拉 selfcheck.sh，模块启动不会自己跑' }
+    if ($scCode -notmatch 'run/selfcheck') { $scIssues += '结论没落到 <data>/run/selfcheck' }
+    if ($scCode -notmatch '结论\|') { $scIssues += '没有总结论行（结论|OK / 结论|FAIL）' }
+    if ($scCode -notmatch 'boot_id') { $scIssues += '没用 boot_id，证明不了"这次开机跑过"，也没法去重' }
+    if ($scCode -notmatch 'timeout|_TIMEBOX') { $scIssues += '没有单项超时上限，慢项会把开机或自检拖住' }
+    if ($scCode -match 'while\s+true|while\s+:\s*;') { $scIssues += '写成了常驻循环，这就是巡检（§26 / §36 禁）' }
+    if ($scIssues.Count -gt 0) {
+        Add-Result 'FAIL' ('自检链不合规（§38）：' + ($scIssues -join '；'))
+    } else {
+        Add-Result 'OK' '自检链长在模块里：开机钩子拉一次、boot_id 去重、有界、结论落 run/selfcheck.txt'
+    }
+}
+# 28) 输出
 $out | ForEach-Object { Write-Output $_ }
 Write-Output ("--- 检查结束: {0} 项失败, {1} 项警告 ---" -f $script:fail, $script:warn)
 if ($script:fail -gt 0) { exit 1 } else { exit 0 }

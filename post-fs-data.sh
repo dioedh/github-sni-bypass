@@ -1,50 +1,82 @@
 #!/system/bin/sh
-# post-fs-data：开机最早期，赶在 zygote 之前把本地 CA 挂进系统信任区。
-# 只做「打点 + 调用装配」；装配实现唯一在 lib/cacert.sh，运行期由 service.sh 复用同一份。
-# 上限约 10 秒，超时会被强杀，所以这里不探测、不联网。
+# ---------------------------------------------------------------------------
+# post-fs-data：开机最早期，data 已挂载、zygote 还没起。
+# 适合：挂载/替换系统文件、resetprop、准备目录。
+#
+# 注意：这个阶段是【阻塞】的，Magisk 给的上限约 10 秒。
+#       在这里 sleep、等网络、跑重活，会直接拖慢开机甚至被强杀。
+#       要等开机完成请用 boot-completed.sh，要常驻请用 service.sh。
+#
+# MMT 安装时会自动注入 MODPATH / MODDIR / MODID，下面的兜底只在
+# 原生 Magisk 模式（没有 common/functions.sh）下才真正生效。
+# ---------------------------------------------------------------------------
+: "${MODDIR:=${0%/*}}"
+: "${MODPATH:=$MODDIR}"
 
-# 取法只有一条：MMT 注入的 MODDIR 优先，没注入才 cd+pwd 求绝对路径。
-# 不能用 MODDIR=${0%/*} / MODDIR:=${0%/*}：相对启动（cd 到模块目录后 sh ./post-fs-data.sh）时
-# "${0%/*}" 是 "."，既把下面的判据全变成相对路径，也会把「非空才求绝对路径」短路掉。
-[ -n "$MODDIR" ] || MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
-[ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/github-sni-bypass
 # 权限由进程 umask 决定，不靠调用方的默认值（adb/su 侧常见 000：mkdir 建 777、>> 建 666）
 umask 022
-STATE=/data/adb/github-sni-bypass
-# 打点必须落在 /data/adb/<id>/run（骨架 tools\verify.ps1 只认这个路径），
-# 状态目录仍是 /data/adb/github-sni-bypass，两者分开。
-RUN=/data/adb/github-sni-bypass/run
-mkdir -p "$RUN" 2>/dev/null
-date +%s > "$RUN/pfd.start" 2>/dev/null
 
-[ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
-
-if [ ! -f "$MODDIR/lib/cacert.sh" ]; then
-  echo "$(date '+%F %T') ERROR 缺少 lib/cacert.sh，系统库未装配" >> "$STATE/ghrp-ca.log"
-  date +%s > "$RUN/pfd.end" 2>/dev/null
-  exit 0
+# ---- 动态检测：进入打点（整段可删，删掉不影响模块运行）----
+# tools/verify.ps1 靠这里判断"这一段到底跑没跑"：
+#   run/ 下没有任何 pfd.* 文件  -> 这一段从未执行（没重启 / 被禁用 / 没装上）
+#   有 pfd.start 没有 pfd.end   -> 脚本中途退出，或被 10 秒上限强杀
+# 打点写在模块自己的数据目录 /data/adb/<id>/run，不写模块目录：
+# 模块目录升级时整体替换，写里面会丢；那里只放代码。
+# 两次 echo 是纯重定向，微秒级，不占这个阶段的 10 秒预算。
+# 优先用安装期注入的 MODID；没有注入（原生 Magisk 模式）才从 MODDIR 推，
+# 且 MODDIR 必须确实指向 /data/adb/modules/<id>，否则视为取不到。
+_ID=''
+if [ -n "$MODID" ]; then
+  _ID=$MODID
+else
+  case "$MODDIR" in
+    /data/adb/modules/*) _ID=${MODDIR#/data/adb/modules/} ;;
+  esac
 fi
-. "$MODDIR/lib/cacert.sh"
+# 只认合法 id：小写字母开头，只含 a-z0-9._-。手动 `sh 脚本名` 执行时
+# MODDIR 会算出 "post-fs-data.sh"，从别处执行会算出 "tmp"，不拦就会在
+# /data/adb 下建出清不掉的垃圾目录。
+case "$_ID" in
+  ''|[!a-z]*|*[!a-z0-9._-]*) _ID='' ;;
+esac
+_RUN=/data/adb/$_ID/run
+[ -n "$_ID" ] && mkdir -p "$_RUN" 2>/dev/null
+# 打点不写时钟时间：post-fs-data 阶段系统时钟还没和网络 / RTC 对齐，date +%s 会落一个
+# 1971 年的脏值，verify 拿它跟"本次开机时刻"比就永远判成没跑过（真跑过也看不见）。
+# 首字段写 boot_id（每次重启都换），第二字段写开机秒数（/proc/uptime，不受时钟摆布）。
+_BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+_UP=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+[ -n "$_ID" ] && echo "$_BOOT $_UP" > "$_RUN/pfd.start" 2>/dev/null
+# ---- 打点结束 ----
 
-ca_install_all || ca_log "系统库装配未完成（原因见上方 ERROR）"
-
-# 把用户库里的 CA 登记为"已确认"，让系统那条「已安装证书授权服务/受到不明第三方的监控」
-# 通知压根不生成（依据见 lib/certack.sh 顶部注释里的 AOSP 判据）。
-# 必须在这里做：zygote 之前写盘，system_server 加载登记表时就已匹配，pending 恒 0。
-if [ -f "$MODDIR/lib/certack.sh" ]; then
-  . "$MODDIR/lib/certack.sh"
-  certack_apply || certack_log "登记未完成（不影响证书装配）"
+# ---- 业务：hosts 钉定 + 系统证书库装配 ----
+# 顺序不能反：先让域名指向回环（zygote 起来后立刻按 hosts 解析），
+# 再把 CA 挂进 init 命名空间，保证第一批应用起来时信任链已经就位。
+if [ -n "$_ID" ]; then
+  STATE=/data/adb/$_ID
+  export STATE
+  # 证书挂载是旧模块 上一代版本 原样搬入的实现，它按旧口径从 conf/config.conf 取 GHRP_ENABLE，
+  # 这里照旧模块的调用方式先载入配置（缺文件时 cacert.sh 默认 0=跳过并写日志）。
+  [ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
+  if [ -f "$MODDIR/lib/hosts.sh" ]; then
+    . "$MODDIR/lib/hosts.sh"
+    hosts_install
+  fi
+  if [ -f "$MODDIR/lib/cacert.sh" ]; then
+    . "$MODDIR/lib/cacert.sh"
+    ca_install_all
+    # 装配成功后把用户库里的 CA 登记为「已确认」，压掉系统那条「证书被第三方监控」通知。
+    [ -f "$MODDIR/lib/certack.sh" ] && . "$MODDIR/lib/certack.sh" && certack_apply
+  fi
 fi
+# ---- 业务结束 ----
 
-# 代理在 post-fs-data 就拉起来，跟面具一起起，不再等 late_start。
-#
-# 根因（v5.9.6）：service.sh 由 Magisk 在 late_start 阶段调用，实测 svc.start 已是开机
-# 后约 10s，加上脚本内准备，ghrp 监听要到开机 20s，浏览器一唤就只能吃 502。
-# 现在启动不再依赖联网：权威段在监听前从本机副本直装、ciadpi 只绑本地端口、
-# hosts 也已经在本次 post-fs-data 里写好，所以没有必须等系统的理由。
-# GHSNI_FAST=1 让 service.sh 跳过 boot_completed 等待；单实例保护保证之后
-# late_start 的正式调用只会让位，不会起第二份。
-( GHSNI_FAST=1 sh "$MODDIR/service.sh" >/dev/null 2>&1 & ) 2>/dev/null
-
-date +%s > "$RUN/pfd.end" 2>/dev/null
-exit 0
+# ---- 动态检测：退出打点（整段可删）----
+# 如果上面用了 exec（进程替换），这行不会执行，verify 会报"未正常结束"，属预期。
+# 想让 exec 也被正确识别，把 exec 换成 命令 & 即可。
+# $? 是上面最后一条命令的退出码。默认模板里上面没有业务命令，
+# 记到的其实是打点自身的结果；把逻辑写进来之后它才代表你的退出码。
+_rc=$?
+_UP=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+[ -n "$_ID" ] && echo "$_BOOT $_UP $_rc" > "$_RUN/pfd.end" 2>/dev/null
+# ---- 打点结束 ----

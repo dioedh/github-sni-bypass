@@ -1,3 +1,5 @@
+# 权限根因：本文件会 mkdir 建目录，显式定 umask，不靠调用方默认值（adb/su 侧常见 000）
+umask 022
 #!/system/bin/sh
 # lib/ratelimit.sh —— 目标级令牌桶（模块内唯一实现）
 #

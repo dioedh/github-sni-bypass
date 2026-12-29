@@ -16,7 +16,7 @@
 #   每个阶段执行时写 /data/adb/<id>/run/<stage>.start 和 .end
 #     没有 .start        -> 这一段本次开机从未执行
 #     有 .start 无 .end  -> 中途退出，或被 post-fs-data 的 10 秒上限强杀
-#   时间戳早于本次开机时刻 -> 那是上一次开机留下的，本次没跑
+#   打点里的 boot_id 与本次开机不符 -> 那是上一次开机留下的，本次没跑
 #   写点不在模块目录里：模块目录升级时整体替换，放在里面的运行数据会丢。
 # 如果模块把打点整段删了，本脚本只能说"未见执行记录"，无法定位卡在哪一步。
 #
@@ -118,25 +118,26 @@ function Add-Row([string]$level, [string]$stage, [string]$msg) {
     $rows.Add([pscustomobject]@{ Level = $level; Stage = $stage; Msg = $msg })
 }
 
-# ---- 2. 时间基准：本次开机时刻 ----
-$nowTxt = ((Dev 'date +%s') -join '').Trim()
-$now = 0
-if (-not [long]::TryParse($nowTxt, [ref]$now)) { throw "读不到设备时间：$nowTxt" }
+# ---- 2. 本次开机的标识与开机时长 ----
 $upTxt = ((Dev 'cat /proc/uptime') -join ' ').Trim()
 if ([string]::IsNullOrWhiteSpace($upTxt)) { throw '读不到设备开机时长（/proc/uptime 为空），无法判断本次开机' }
 $upSec = 0.0
 $upFirst = @($upTxt -split '\s+' | Where-Object { $_ }) | Select-Object -First 1
 [void][double]::TryParse([string]$upFirst, [ref]$upSec)
-$bootT = $now - [long]$upSec
 $uptimeH = [math]::Round($upSec / 3600.0, 1)
 
-function Rel([long]$t) {
-    if ($t -le 0) { return '—' }
-    $d = [long]($t - $bootT)
-    if ($d -lt 0) { return '上一次开机' }
-    if ($d -lt 60) { return "开机后 $d 秒" }
-    if ($d -lt 3600) { return "开机后 $([math]::Round($d/60.0)) 分钟" }
-    return "开机后 $([math]::Round($d/3600.0,1)) 小时"
+# 本次开机的身份只认 boot_id，不碰时钟：设备时间本身可能没对齐，post-fs-data 阶段写下的时钟时间
+# 更是脏的（实测 pfd.end 写的是 48137274，1971 年），拿它比"本次开机时刻"就必然判成"本次没跑过"，
+# 真跑过也看不见。boot_id 每次重启都会换，是唯一不受时钟影响的开机标识。
+$bootIdNow = ((Dev 'cat /proc/sys/kernel/random/boot_id') -join '').Trim()
+if ($bootIdNow -notmatch '^[0-9a-fA-F][0-9a-fA-F-]{15,}$') { throw "读不到设备 boot_id：$bootIdNow" }
+
+# "开机后多久"同样用打点里的开机秒数（/proc/uptime）算，不碰时钟
+function RelUp([long]$up) {
+    if ($up -lt 0) { return '—' }
+    if ($up -lt 60) { return "开机后 $up 秒" }
+    if ($up -lt 3600) { return "开机后 $([math]::Round($up/60.0)) 分钟" }
+    return "开机后 $([math]::Round($up/3600.0,1)) 小时"
 }
 
 # ---- 3. 落位与启用状态（一次取全）----
@@ -197,7 +198,7 @@ R=/data/adb/__ID__/run
 for s in pfd svc boot; do
   for k in start end; do
     f=$R/$s.$k
-    if [ -f "$f" ]; then echo "MARK $s.$k $(stat -c %Y "$f" 2>/dev/null) $(cat "$f" 2>/dev/null | tr -d '\n')"; fi
+    if [ -f "$f" ]; then echo "MARK $s.$k $(cat "$f" 2>/dev/null | tr -d '\n')"; fi
   done
 done
 echo "MARKEND"
@@ -206,8 +207,16 @@ echo "MARKEND"
 $mk = Dev $markScript
 $mark = @{}
 foreach ($line in $mk) {
-    if ($line -match '^MARK (\w+)\.(\w+) (\d+) ?(.*)$') {
-        $mark["$($Matches[1]).$($Matches[2])"] = @{ T = [long]$Matches[3]; V = $Matches[4].Trim() }
+    # 新格式：<boot_id> <开机秒数> [退出码]。首字段必须原样对上本次 boot_id 才算本次执行。
+    if ($line -match '^MARK (\w+)\.(\w+) ([0-9a-fA-F][0-9a-fA-F-]{15,}) (\d+)(?: (-?\d+))?$') {
+        $rcv = -1
+        if ("$($Matches[5])" -ne '') { $rcv = [int]$Matches[5] }
+        $mark["$($Matches[1]).$($Matches[2])"] = @{ Boot = $Matches[3]; Up = [long]$Matches[4]; Rc = $rcv; Legacy = $false }
+    } elseif ($line -match '^MARK (\w+)\.(\w+) (\d+)(?: (\d+))?$') {
+        # 旧格式：时钟时间戳。信息留着让报告说清楚，但不认成本次执行——它本来就是脏的
+        $rcv = -1
+        if ("$($Matches[4])" -ne '') { $rcv = [int]$Matches[4] }
+        $mark["$($Matches[1]).$($Matches[2])"] = @{ Boot = ''; Up = -1; Rc = $rcv; Legacy = $true }
     }
 }
 
@@ -226,12 +235,11 @@ foreach ($s in @('pfd', 'svc', 'boot')) {
     if (-not $stageExists[$s]) { continue }
     $stKey = "$s.start"
     if (-not $mark.ContainsKey($stKey)) { continue }
-    $t = $mark[$stKey].T
-    if ($t -lt $bootT) { continue }   # 上次开机留下的，不算本次执行
-    $txt = "$($stageName[$s]) $(Rel $t)"
-    if ($mark.ContainsKey("$s.end")) {
-        $rc = $mark["$s.end"].V
-        if ($rc -and $rc -match '\s(\d+)$') { $txt += " (退出码 $($Matches[1]))" }
+    if ($mark[$stKey].Boot -ne $bootIdNow) { continue }   # boot_id 对不上＝上次开机写的，不算本次执行
+    $txt = "$($stageName[$s]) $(RelUp $mark[$stKey].Up)"
+    if ($mark.ContainsKey("$s.end") -and $mark["$s.end"].Boot -eq $bootIdNow) {
+        $rc = $mark["$s.end"].Rc
+        if ($rc -ge 0) { $txt += " (退出码 $rc)" }
         $txt += ' ✓'
     } elseif ($s -eq 'svc') {
         # service 阶段天生常驻：supervisor 在死循环里不出来，永远不会写 svc.end。
@@ -246,9 +254,9 @@ foreach ($s in @('pfd', 'svc', 'boot')) {
 }
 foreach ($s in @('pfd', 'svc', 'boot')) {
     if (-not $stageExists[$s]) { continue }
-    # 文件不存在，或时间戳早于本次开机，都算"本次没执行"
+    # 文件不存在，或 boot_id 不是本次开机的，都算"本次没执行"
     $k = "$s.start"
-    $valid = $mark.ContainsKey($k) -and ($mark[$k].T -ge $bootT)
+    $valid = $mark.ContainsKey($k) -and ($mark[$k].Boot -eq $bootIdNow)
     if (-not $valid) { $neverRan += $stageName[$s] }
 }
 
@@ -269,7 +277,9 @@ if (-not $hasMain -and -not $hasUpd) {
     if (-not $traceMarked) {
         Add-Row 'SKIP' '执行' '该模块的生命周期脚本里没有打点标记，无法判断执行状态（要启用动态检测，从 模块基线 重新取脚本）'
     } elseif ($mark.Keys.Count -gt 0) {
-        Add-Row 'FAIL' '执行' '有过执行记录，但全是上一次开机留下的；本次开机一次都没跑'
+        $legacy = @($mark.Keys | Where-Object { $mark[$_].Legacy }).Count -gt 0
+        $hint = if ($legacy) { '（run/ 里是旧格式的时钟打点，新版打点写 boot_id）' } else { '' }
+        Add-Row 'FAIL' '执行' ("有过执行记录，但都不是本次开机写的；本次开机一次都没跑" + $hint)
     } else {
         Add-Row 'FAIL' '执行' "run/ 下没有任何打点（$dataDir/run）：本次开机从未执行（热激活后未重启，或该目录不可写）"
     }
@@ -410,12 +420,7 @@ $probe = Join-Path $Root 'verify.sh'
 # 所以 FAIL 后触发一次模块入口，再复测一次；模块自己的 verify.sh 负责等自身内核就绪。
 function Invoke-ProbeOnce {
     param([string]$Local, [string]$Remote)
-    # adb 把 "1 file pushed" 写到 stderr；在 Stop 偏好下会被当成异常抛出，
-    # 于是把成功的 push 记成检测失败。这一行单独放宽，其余保持 Stop。
-    $__pref = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
     & $Adb -s $Device push $Local $Remote 2>&1 | Out-Null
-    $ErrorActionPreference = $__pref
     $pc = @'
 export MODDIR=__MOD__
 export MODPATH=__MOD__

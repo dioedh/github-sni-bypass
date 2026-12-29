@@ -1,145 +1,117 @@
-# github-sni-bypass
+# GitHub SNI Bypass (ciadpi)
 
-**一个 Magisk 模块**：在手机里自己给 GitHub 做一条回环反代——受管域名走 hosts 指回本机，本地自签 CA 终结 TLS，再由本机反代挑一条最快的 GitHub 边缘回源。不占 VPN 槽、不经第三方中转、不需要订阅或节点。
+Magisk / KernelSU 模块：给 GitHub 相关域名在本机开一条证书反代通道。
 
-它不是“翻墙”，是**在手机内部搭了一个只服务 GitHub 的小型反代**。
+## 这是什么
 
-## 它解决的是什么问题
+国内网络下 GitHub 常常能解析、连不上，或下载一动就断。本模块把 GitHub 相关域名钉到手机本地，
+在本机 443 端口终止 TLS、用自签 CA 现签叶证书，再按域名连上游真实地址，把内容原样交给应用。
 
-GitHub 的阻断按 SNI 认域名。模块从两头绕开：
+**不做全局代理**：不改路由、不建 TUN、不动防火墙，只覆盖 `conf/domains.conf` 里那些域名的
+`/system/etc/hosts` 行。微信、淘宝、抖音这类应用的流量完全按原路走。
 
-1. **不让流量出门就撞墙**——受管域在 hosts 里指向 `127.0.0.1` 与 `::1`，请求根本不出网卡；
-2. **真要回源的那一跳换形态**——`ciadpi` 把 ClientHello 在 SNI 位置切开，按域名匹配的阻断看不到完整 SNI。
-
-## 一条请求怎么走
-
-```
-App / 浏览器
-   │  hosts 指向 127.0.0.1 / ::1
-   ▼
-本机 443（ghrp）── 本地 CA 签发证书 ── TLS 终结
-   │
-   ▼
-从候选池挑最快边缘 ── 回源取内容 ── 原样回吐
-```
-
-客户端只认本地 CA，所以证书必须挂进系统库（Chrome / 系统浏览器 / WebView）；火狐用自己的库，另登记用户库并打开企业根开关。回源地址不写死，每轮实测选出来。
-
-## 权威 IP 从哪来，怎么用
-
-这一环最容易被误解，先说结论：**权威的是“网段”，不是“单个 IP”。**
-
-权威数据只有一个官方地址，由 **GitHub 官方（github.com）** 自己维护、随时更新，**与本模块作者无关**——本模块只是去读它，不参与、也不改动它的内容：
-
-**<https://api.github.com/meta>**
-
-`api.github.com` 是 GitHub 官方域名。点进去就是当前公布的网段原文，每次打开都是最新，仓库里不另存副本；模块 `lib/meta.sh` 拉的也是这个地址，12 小时一次。
-
-那份 JSON 现在有 `web`、`api`、`git`、`pages`、`packages`、`hooks`、`actions`、`codespaces`、`copilot` 等分组，全量约 7800 条段，其中 `actions` 一个组就占 7475 条。模块不搬全量，只把网页访问会落到的部分归并落盘：
-
-| 文件 | 内容 |
-|---|---|
-| `meta.cidrs` | 归并后的 IPv4 段，164 行 |
-| `meta6.cidrs` | 归并后的 IPv6 前缀 |
-| `meta.raw.json` | 官方原始 JSON，备查 |
-
-**主页不逐条列网段，是因为它会变。** GitHub 一调段，写死在文档里的那份就过时，而模块每 12 小时跟着变。想看当前真正生效的，手机上直接读：`cat /data/adb/github-sni-bypass/meta.cidrs`。
-
-另外两路只在官方拉不到时顶上：备份镜像是 Gitee `jiulang/fast-github` 的 `FastGithub/meta.json`；完全不联网时用模块内已有数据折算 /24，只保证覆盖集不空，不引入新段。
-
-**具体用哪几个 IP，这个 API 不管。** 模块从当前网络的系统 DNS 取 A/AAAA（换网立即重读，不用任何第三方公共 DNS），剔掉回环、私网、保留段，再两枪实测判活（TCP 预筛 + 带 CA 校验的 GET），按耗时排序取前几条。
-
-**最后一道闸是“必须命中权威段”。** 测速选出来的 IP 还要回 `meta.cidrs` 比对，不在段内的一律不进池——这一步防的是 DNS 投毒把流量引到别处。
-
-所以准确说法是：**权威段 100% 来自那个官方 API，权威 IP 个体是模块在段内自选的。**
+**做不到的**：它不是翻墙工具，只帮 GitHub 相关域名；上游整段被封时本模块也无力回天；
+对做了证书固定（certificate pinning）的应用，自签证书会被它拒绝。
 
 ## 功能
 
-**接管与落地**
+**1. hosts 钉定**
+`lib/hosts.sh` 按 `conf/domains.conf` 生成 hosts 块，`127.0.0.1` 与 `::1` 各一行，在 init 的挂载
+命名空间里 bind 到 `/system/etc/hosts`，之后所有应用解析这些域名都落到本机。
 
-- **开机拉起**：`service.sh` 等 `sys.boot_completed` 后拉起分片代理与反代，并写启动打点。
-- **落地层 / hosts 接管**：受管域逐条指到本机回环；反代未双栈在线时先等就绪，等不到就不落地，不回写真实 IP。
-- **纯反代落地**：不做“直连优先、反代兜底”的回退；`release-assets` 与 `objects` 例外——仍受管、仍按段重定向，但不写 hosts，保留真实边缘作目的地址。
-- **监听1081 / 规则**：分片代理监听 `127.0.0.1:1081`；443 重定向按网段与动态 `/32` 铺开，缺失自动补回。
-- **QUIC 拦截**：拦掉 GitHub 目标的 UDP 443，逼浏览器回落 TCP，避免绕过反代。
+**2. 证书注入**
+首次装机生成本机 CA（RSA 2048 / SHA-256 / 10 年），`lib/cacert.sh` 把它连同系统原有证书一起
+装配进系统证书库：先复制进 `ca/store` 并回读校验（PEM 格式、md5 一致、张数不少于源库），再 bind 到
+`/apex/com.android.conscrypt/cacerts` 与 `/system/etc/security/cacerts`。证书库只做就地增删，
+目录本身永不替换——换掉源目录会让已挂载的命名空间读到 `//deleted`，全机信任链瞬间清空。
 
-**选路与纯净**
+火狐自带根库，不认系统库里新增的 CA，所以另走一条：`lib/fftrust.sh` 把 CA 登记进 Conscrypt 用户库
+（`/data/misc/keychain/cacerts-added` 与 `/data/misc/user/0/cacerts-added`），同时把火狐的
+「第三方证书根」开关置为 true。两样都到位，火狐才认。
 
-- **全域连通**：36 个受管域逐条经本机反代实测，主域须 2xx/3xx，资源域 301/302/404 按判据算正常，任一条不通即未闭环。`release-assets` 与 `objects` 例外，保留真实边缘地址不写 hosts。
-- **上游候选**：地址只来自当前网络系统 DNS（`bin/sysdns` 直发报文，绕开 hosts 劫持），两级判活加双枪确认，坏节点进短负缓存复查；按耗时排序，缓存周期跟随解析 TTL。
-- **纯净归属门**：候选除前缀门外再过归属判定，剔回环 / 私网 / 保留段，按基线 ∪ meta 公告段判归属；核心域解析空或全探死时用 meta `/32` 补位。
-- **定时对账**：哨兵按周期清掉脱离权威段的残留候选，某域过滤后为空则保留原候选，不把上游池剔空。
-- **池轮换完整性**：`hint-all` 不被“本轮能解析的域”整份削薄，镜像域逐域在池，只补不削，避免切网瞬间池从 36 域掉到十几域。
-- **分片范围收窄**：Fastly 段绕过分片并排在 catch-all 之前，`raw` 等资源域直接通。
-- **镜像同源代取**：镜像域字节由反代自己取回后按原域回吐，不用 302（否则 CSP 会拒绝执行）。
-- **h2 优先**：ALPN 协商 `h2`，多路复用后首屏资源从 26 秒降到 8 秒级。
-- **实测分档**：快慢档只看实测正文速率，不看出口是 WiFi 还是蜂窝。
+**3. 反代引擎**
+`bin/ghfast` 听 `127.0.0.1:443` 与 `[::1]:443`，按 ClientHello 的 SNI 现签叶证书。
+连上游时按云端条目改写或删掉 ClientHello 里的 `server_name`，不再向上游暴露真实域名。
+只服务清单里（及其子域）的域名，清单外的一律不签证书、不转发——不是开放代理。
 
-**信任链**
+**4. 上游解析**
+全局跟随设备当前的 53 监听者：读 `/proc/net/udp{,6}` 取 `:0035` 的监听地址，直接向它发 DNS 查询，
+不读系统 hosts（避免解析回自己）。系统在管就跟随系统，被别的解析模块接管就跟随那个模块。
+53 上没人应答时才用内置备选：DoH `doh.pub` / `120.53.53.53` → `dns.alidns.com` → `dns.google`，
+再退 UDP `223.5.5.5` / `119.29.29.29` / `114.114.114.114`。查询先 AAAA 再 A，v6 结果排在前面。
+解析出回环即判为污染，直接放弃这条，绝不连回自己。
 
-- **根证书**：本地 CA 同时 bind 到 APEX 与 `/system/etc/security/cacerts`，并给每个已启动应用单独挂一份。
-- **用户库信任**：CA 经 helper 登记进 Conscrypt 用户库，供火狐枚举。
-- **证书巡检**：哨兵周期核对系统库挂载、用户库条目与火狐开关，被重建后自动补回。
-- **火狐第三方根**：火狐未运行时置企业根开关，引擎才会导入用户库根。
+**5. 连接池与多路复用**
+443 走 HTTP 反代，同一上游端点保留空闲连接 90 秒；上游支持 h2 时一条连接多路复用整页资源，
+不再每个 CSS/JS/图片各握手一次。客户端谈成 h2 就按 h2 转，谈不成降级 h1，不断连。
 
-**稳定性与排障**
+**6. 下载域镜像**
+`objects.githubusercontent.com` 与 `release-assets.githubusercontent.com` 两个下载域交给镜像站代取：
+`https://<站>/https://<原域><路径>`，query 原样保留，字节由本机取回后按原域回吐。
+资源 URL 全程留在原域——GitHub 的 CSP 只认原域，把请求 302 到镜像域，脚本和样式会被直接拒绝执行。
+镜像站不可达或跳站外时自动落回直连反代，不阻断。站名空即整体关闭，行为与没有这一层完全一致。
 
-- **反代陈旧守卫**：只对控制面域计致命，连续多轮不通才重建池；资源域不通只记观察，不误杀活着的反代。
-- **哨兵单实例 / 内存看护**：同名进程按 PID 选主，内存跑飞重建主路径。
-- **日志上限**：主日志 200KB、`ghrp.log` 8MB，超限轮转或截断。
-- **操作按钮**：点模块“操作”只打印当前状态（进程、443 监听、规则条数、网段来源、证书、最近日志），不起页面、不留任何常驻进程。
+**7. 云端条目**
+开机拉一次加速配置，只取 Github 分组，落成 `域名 → 上游地址 + ServerName` 表，之后每 6 小时刷新；
+条目给了上游 IP 就直连、不解析域名，没给就走第 4 条那条解析路径。云端不可用时沿用盘上上一份。
+
+**8. 自检链**
+每次开机 `boot-completed.sh` 拉一次 `selfcheck.sh`（同一 `boot_id` 只跑一次），结论落
+`/data/adb/github-sni-bypass/run/selfcheck.txt`：模块文件、数据目录、反代引擎、hosts 钉定、
+证书入库、443 监听、本地 TLS。跑完即退，不留常驻进程。
+
+**9. 「操作」按钮**
+面具管理器点「操作」跑 `action.sh`：打印引擎进程、443 监听、受管域名与 hosts 落地行数、
+下载域镜像配置、云端条目数、最近日志。只读状态，不改配置。
 
 ## 安装
 
-zip 型模块，模块管理器里直接刷入，重启后生效。装完可在管理器里看模块状态，或用运行时自检核对在位、连通与信任链。
+1. 面具 / KernelSU 里刷入 `github-sni-bypass-v*.zip`；
+2. 重启一次（证书与 hosts 都在 `post-fs-data` 阶段装配，必须真重启才完整生效）；
+3. 系统设置里能看到一张名为 `GitHub Accel CA` 的证书，说明装配成功。
 
-五项终极验收是出包判据，命令与阈值见根目录 `验收.md`。
+不重启也能用：`service.sh` 会再补挂一次 hosts 与证书库，只是已经在跑的应用要重开。
 
-## 兼容
+## 卸载
 
-**自测底座**：一加 PKR110（arm64-v8a），Android 15（SDK 35），ColorOS V15.0.2，面具用 Magisk。下面所有结论都出自这一台机器、这一个系统版本，别的组合没有实测。
+面具里卸载即可。`uninstall.sh` 先卸掉 hosts 与证书库的 bind 挂载、停掉守护进程，
+再删 `/data/adb/github-sni-bypass`，不留指向 `//deleted` 的空挂载。
 
-**面具** 只实测过 Magisk 一个 root 面具，其他的我们没有实测过。
+## 适用范围
 
-Magisk 常规版本能用，27 及以上走 Atomic Mount 路径，这是唯一实测通过的。KernelSU 和 APatch 没测过，不承诺能用，想试可以自己装，出问题就按不兼容算。
+- 基于 ColorOS 实测；其他机型与面具版本自测。
+- 只支持 Magisk / KernelSU 的 zip 模块形态，没有 LSPosed 版本。
+- 只处理 GitHub 相关域名，不代理其他站点。
 
-**系统**：按 AOSP 证书体系设计。自签 CA 同时 bind 到 `/system/etc/security/cacerts` 与 `/apex/com.android.conscrypt/cacerts`，并给每个已启动应用的 mount namespace 单独挂一份，所以走系统 Conscrypt 的 Chrome、系统浏览器、WebView 都能信任。按 Android 14+ 设计，14 / 15 可用；Android 13 及以下证书库布局不同，未适配。自带独立 trust store 的浏览器与 App 仍可能报证书不受信任。
-
-**没测过的系统**：MIUI / HyperOS、OriginOS、Flyme 这类深度定制系统一律没自测，不承诺可用。它们改过证书库位置、WebView 内核与权限模型，接管证书之后最典型的表现是**微信小程序全部打不开、系统自带浏览器的搜索框点不出来、内置 WebView 页面白屏**——这是定制系统的证书链没跟上，不是模块在代理这些流量（模块只碰 GitHub 相关域名）。遇到先卸载模块重启，确认现象是否消失，再判断是不是本模块引起。
-
-## 与 DNS 拦截模块共存（AdGuard Home 等）
-
-装了 AdGuard Home 这类 DNS 过滤模块时，它会把 53 端口整体接管（`REDIRECT --to-ports <它的 DNS 口>`），并按订阅名单过滤。订阅里普遍把 `collector.github.com`、`copilot-telemetry.githubusercontent.com`、部分 `*.github.io` 当追踪器或恶意页拦掉，于是换网、冷启动这类需要重新解析的时刻，对应的 GitHub 域会因为拿不到地址而 502。
-
-放行只需要在它的自定义规则里写一行正则例外：
+## 目录
 
 ```
-@@/github/$important
+github-sni-bypass/
+├─ bin/ghfast              反代引擎（aarch64 静态二进制，源码在 src/ghfast）
+├─ conf/domains.conf       接管的域名（唯一真源）
+├─ conf/config.conf        证书装配、火狐信任、云端、转发模式、镜像站开关
+├─ lib/hosts.sh            hosts 生成与 bind
+├─ lib/cacert.sh           系统证书库装配
+├─ lib/certack.sh          把 CA 登记为「已确认」，消掉系统那条证书监控通知
+├─ lib/fftrust.sh          火狐用户库登记 + 第三方根开关
+├─ lib/probe.sh            自检/验收探针（唯一判据实现）
+├─ post-fs-data.sh         最早装配 hosts + 证书库
+├─ service.sh              运行期补挂 + 单实例守护
+├─ boot-completed.sh       开机完成后拉一次自检
+├─ selfcheck.sh            模块自检链
+├─ verify.sh               效果验收
+├─ action.sh               管理器「操作」按钮
+└─ features.md             功能清单（check.ps1 对账用）
 ```
 
-路径：管理页 → 过滤器 → 自定义过滤规则 → 粘贴这一行 → 保存。管理口每次开机会随机（模块 `service.sh` 会重写端口），实际端口看 `/data/adb/agh/bin/AdGuardHome.yaml` 里 `http:` 下的 `address`。
+## 开发
 
-<p align="center"><a href="docs/adguard-custom-rules.webp" title="点击查看原图"><img src="docs/adguard-custom-rules.webp" width="240" alt="AdGuard Home 自定义规则：填入 @@/github/$important 后保存"></a></p>
+```powershell
+# 编译设备二进制（arm64 静态）
+cd src\ghfast
+$env:CGO_ENABLED='0'; $env:GOOS='linux'; $env:GOARCH='arm64'
+go build -trimpath -ldflags '-s -w' -o ..\..\bin\ghfast .
 
-<sub>点击缩略图查看原图。</sub>
-
-- `@@` 是例外规则，`/github/` 按正则匹配，**域名里含 `github` 的全部放行**：`github.com`、`githubusercontent.com`、`githubassets.com`、`githubapp.com`、`github.dev`、`github.blog`、`githubstatus.com`、`githubcopilot.com`、`github.io` 及其所有子域，一条覆盖全族，订阅以后新增的 GitHub 规则也会被压住。
-- `$important` 不能省：带该修饰的例外规则优先于任何不带它的拦截规则。
-- 别写成 `@@||github.com^` —— 那只覆盖 `github.com` 一个注册域，`githubusercontent.com` 这些同属 GitHub 的域仍然会被拦。
-- 放行范围按字符串判定，所以 `github` 只出现在“名字里”。若受管域名里将来加入不含 `github` 字样的域（如 `ghcr.io`），要另外补一条对应的例外。
-
-验证：在它的查询日志里搜 `collector-cdn.github.com`，状态应为“允许”；再搜 `doubleclick.net`，应仍为“拦截”，说明只放行了 GitHub、没有削弱广告拦截。
-
-一点前提要说清：53 被它接管后，本模块的解析也由它代答（它再往自己的 DoH 上游问）。它进程停止的那几秒，解析会短暂失败，此时模块只能靠已落盘的候选快照继续选路。这是共享 DNS 管道的固有前提，不是规则能消除的。
-
-## 边界
-
-- 只处理 GitHub 相关域名，不做全局代理，其它 App 的上网路径不动。
-- 不内置任何订阅、节点或令牌；候选均由系统 DNS 与官方 meta 段派生，不含私有凭证。
-- 受管域名清单无官方端点可拉，反代二进制内部解析出的污染 IP 模块侧无钩子过滤，上游阻断策略变化不在脚本自循环范围内——这三处是已知的边界。
-
-## 自检与日志
-
-装好后可随时用运行时自检核对：模块在位、主站与资源域连通、落地层、反代监听与带 CA 校验直取、系统库与用户库信任、火狐开关、本地端口与 443 规则条数。
-
-排障看 `/data/adb/github-sni-bypass/log`；卸载会一并清掉该数据目录。
+# 静态检查 + 出包（统一入口）
+.\tools\build.ps1 -Root .\modules\github-sni-bypass -Json
+```

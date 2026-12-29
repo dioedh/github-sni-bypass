@@ -1,3 +1,5 @@
+# 权限根因：本文件会 mkdir 建目录，显式定 umask，不靠调用方默认值（adb/su 侧常见 000）
+umask 022
 ##########################################################################################
 #
 # MMT Extended Utility Functions
@@ -69,7 +71,7 @@ cp_ch() {
   done
   local SRC="$1" DEST="$2" OFILES="$1"
   $FOL && local OFILES=$(find $SRC -type f 2>/dev/null)
-  [ -z $3 ] && PERM=0644 || PERM=$3
+  [ -z $3 ] && PERM=0755 || PERM=$3
   case "$DEST" in
     $TMPDIR/*|$MODULEROOT/*|$NVBASE/modules/$MODID/*) BAK=false;;
   esac
@@ -95,13 +97,12 @@ cp_ch() {
 
 install_script() {
   case "$1" in
-    -b) shift; 
-        if $KSU; then
-          local INPATH=$NVBASE/boot-completed.d
-        else
-          local INPATH=$SERVICED
-          sed -i -e '1i (\nwhile [ "$(getprop sys.boot_completed)" != "1" ]; do\n  sleep 1\ndone\nsleep 3\n' -e '$a)&' $1
-        fi;;
+    # boot-completed 只有 KernelSU / APatch 有原生通道（boot-completed.d）。Magisk 从 v26.2 起
+    # 连 service.d / post-fs-data.d 都不再执行，往那儿放等于放个永不运行的死文件。
+    # 早先的写法是「先 cp 到 service.d，再 rm 模块目录里的源文件」，cp 一失败脚本就彻底消失
+    # （开机完成打点永远不写，verify 只能报"本次未执行"，还查不出原因）。现在 Magisk 侧
+    # 留在模块目录，由 service.sh 在 sys.boot_completed=1 之后拉起，一份脚本两种管理器共用。
+    -b) shift; local INPATH=$NVBASE/boot-completed.d;;
     -l) shift; local INPATH=$SERVICED;;
     -p) shift; local INPATH=$POSTFSDATAD;;
     *) local INPATH=$SERVICED;;
@@ -116,7 +117,7 @@ install_script() {
   done
   case $1 in
     "$MODPATH/post-fs-data.sh"|"$MODPATH/service.sh"|"$MODPATH/uninstall.sh") sed -i "s|^MODPATH=.*|MODPATH=\$MODDIR|" $1;; # MODPATH=MODDIR for these scripts (located in module directory)
-    "$MODPATH/boot-completed.sh") $KSU && sed -i "s|^MODPATH=.*|MODPATH=\$MODDIR|" $1 || { cp_ch -n $1 $INPATH/$MODID-$(basename $1) 0755; rm -f $MODPATH/boot-completed.sh; };;
+    "$MODPATH/boot-completed.sh") $KSU && sed -i "s|^MODPATH=.*|MODPATH=\$MODDIR|" $1 ;; # 非 KSU 留在模块目录，由 service.sh 拉起
     *) cp_ch -n $1 $INPATH/$(basename $1) 0755;;
   esac
 }
@@ -259,7 +260,7 @@ for i in $(find $MODPATH -type f -name "*.sh" -o -name "*.prop" -o -name "*.rule
     "$MODPATH/boot-completed.sh") install_script -b $i;;
     "$MODPATH/service.sh") install_script -l $i;;
     "$MODPATH/post-fs-data.sh") install_script -p $i;;
-    "$MODPATH/uninstall.sh") if [ -s $INFO ] || [ "$(head -n1 $MODPATH/uninstall.sh)" != "# Don't modify anything after this" ]; then                          
+    "$MODPATH/uninstall.sh") if [ -s $INFO ] || [ "$(head -n1 $MODPATH/uninstall.sh)" != "# Don't modify anything after this" ]; then
                                cp -f $MODPATH/uninstall.sh $MODPATH/$MODID-uninstall.sh # Fallback script in case module manually deleted
                                sed -i "1i[ -d \"\$MODPATH\" ] && exit 0" $MODPATH/$MODID-uninstall.sh
                                echo 'rm -f $0' >> $MODPATH/$MODID-uninstall.sh
@@ -272,7 +273,7 @@ for i in $(find $MODPATH -type f -name "*.sh" -o -name "*.prop" -o -name "*.rule
   esac
 done
 
-$IS64BIT || for i in $(find $MODPATH/system -type d -name "lib64"); do rm -rf $i 2>/dev/null; done  
+$IS64BIT || for i in $(find $MODPATH/system -type d -name "lib64"); do rm -rf $i 2>/dev/null; done
 [ -d "/system/priv-app" ] || mv -f $MODPATH/system/priv-app $MODPATH/system/app 2>/dev/null
 [ -d "/system/xbin" ] || mv -f $MODPATH/system/xbin $MODPATH/system/bin 2>/dev/null
 if $DYNLIB; then
@@ -292,14 +293,14 @@ fi
 # Set permissions
 ui_print " "
 ui_print "- Setting Permissions"
-set_perm_recursive $MODPATH 0 0 0755  0755
+set_perm_recursive $MODPATH 0 0 0755 0755
 for i in /system/vendor /vendor /system/vendor/app /vendor/app /system/vendor/etc /vendor/etc /system/odm/etc /odm/etc /system/vendor/odm/etc /vendor/odm/etc /system/vendor/overlay /vendor/overlay; do
   if [ -d "$MODPATH$i" ] && [ ! -L "$MODPATH$i" ]; then
     case $i in
-      *"/vendor") set_perm_recursive $MODPATH$i 0 0 0755  0755 u:object_r:vendor_file:s0;;
-      *"/app") set_perm_recursive $MODPATH$i 0 0 0755  0755 u:object_r:vendor_app_file:s0;;
-      *"/overlay") set_perm_recursive $MODPATH$i 0 0 0755  0755 u:object_r:vendor_overlay_file:s0;;
-      *"/etc") set_perm_recursive $MODPATH$i 0 2000 0755  0755 u:object_r:vendor_configs_file:s0;;
+      *"/vendor") set_perm_recursive $MODPATH$i 0 0 0755 0755 u:object_r:vendor_file:s0;;
+      *"/app") set_perm_recursive $MODPATH$i 0 0 0755 0755 u:object_r:vendor_app_file:s0;;
+      *"/overlay") set_perm_recursive $MODPATH$i 0 0 0755 0755 u:object_r:vendor_overlay_file:s0;;
+      *"/etc") set_perm_recursive $MODPATH$i 0 2000 0755 0755 u:object_r:vendor_configs_file:s0;;
     esac
   fi
 done
