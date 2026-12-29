@@ -48,7 +48,13 @@ const (
 	// 卡在 2s 会让「1.4/2.2s 能成的那次」被判失败、白换下一条。
 	upConnTimeout  = 1500 * time.Millisecond
 	upTLSHandshake = 3 * time.Second
-	probeTimeout   = 8 * time.Second
+	// 同一次请求内最多试几条上游候选：首选（列表第一条）连不上才往下走，跨族也算。
+	// WiFi 上第一条 IPv6 就成，永远走不到第二条；蜂窝上 IPv6 被整段 reset 时
+	// 靠它在几十毫秒内落到 IPv4，不让整页资源排队等超时。
+	// 取 4 而不是 3：同族地址常常有 4 个，名额太小会把另一族的余地挤掉，
+	// 只剩一条跨族候选时，那条再抖一下就整页失败。
+	upCandidates = 4
+	probeTimeout = 8 * time.Second
 	// 域 → 上游端点的缓存有效期。上游实现的 OnRequest 每个请求都重新走
 	// GetReverseProxyIp 解析、没有跨请求 IP 缓存；这里必须同样短，否则浏览器
 	// 重试时会被塞回刚才已经连不上的那个 IP，只能干等缓存过期（实测：CSS 首次
@@ -60,6 +66,14 @@ const (
 type epEntry struct {
 	ep  string
 	sni string
+	exp time.Time
+}
+
+// candEntry 是「某个域这一秒内还能换成哪些端点」（含端口，按解析顺序，不含首选那条）。
+// 换候选本身只发生在一次请求内、用完就丢；这里暂存一秒只是为了不让整页几十个资源
+// 各查一遍 DNS。TTL 取 endpointTTL，IP 变了自然过期。
+type candEntry struct {
+	eps []string
 	exp time.Time
 }
 
@@ -92,9 +106,10 @@ type engine struct {
 	// 连接池按上游端点（IP:Port）共享，粒度照 Titanium 的 UpStreamEndPoint。
 	transports map[string]*http.Transport
 	// 域 → 上游端点缓存（TTL 内复用），IP 变化时自然过期。
-	epMu    sync.Mutex
-	epCache map[string]epEntry
-	epSni   map[string]string
+	epMu      sync.Mutex
+	epCache   map[string]epEntry
+	epSni     map[string]string
+	candCache map[string]candEntry
 	// 下载域镜像（照 上一代版本 的 RS_MIRROR_HARD）：站名与域名清单来自 conf/config.conf。
 	mirrorStation string
 	mirrorHard    map[string]bool
@@ -140,6 +155,7 @@ func main() {
 		transports: map[string]*http.Transport{},
 		epCache:    map[string]epEntry{},
 		epSni:      map[string]string{},
+		candCache:  map[string]candEntry{},
 	}
 
 	if *initCA {
@@ -721,42 +737,54 @@ func (e *engine) dialUpstreamTLSProto(host string, protos []string) (*tls.Conn, 
 		return nil, fmt.Errorf("解析不到地址")
 	}
 	ips = public
-	// 照 上游实现 GetReverseProxyIp + Implementation_DnsAnalysisServiceImpl（`?.First()`）：
-	// 顺序取第一条，不并发赛跑、不失败换下一条——换下一条等于每个请求白付一个握手预算。
-	ip := ips[0]
 	// 照 上游实现 `new IPEndPoint(ip, item.PortId)`：端口也由云端配置给，缺省 443。
 	port := 443
 	if up, ok := e.cloudFor(host); ok && up.port > 0 {
 		port = up.port
 	}
-	d := net.Dialer{Timeout: upConnTimeout}
-	raw, err := d.Dial("tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
-	if err != nil {
-		e.logf("上游连不上 %s @ %s：%v", host, ip, err)
-		return nil, err
+	// 首选仍是列表第一条（照 `?.First()`）；连不上就在本次请求内换下一条，换族也换。
+	// 双网环境下整族地址被对端 reset 时（蜂窝上的 IPv6 就是这样），
+	// 只认第一条等于每条请求都白付一次失败，整页资源排队等超时。
+	var lastErr error
+	for i, ip := range ips {
+		if i >= upCandidates {
+			break
+		}
+		d := net.Dialer{Timeout: upConnTimeout}
+		raw, err := d.Dial("tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
+		if err != nil {
+			lastErr = err
+			e.logf("上游连不上 %s @ %s：%v", host, ip, err)
+			continue
+		}
+		// 照 上游实现 HttpProxyServiceImpl:268-284 ——连上游时改写 ClientHello 的 server_name 扩展：
+		// 配置里给了替代 SNI 就用它替换，没给就整个删掉（Go 里 ServerName 为空即不发送 SNI）。
+		// 同时照 :385-391 OnCertificateValidation 的 e.IsValid = true：删了 SNI 后上游证书的域名
+		// 必然对不上目标域，所以上游证书一律放行，不按域名校验。
+		tc := tls.Client(raw, &tls.Config{
+			ServerName:         e.upstreamSNI(host),
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true,
+			NextProtos:         protos,
+			// 复用同一域名的 TLS 会话（TLS1.3 PSK），把整条握手的往返省掉。
+			ClientSessionCache: e.sessCache(host),
+		})
+		tHand := time.Now()
+		_ = raw.SetDeadline(time.Now().Add(upTLSHandshake))
+		if herr := tc.Handshake(); herr != nil {
+			raw.Close()
+			lastErr = herr
+			e.logf("上游握手失败 %s @ %s：%v", host, ip, herr)
+			continue
+		}
+		_ = raw.SetDeadline(time.Time{})
+		if ip != ips[0] {
+			e.logf("上游 %s 首选 %s 连不上，换 %s", host, ips[0], ip)
+		}
+		e.logf("上游 %s → %s（握手 %dms）", host, ip, time.Since(tHand).Milliseconds())
+		return tc, nil
 	}
-	// 照 上游实现 HttpProxyServiceImpl:268-284 ——连上游时改写 ClientHello 的 server_name 扩展：
-	// 配置里给了替代 SNI 就用它替换，没给就整个删掉（Go 里 ServerName 为空即不发送 SNI）。
-	// 同时照 :385-391 OnCertificateValidation 的 e.IsValid = true：删了 SNI 后上游证书的域名
-	// 必然对不上目标域，所以上游证书一律放行，不按域名校验。
-	tc := tls.Client(raw, &tls.Config{
-		ServerName:         e.upstreamSNI(host),
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true,
-		NextProtos:         protos,
-		// 复用同一域名的 TLS 会话（TLS1.3 PSK），把整条握手的往返省掉。
-		ClientSessionCache: e.sessCache(host),
-	})
-	tHand := time.Now()
-	_ = raw.SetDeadline(time.Now().Add(upTLSHandshake))
-	if err := tc.Handshake(); err != nil {
-		raw.Close()
-		e.logf("上游握手失败 %s @ %s：%v", host, ip, err)
-		return nil, err
-	}
-	_ = raw.SetDeadline(time.Time{})
-	e.logf("上游 %s → %s（握手 %dms）", host, ip, time.Since(tHand).Milliseconds())
-	return tc, nil
+	return nil, lastErr
 }
 
 // loadSniRepl 读 domains.conf 第二列：`域名 [替代SNI]`。

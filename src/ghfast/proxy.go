@@ -63,8 +63,150 @@ func (w engLogWriter) Write(p []byte) (int, error) {
 // endpointRT 按当前上游端点选 Transport，让同一端点的多个域名落在同一个连接池里。
 type endpointRT struct{ e *engine }
 
+// epHostKey 把「这个请求原本要访问哪个受管域」带进 Transport 的 DialContext。
+// 端点字符串被 endpointFor 定成了第一条 IP，DialContext 只看得到 IP，
+// 首选连不上时就找不到同域的其他候选（换族要用它）。
+type epHostKey struct{}
+
 func (r endpointRT) RoundTrip(req *http.Request) (*http.Response, error) {
-	return r.e.transportForEndpoint(req.URL.Host).RoundTrip(req)
+	// 照 上游实现 的 OnRequest：一次请求首先对着一个上游端点连。
+	// 但「这个端点能不能用」不能只看 TCP 握手成不成——蜂窝网络上最常见的是 TCP 通、
+	// 到 TLS/响应头阶段被对端直接 reset（实测 IPv6 整族都是连上即 reset），
+	// 只按 dial 成败换候选会把这种情况整批漏过去，首屏 CSS 全灭、页面乱序。
+	// 所以判据放在整个请求上：读响应头之前任一步失败，就在本次请求内换下一条候选，
+	// 最多 upCandidates 条，跨族也换。候选不落盘、不跨请求。
+	eps := r.e.candidateEndpoints(req)
+	var lastErr error
+	for i, ep := range eps {
+		rq := req
+		if i > 0 {
+			rq = req.Clone(req.Context())
+			rq.URL.Host = ep
+			rq.Host = req.Host
+		}
+		resp, err := r.e.transportForEndpoint(ep).RoundTrip(rq)
+		if err == nil {
+			if i > 0 {
+				r.e.logf("上游 %s 换成 %s 后成功", eps[0], ep)
+			}
+			return resp, nil
+		}
+		lastErr = err
+		if !retryableReq(req, err) || i+1 >= len(eps) {
+			break
+		}
+		r.e.logf("上游 %s 请求失败（%v），换 %s", ep, err, eps[i+1])
+	}
+	return nil, lastErr
+}
+
+// candidateEndpoints 给出这次请求可以依次尝试的端点：第一条是 endpointFor 定下的首选
+// （照 `?.First()`），后面按解析顺序补同域其它地址。结果按「域|端口」缓存一秒，
+// 避免整页资源各查一次 DNS。
+func (e *engine) candidateEndpoints(req *http.Request) []string {
+	first := req.URL.Host
+	h, _ := req.Context().Value(epHostKey{}).(string)
+	if h == "" {
+		return []string{first}
+	}
+	return e.candidateEndpointsFor(h, first)
+}
+
+// candidateEndpointsFor 按域名与首选端点算候选。规则只有一条硬要求：
+// **候选里必须有另一族的一条**。双网下最常见的就是一族整族被对端 reset
+// （实测蜂窝：IPv6 能连上就秒 reset），而同族地址往往有 4 个、把名额全占满，
+// 光按解析顺序往里填，换族永远换不过去——2026-12-29 流量下首屏 CSS 全灭就是撞在这。
+// 首选成的那条永远是第一条，WiFi 下第一条就成，行为与之前完全一致。
+func (e *engine) candidateEndpointsFor(h, first string) []string {
+	_, port, err := net.SplitHostPort(first)
+	if err != nil {
+		port = "443"
+	}
+	key := h + "|" + port
+
+	e.epMu.Lock()
+	if ent, ok := e.candCache[key]; ok && time.Now().Before(ent.exp) {
+		out := make([]string, 0, len(ent.eps)+1)
+		out = append(out, first)
+		out = append(out, ent.eps...)
+		e.epMu.Unlock()
+		return out
+	}
+	e.epMu.Unlock()
+
+	// 首选在哪个族：另一族就是「跨族」要优先占位的那一边。
+	firstIsV6 := true
+	if fh, _, err := net.SplitHostPort(first); err == nil {
+		if p := net.ParseIP(fh); p != nil && p.To4() != nil {
+			firstIsV6 = false
+		}
+	}
+	var v6, v4 []string
+	seen := map[string]bool{first: true}
+	for _, ip := range e.lookupHost(h) {
+		p := net.ParseIP(ip)
+		if p == nil || p.IsLoopback() || p.IsPrivate() || p.IsUnspecified() {
+			continue
+		}
+		cand := net.JoinHostPort(ip, port)
+		if seen[cand] {
+			continue
+		}
+		seen[cand] = true
+		if p.To4() == nil {
+			v6 = append(v6, cand)
+		} else {
+			v4 = append(v4, cand)
+		}
+	}
+	same, other := v6, v4
+	if !firstIsV6 {
+		same, other = v4, v6
+	}
+
+	// 另一族先给两条余地，再用同族补满；总数不超过 upCandidates（含首选）。
+	var extra []string
+	for _, c := range other {
+		if len(extra)+1 >= upCandidates-1 {
+			break
+		}
+		extra = append(extra, c)
+	}
+	if len(other) > 0 && len(extra) == 0 {
+		extra = append(extra, other[0])
+	}
+	for _, c := range same {
+		if len(extra)+1 >= upCandidates {
+			break
+		}
+		extra = append(extra, c)
+	}
+
+	e.epMu.Lock()
+	e.candCache[key] = candEntry{eps: extra, exp: time.Now().Add(endpointTTL)}
+	e.epMu.Unlock()
+
+	out := make([]string, 0, len(extra)+1)
+	out = append(out, first)
+	return append(out, extra...)
+}
+
+// retryableReq 只放行「整请求可重放」的请求：GET/HEAD 且没有 body。
+// POST/PUT 之类重试会有副作用（用户点了 star、发了评论），宁可失败一次也不重复提交。
+func retryableReq(req *http.Request, err error) bool {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return false
+	}
+	if req.Body != nil && req.Body != http.NoBody {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if strings.Contains(err.Error(), "context canceled") {
+		return false
+	}
+	return true
 }
 
 // ServeHTTP 是 443 的入口（http.Server 的 Handler）。
@@ -138,6 +280,8 @@ func (e *engine) proxyDirector(host string) func(*http.Request) {
 		req.URL.Scheme = "https"
 		req.URL.Host = ep
 		req.Host = host
+		// 把原域名带下去：首选端点连不上时，DialContext 要按这个域再取候选。
+		*req = *req.WithContext(context.WithValue(req.Context(), epHostKey{}, host))
 		// 去掉反代痕迹：GitHub 用 Host 路由，不需要 X-Forwarded-*。
 		req.Header.Del("X-Forwarded-For")
 		req.Header.Del("X-Forwarded-Host")
@@ -215,13 +359,32 @@ func (e *engine) transportForEndpoint(ep string) *http.Transport {
 		// 这样 Go 才会按 ALPN 启用 h2 多路复用。自定义 DialTLSContext 时 Transport
 		// 会把连接当 h1.1 用（实测：103 个资源建了 48 条连接，不是 1 条）。
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			d := net.Dialer{Timeout: upConnTimeout}
-			c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(epHost, epPort))
-			if err != nil {
-				e.logf("上游连不上 %s：%v", ep, err)
-				return nil, err
+			// 首选端点是 endpointFor 定下的第一条地址（照 `?.First()`）。
+			// 首选连不上时在同一次请求内按候选顺序换下一条，换族也换（候选算法见
+			// candidateEndpointsFor：另一族必须占一条）。候选只在本次请求内用，不落盘、不跨请求。
+			self := net.JoinHostPort(epHost, epPort)
+			cands := []string{self}
+			if h, ok := ctx.Value(epHostKey{}).(string); ok {
+				cands = e.candidateEndpointsFor(h, self)
 			}
-			return c, nil
+			var lastErr error
+			for _, cand := range cands {
+				ip, cport, err := net.SplitHostPort(cand)
+				if err != nil {
+					continue
+				}
+				d := net.Dialer{Timeout: upConnTimeout}
+				c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, cport))
+				if err == nil {
+					if cand != self {
+						e.logf("上游 %s 首选 %s 连不上，换 %s", ep, self, cand)
+					}
+					return c, nil
+				}
+				lastErr = err
+				e.logf("上游连不上 %s @ %s：%v", ep, cand, err)
+			}
+			return nil, lastErr
 		},
 		TLSClientConfig: &tls.Config{
 			// 照 HttpProxyServiceImpl:268-284：连上游时改写或删除 ClientHello 的 server_name。
