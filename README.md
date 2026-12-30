@@ -11,7 +11,7 @@ ColorOS 定制模块（Magisk / KernelSU）：把 GitHub 受管域名的 443 流
 | # | 功能 | 做什么 | 落在哪 |
 |---|---|---|---|
 | 1 | 443 精确重定向接管 | 在 `nat OUTPUT` 建 `GHFAST` 链，对 `uid 0` 放行，其余把受管域名解析出的地址在 443 上重定向到本机。开机建一次，网络变化时重建，规则集空时补建，没变就不动链 | `lib/redirect.sh` |
-| 2 | 证书注入 | 首次装机生成本机 CA（RSA 2048 / SHA-256 / 10 年），就地装配进系统证书库并 bind 到 APEX；火狐另登记进 Conscrypt 用户库并打开「第三方证书根」 | `lib/cacert.sh` `lib/fftrust.sh` |
+| 2 | 证书注入 | 首次装机生成本机 CA（RSA 2048 / SHA-256 / 100 年，起算固定 2026-01-01 UTC、到期 2126-01-01 UTC；叶证书跟随同一窗口），就地装配进系统证书库并 bind 到 APEX；火狐另登记进 Conscrypt 用户库并打开「第三方证书根」 | `lib/cacert.sh` `lib/fftrust.sh` |
 | 3 | 反代引擎 | `bin/ghfast` 听 `127.0.0.1:443` 与 `[::1]:443`，按 ClientHello 的 SNI 现签叶证书，连上游时改写或删掉 `server_name`；只服务清单内域名，不是开放代理 | `bin/ghfast` `src/ghfast` |
 | 4 | 上游解析 | 跟随设备当前 53 端口的实际监听者（系统在管跟系统，被别人接管跟那个模块），不读系统 hosts；解析不出或解析到回环就判死换下一条 | `src/ghfast` |
 | 5 | 连接池与多路复用 | 同一上游端点保留空闲连接 90 秒；上游支持 h2 时一条连接复用整页资源，谈不成降级 h1.1 | `src/ghfast/proxy.go` |
