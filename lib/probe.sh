@@ -1,12 +1,16 @@
 #!/system/bin/sh
 # 探针（唯一实现）：自检链与验收都调这里，禁止各自另写一套判据。
 #
-# 判据只有两项（2026-12-30 重定；旧的"存在性七项"已删）：
+# 判据三项（2026-12-31 加第三项；旧的"存在性七项"已于 2026-12-30 删）：
 #   redirect  接管在位 —— 流量进得来
 #              GHFAST 挂在 nat OUTPUT + 链内地址条数达到清单域数的下限比例 + 地址不重复
 #   fetch     取回可用 —— 进来了出得去
 #              等网络就绪（有界）→ 引擎走本机 443 取首页（2xx / 正文 ≥100KB / 首字节 ≤3s）
 #              → 再抽样 3 条页面真实引用的 githubassets 资源（全 2xx / 首字节 ≤3s）
+#   switch    换网恢复 —— 换了网络还能自己回到可用
+#              往状态目录放 refresh.now（引擎自带的"权威段表过期重取"入口，
+#              等价于换网后 setNetState 打的那个 markStale），等引擎消费掉，
+#              再限时真取回一次；取不回才算 FAIL
 #   diag      诊断：引擎进程、清单域数、链内地址数、CA 入库状态、当下可测地址数
 #              只给失败时定位用，本身不判成败
 #
@@ -24,6 +28,10 @@ _CONF="$MODDIR/conf/domains.conf"
 # 取回项的就绪窗口上限（秒）：开机后网络栈、DNS、上游可用是渐进就绪的，
 # 这一项在窗口内反复真取，第一次成功即 OK。窗口耗尽仍取不回才判 FAIL。
 : "${NET_WAIT_SEC:=90}"
+# 换网恢复项的总窗口上限（秒）：从打标记起算，覆盖"等引擎消费 + 重新取回"两段。
+# 引擎的 refresh.now 是在 30 秒补建 ticker 里扫的（redirectFillLoop），最坏要等将近
+# 一趟 ticker 才被消费，所以窗口按一趟 ticker 再加取回余量给足。
+: "${SWITCH_WAIT_SEC:=100}"
 
 # 清单里的域名条数（第一列是域名，跳过空行与注释）
 _conf_domains() {
@@ -106,9 +114,40 @@ probe_diag() {
   echo "addrs_now=$_an"
 }
 
+# 换网恢复：换网等价事件打完之后，限时真取回一次。
+#
+# 为什么用 refresh.now：引擎里"换网"与"权威段表刷新"打的是同一个标记（markStale）——
+# setNetState 在 netKey 变化时调它，refresh.now 消费成功后也调它；两者都是"旧地址保留、
+# 访问时后台重测、测通才覆盖"。检测项就用模块这个自带入口，不另造触发手段（§26）。
+# 判据是"打完标记之后还能不能取回"，即换网后回到可用这条链路走不走得通。
+probe_switch() {
+  [ -x "$_BIN" ] || return 1
+  _t0=$(date +%s)
+  : > "$STATE/refresh.now" 2>/dev/null || return 1
+  # 单一总窗口：标记还挂着就继续等（引擎 30 秒一趟扫到即删）；标记一消失就开始真取，
+  # 每轮都取一次，第一次成功即 OK。全程条件驱动，不挂固定等待（§9）。
+  while :; do
+    if [ ! -e "$STATE/refresh.now" ]; then
+      if _net_ready && "$_BIN" -state "$STATE" -conf "$MODDIR/conf" -fetch "https://github.com/" >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+    _el=$(( $(date +%s) - _t0 ))
+    if [ "$_el" -ge "$SWITCH_WAIT_SEC" ]; then break; fi
+    sleep 2
+  done
+  if [ -e "$STATE/refresh.now" ]; then
+    echo "refresh.now 在 ${SWITCH_WAIT_SEC}s 内未被引擎消费" >&2
+  else
+    echo "标记已被消费，但 ${SWITCH_WAIT_SEC}s 内仍未取回" >&2
+  fi
+  return 1
+}
+
 case "$1" in
   redirect) probe_redirect ;;
   fetch) probe_fetch ;;
+  switch) probe_switch ;;
   diag) probe_diag ;;
-  *) echo "用法: probe.sh <redirect|fetch|diag>" >&2; exit 2 ;;
+  *) echo "用法: probe.sh <redirect|fetch|switch|diag>" >&2; exit 2 ;;
 esac

@@ -38,9 +38,54 @@ const (
 	httpsScanTimeout = 3 * time.Second // TCP 通了以后发请求等响应的上限
 	enumRangeMaxSize = 4096            // 单个段最多展开 4096 个地址（/20），防止误把 /8 全展开
 	probeBudget      = 2 * time.Second // 单条地址整程上限：2 秒内算快，超过即判死换下一条（2026-12-30 用户口径：慢的直接排掉）
-	enumBudget       = 8 * time.Second // 整圈窗口：单条 2 秒判死、但一整圈（含官方网段全部 /32）要留够时间，否则测不完就回落成连自己
-	fetchProbeMinBody = 64 << 10 // 实测必须真搬回的正文字节数：读到这么多或读到正文结束都算通
+	enumBudget       = 2 * time.Second // 整圈窗口：与单条判死同一个口径——一圈 16 路并发跑一波正好 2 秒。2026-12-31 用户口径：既然超过 2 秒的地址本来就不用，整圈再留 8 秒就是让首枪白等四波
+	fetchProbeMinBody = 64 << 10 // 完整校验必须真搬回的正文字节数：读到这么多或读到正文结束都算通
+	// sieveProbeMinBody 是筛选阶段要搬的正文量：多路并发只是"挑最快的那条"，
+	// 不该每条都搬 64KB。2026-12-31 实机（移动流量）：16 路并发各搬 64KB ≈ 瞬时 1MB，
+	// 窄带宽被自己占满，github.com 的全部候选都在 2 秒预算内被判死 → 反代 502 →
+	// 页面资源静默缺失（乱序）。筛选只搬首个正文块，选中那条再由 probeFirst 的
+	// 二次确认搬满 fetchProbeMinBody 做完整校验，两层分工，判定仍然是真实正文。
+	sieveProbeMinBody = 8 << 10
+	// verifyProbeBudget 是"选中那条做完整校验"的整程上限，不能沿用筛选的 2 秒：
+	// 2026-12-31 实机 -stages：20.205.243.166 搬满 64KB 要 total=2460ms，套 2 秒
+	// 会把可用地址直接判死 → 该域回到"全灭"→ 页面乱序。筛选仍按 2 秒挑最快，
+	// 完整校验只对一条做，放宽到与静态资源域同量级（6s）。
+	verifyProbeBudget = 6 * time.Second
 )
+
+// 静态资源域（githubassets）专用时间口径。
+//
+// 2026-12-30 实机 -stages 实测（真实页面资源 /assets/react-8fde0d8abb63d2b8.js）：
+//
+//	IPv6 2606:50c0:8003::215  tcp=1228ms tls=957ms  firstbyte=2555ms total=2556ms code=200
+//	IPv6 2606:50c0:8002::215  tcp=315ms  tls=1892ms firstbyte=2893ms total=2893ms code=200
+//	IPv6 2606:50c0:8000::215  tcp=1222ms tls=839ms  firstbyte=3461ms total=3960ms code=200
+//	IPv6 2606:50c0:8001::215  tcp=314ms  tls=1870ms firstbyte=3996ms total=3996ms code=200
+//	IPv4 185.199.108~111.215 四条全部 12 秒超时，一条都取不回
+//
+// 也就是说这个域只有 IPv6 能取，而 IPv6 的首字节要 2.5~4.0 秒。
+// 全局口径（1s / 3s / 2s）会把四条能用的 IPv6 全部判死 → 8 条候选全灭
+// → 反代 502 → CSS/JS 缺件 → 页面乱序。所以只放宽这一个域，其余域沿用全局口径。
+const (
+	assetTCPTimeout    = 2 * time.Second // 实测 v6 建连最长 1228ms
+	assetHeaderTimeout = 5 * time.Second // 实测 v6 首字节最长 3996ms
+	assetProbeBudget   = 6 * time.Second  // 整程：3996ms + 正文余量
+	assetEnumBudget    = 10 * time.Second // 整圈窗口：单条最长 6s 且要二次确认，8s 会卡在边界上
+)
+
+// isStaticAssetHost 判断是否静态资源域（githubassets 及其子域）。
+func isStaticAssetHost(domain string) bool {
+	d := strings.ToLower(strings.TrimSuffix(domain, "."))
+	return d == "githubassets.com" || strings.HasSuffix(d, ".githubassets.com")
+}
+
+// probeLimits 给出该域实测的三段上限：TCP 建连、等响应头、单条整程。
+func probeLimits(domain string) (tcp, hdr, total time.Duration) {
+	if isStaticAssetHost(domain) {
+		return assetTCPTimeout, assetHeaderTimeout, assetProbeBudget
+	}
+	return portScanTimeout, httpsScanTimeout, probeBudget
+}
 
 // metaSeedIPs 是 api.github.com 的已知地址，用来在设备解析还不通时直接打（不发 SNI + Host 头）。
 var metaSeedIPs = []string{"20.205.243.168", "20.205.243.166"}
@@ -275,6 +320,16 @@ func normIPs(ips []string) []string {
 // path 是这次要实测的真实请求路径（反代失败重测时传当前那条 URL 的 Path）；
 // 空串按 "/" 处理。
 func (e *engine) probeFirst(domain string, ips []string, conc int, sni, path string) *enumHit {
+	return e.probeFirstWithin(domain, ips, conc, sni, path, 0)
+}
+
+// probeFirstWithin 是 probeFirst 的实现体，budget 是这一圈的截止时间。
+//
+// 为什么要把预算交出去：原来每圈各占一个 8 秒窗口，一次现场实测最多三圈串行，
+// 再加两轮退避重测，换网后那一枪最坏要等七十多秒（2026-12-31 实测：客户端
+// 20 秒就断，用户口径是"探测超时当场判定，不要等"）。所以由调用方给总预算，
+// 各圈共用剩余时间，到点即判失败；budget 传 0 时仍按域取默认整圈窗口。
+func (e *engine) probeFirstWithin(domain string, ips []string, conc int, sni, path string, budget time.Duration) *enumHit {
 	// 所有候选来源（53 答案 / 落盘地址 / 官方网段）都从这里进实测，IPv4 与 IPv6
 	// 一起测、按耗时定胜负，不按协议族预设优先级（v6 出站不需要 nat 表，见 normIPs）。
 	ips = normIPs(ips)
@@ -303,7 +358,7 @@ func (e *engine) probeFirst(domain string, ips []string, conc int, sni, path str
 						return
 					}
 					n := int(tried.Add(1))
-					d, pass := e.probeOne(domain, ip, sni, path)
+					d, pass := e.probeOneBody(domain, ip, sni, path, sieveProbeMinBody)
 					if pass {
 						// 二次确认：2026-12-30 实测有地址探针 969ms 通过、反代随即
 						// i/o timeout（github.io / camo 各一次）。测一次通过不算数，
@@ -340,10 +395,17 @@ func (e *engine) probeFirst(domain string, ips []string, conc int, sni, path str
 	}()
 	go func() { wg.Wait() }()
 
+	if budget <= 0 {
+		budget = enumBudget
+		if isStaticAssetHost(domain) {
+			// 该域单条实测 2.5~4.0 秒，二次确认要再走一遍，8 秒窗口会卡边界。
+			budget = assetEnumBudget
+		}
+	}
 	select {
 	case h := <-res:
 		return &h
-	case <-time.After(enumBudget):
+	case <-time.After(budget):
 		return nil
 	}
 }
@@ -360,7 +422,22 @@ func (e *engine) probeFirst(domain string, ips []string, conc int, sni, path str
 // "实测判活、反代 http2 头超时"的错位（githubassets 整批 502）。两边用同一个
 // upstreamALPN()，测出来的才是用户真实会走的那条路。
 func (e *engine) probeOne(domain, ip, sni, path string) (time.Duration, bool) {
+	return e.probeOneBody(domain, ip, sni, path, fetchProbeMinBody)
+}
+
+// probeOneBody 是 probeOne 的实现体：minBody 决定"要真搬回多少正文才算通"。
+// 多路筛选传 sieveProbeMinBody（只挑最快，不把带宽占满），选中那条再传
+// fetchProbeMinBody 走一遍完整校验（见 probeFirst 的二次确认）。
+func (e *engine) probeOneBody(domain, ip, sni, path string, minBody int) (time.Duration, bool) {
 	t0 := time.Now()
+	// 时间口径按域取：静态资源域用放宽口径（见 assetProbeBudget 处的实测记录），
+	// 其余域沿用全局 1s / 3s / 2s。
+	tcpLimit, hdrLimit, totalLimit := probeLimits(domain)
+	// 完整校验（搬满 fetchProbeMinBody）不套筛选的 2 秒：2 秒是"挑最快"的口径，
+	// 只对一条做校验时用它，会把 2.5 秒才搬完 64KB 的可用地址判死（2026-12-31 实机 2460ms）。
+	if minBody >= fetchProbeMinBody && totalLimit < verifyProbeBudget {
+		totalLimit = verifyProbeBudget
+	}
 	if path == "" {
 		path = "/"
 	}
@@ -370,7 +447,7 @@ func (e *engine) probeOne(domain, ip, sni, path string) (time.Duration, bool) {
 	}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			d := net.Dialer{Timeout: portScanTimeout}
+			d := net.Dialer{Timeout: tcpLimit}
 			return d.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
 		},
 		TLSClientConfig: &tls.Config{
@@ -386,14 +463,14 @@ func (e *engine) probeOne(domain, ip, sni, path string) (time.Duration, bool) {
 			},
 		},
 		ForceAttemptHTTP2:     true,
-		TLSHandshakeTimeout:   portScanTimeout,
-		ResponseHeaderTimeout: httpsScanTimeout,
+		TLSHandshakeTimeout:   tcpLimit,
+		ResponseHeaderTimeout: hdrLimit,
 		DisableKeepAlives:     true,
 	}
 	defer tr.CloseIdleConnections()
 	c := &http.Client{
 		Transport: tr,
-		Timeout:   probeBudget,
+		Timeout:   totalLimit,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -411,21 +488,54 @@ func (e *engine) probeOne(domain, ip, sni, path string) (time.Duration, bool) {
 	}
 	defer resp.Body.Close()
 	code := resp.StatusCode
-	if code >= 500 || code == 400 {
+	// 4xx 一律判死：边缘不认这个 Host（404）、拒绝这个签名（403）、资源已删（410），
+	// 换一次请求都不会变好。2026-12-30 实机根因：下载域被配到主站 web 段 20.x，
+	// 那一段对这个 Host 就回 404，而旧判据只把 400 与 5xx 判死，把 404 当"可用"，
+	// 浏览器收到的就是 404。
+	if code >= 400 {
 		return time.Since(t0), false
 	}
-	if code >= 200 && code < 300 {
+	if code >= 300 {
+		// 3xx 不能见头就算通：跟一次 Location，按最终响应判。只跟一次，避免重定向环。
+		loc := resp.Header.Get("Location")
+		if loc == "" {
+			return time.Since(t0), false
+		}
+		next, perr := req.URL.Parse(loc)
+		if perr != nil {
+			return time.Since(t0), false
+		}
+		req2, rerr := http.NewRequestWithContext(req.Context(), http.MethodGet, next.String(), nil)
+		if rerr != nil {
+			return time.Since(t0), false
+		}
+		req2.Header.Set("User-Agent", ghUserAgent)
+		req2.Header.Set("Accept", "*/*")
+		resp2, derr := c.Do(req2)
+		if derr != nil {
+			return time.Since(t0), false
+		}
+		defer resp2.Body.Close()
+		code = resp2.StatusCode
+		if code < 200 || code >= 300 {
+			return time.Since(t0), false
+		}
+		if _, err := io.CopyN(io.Discard, resp2.Body, int64(minBody)); err != nil && err != io.EOF {
+			return time.Since(t0), false
+		}
+	} else if code >= 200 {
 		// 必须真把正文搬回来一段，只拿到响应头不算通。
 		// 2026-12-30 实机：2606:50c0:8003::215 探针 461ms 判活，紧接着反代
 		// read: connection reset by peer 与 dial i/o timeout 连着来 —— 只握个手、
 		// 读一个字节，分辨不出"能传数据"和"只肯给个头"。
-		// 口径：读到 16KB 或正文结束（EOF）任一达成即算通；中途读错误判死。
-		if _, err := io.CopyN(io.Discard, resp.Body, int64(fetchProbeMinBody)); err != nil && err != io.EOF {
+		// 口径：读到 minBody 或正文结束（EOF）任一达成即算通；中途读错误判死。
+		// 筛选传 sieveProbeMinBody（8KB），选中后的完整校验传 fetchProbeMinBody（64KB）。
+		if _, err := io.CopyN(io.Discard, resp.Body, int64(minBody)); err != nil && err != io.EOF {
 			return time.Since(t0), false
 		}
 	}
 	dur := time.Since(t0)
-	if dur > probeBudget {
+	if dur > totalLimit {
 		return dur, false
 	}
 	return dur, true

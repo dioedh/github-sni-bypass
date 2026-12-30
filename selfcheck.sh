@@ -51,10 +51,47 @@ _MARK="$_RUN/selfcheck.$_BOOT"
 if [ -e "$_MARK" ]; then
   exit 0
 fi
-# 单实例：抢不到锁说明另一份正在跑，直接退
+# 单实例：抢不到锁说明另一份正在跑，直接退。
+# 但锁可能是上一次被打断（kill -9、重启、adb 会话断开）留下的死锁：
+# 那种情况下 trap 不会执行，锁目录就一直留着，之后每次开机自检都撞锁、静默跳过，
+# 结论文件永远停在旧版本上（2026-12-31 实测：装 493 却读到 491 那次的结论）。
+# 所以锁里记 pid 与时间；抢不到时先判持有者是否还活着、锁是否已老化，
+# 确认是死锁才清掉重抢，活锁一律不碰。
 _LOCK="$_RUN/selfcheck.lock"
-mkdir "$_LOCK" 2>/dev/null || exit 0
-trap 'rmdir "$_LOCK" 2>/dev/null' EXIT INT TERM
+_LOCK_TTL=300
+
+# 锁的持有进程还活着吗（没写 pid 或 pid 已死都算不活）
+_lock_holder_alive() {
+  _p=$(cat "$_LOCK/pid" 2>/dev/null)
+  [ -n "$_p" ] || return 1
+  kill -0 "$_p" 2>/dev/null || return 1
+  return 0
+}
+
+# 锁是不是死的：持有者已不在，且锁本身已经老过 TTL 才认死。
+# 老化的意义：有人刚建了锁、还没来得及写 pid 的那一瞬间不能被误清。
+_lock_is_stale() {
+  if _lock_holder_alive; then
+    return 1
+  fi
+  _now=$(date +%s 2>/dev/null)
+  _mt=$(stat -c %Y "$_LOCK" 2>/dev/null)
+  [ -n "$_now" ] || return 1
+  [ -n "$_mt" ] || return 1
+  [ $((_now - _mt)) -ge "$_LOCK_TTL" ] || return 1
+  return 0
+}
+
+if ! mkdir "$_LOCK" 2>/dev/null; then
+  if _lock_is_stale; then
+    rm -rf "$_LOCK" 2>/dev/null
+    mkdir "$_LOCK" 2>/dev/null || exit 0
+  else
+    exit 0
+  fi
+fi
+echo "$$" > "$_LOCK/pid" 2>/dev/null
+trap 'rm -rf "$_LOCK" 2>/dev/null' EXIT INT TERM
 
 _VER=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n 1)
 _UP0=$(cut -d. -f1 /proc/uptime 2>/dev/null)
@@ -68,6 +105,8 @@ _OKS=0
 _TIMEBOX=20
 # 取回项要等网络就绪并真取页面，单独给更长上限
 _TIMEBOX_FETCH=150
+# 换网恢复项：等引擎消费标记（含一趟 30s ticker）+ 恢复窗口 100s，留余量
+_TIMEBOX_SWITCH=150
 
 # _item [-t 秒] <名称> <命令...>   —— 退出码 0 记 OK，否则记 FAIL
 # 失败时把 diag 诊断并进说明列：结论里直接带"是哪一环断的"，不用再登设备逐项翻
@@ -97,9 +136,10 @@ _item() {
 }
 
 # ---- 检查项：从下面开始按顺序加 ----
-# 只留两项功能判据（2026-12-30 重定，旧的存在性七项已删）：
+# 只留三项功能判据（2026-12-31 加第三项；旧的存在性七项已于 2026-12-30 删）：
 #   1 接管在位：流量进得来
 #   2 取回可用：进来了出得去（首页 + 页面真实引用的静态资源）
+#   3 换网恢复：换了网络还能自己回到可用（模块自带 refresh.now 入口打标 + 限时取回）
 # 引擎进程、端口、证书、上游地址这些前提条件不进判据，失败时由 diag 附在说明里。
 
 # 1) 接管在位：GHFAST 挂在 nat OUTPUT，链内地址覆盖清单域达到下限，且无重复地址
@@ -107,6 +147,12 @@ _item '接管在位' sh "$MODDIR/lib/probe.sh" redirect
 
 # 2) 取回可用：等网络就绪后，引擎走本机 443 取首页并抽样 3 条 githubassets 资源
 _item -t "$_TIMEBOX_FETCH" '取回可用' sh "$MODDIR/lib/probe.sh" fetch
+
+# 3) 换网恢复：打一次换网等价标记（refresh.now → markStale），等引擎消费后限时取回
+#    真断网（关 WiFi / 开 WiFi）不进这一项：自检每次开机都跑，切网会把用户网络切断一次，
+#    且 Android 的 WiFi 重连时间不可控，失败时可能把手机留在没网状态。
+#    真切换由 PC 侧验收轮发起（先切网、再跑本项），本项只验"标记之后能不能回到可用"。
+_item -t "$_TIMEBOX_SWITCH" '换网恢复' sh "$MODDIR/lib/probe.sh" switch
 
 # ---- 检查项到此结束 ----
 

@@ -69,6 +69,29 @@ type engine struct {
 	// 每域上一次实测通过的地址（只在进程内，不落盘）。连不通就当场丢掉重测。
 	liveMu sync.Mutex
 	liveUp map[string]liveUp
+	// 网络在线状态：由内核网络事件驱动刷新（netState，见 redirect_watch.go）。
+	// 本地没网（飞行模式 / 断网）时必须先把「没网」和「上游死」分开：
+	// 没网时一律不判上游死、不作废缓存、不枚举，否则缓存会被全判无效、还白耗电。
+	netMu     sync.Mutex
+	netOnline bool
+	netKey    string
+	// 每域最近一次重测的时刻：同一域失败风暴里 5 秒内只重测一次，避免几十个资源同时失败
+	// 时并发打出 16×N 条探测连接。
+	retryMu sync.Mutex
+	retryAt map[string]time.Time
+	// 每域最近一次后台评优的时刻：评优要在同域另外多测两条候选，一个域每次冷启动只跑一轮，
+	// 60 秒内不重复（换网清空后本来就会重新冷启动，不需要另加触发）。
+	evalMu sync.Mutex
+	evalAt map[string]time.Time
+	// 每域正在跑的对冲请求数：同一域最多 2 条并行对冲，防止首屏几十个资源把请求翻倍。
+	hedgeMu sync.Mutex
+	hedgeN  map[string]int
+
+	// 每域正在进行的那一轮实测：同一域的并发实测合并成一轮（probeOnce），
+	// 避免首屏几十个请求同时首访一个域时各自打一轮枚举。
+	probeMu sync.Mutex
+	probing map[string]*probeCall
+
 	snapMu sync.RWMutex
 	snap      map[string][]string // 上一次运行解析到的地址（落盘，重启后解析不到时用）
 	snapDirty bool
@@ -95,6 +118,16 @@ type engine struct {
 	mirrorTrKey   string
 	mirrorIPList  []string
 	mirrorIPExp   time.Time
+	// 运行期在线开关：action.sh 的 + / - 只写 <state>/mirror.mode，
+	// 引擎请求期按 1 秒缓存读它，切换不重启进程、不断 443 监听、不重建连接池。
+	mirrorModeOn  bool
+	mirrorModeExp time.Time
+	// 两个下载域的边缘地址（公共 DNS over TCP 的结果），按域缓存 5 分钟。
+	// 只有 isDownloadHost 为真的域会读写它，其它域仍走「跟随设备 53」那条路径。
+	dlMu sync.Mutex
+	dlIP map[string]dlEntry
+	// 下载域整圈实测失败的时刻（1 分钟内不再重测，直接落镜像）。
+	dlFail map[string]time.Time
 	logMu         sync.Mutex
 	logFile       *os.File
 }
@@ -122,6 +155,7 @@ func main() {
 		confPath  = flag.String("conf", "", "域名/IP 配置目录（默认 <MODDIR>/conf）")
 		probeDo   = flag.String("probe", "", "对本地 443 用该域名做一次真实 TLS 校验")
 		upCheck   = flag.String("upcheck", "", "诊断：直连该域名上游，打印根证书数量与握手结果")
+		stagesDo  = flag.String("stages", "", "诊断：把该域每条候选拆成 TCP/TLS/首字节/正文 四段计时")
 		addrsDo   = flag.Bool("addrs", false, "打印各受管域当下的解析地址（重定向规则集的地址来源）")
 		fetchDo   = flag.String("fetch", "", "自检：经本机 443 反代取回该 URL，打印状态码与首字节耗时")
 		fetchPage = flag.String("fetchpage", "", "自检：取回该页面并抽样其静态资源，验资源能不能真回来")
@@ -135,6 +169,14 @@ func main() {
 		liveUp:     map[string]liveUp{},
 		epSni:      map[string]string{},
 		state:      *stateDir,
+		retryAt:    map[string]time.Time{},
+		evalAt:     map[string]time.Time{},
+		hedgeN:     map[string]int{},
+		probing:    map[string]*probeCall{},
+		dlIP:       map[string]dlEntry{},
+		// 先按「有网」起步：netlink 一有事件会立刻用内核真实状态覆盖它，
+		// 开机早期没有事件时也不能因为状态未知就拒绝服务。
+		netOnline: true,
 	}
 
 	if *initCA {
@@ -158,6 +200,11 @@ func main() {
 
 	if *upCheck != "" {
 		upstreamCheck(*upCheck)
+		return
+	}
+
+	if *stagesDo != "" {
+		stagesCheck(*stagesDo)
 		return
 	}
 

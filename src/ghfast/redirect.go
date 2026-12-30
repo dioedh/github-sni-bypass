@@ -4,8 +4,10 @@ package main
 //
 // 口径（用户 2026-12-30 拍定）：
 //   - 模块不再往 /etc/hosts 写任何受管域，别人模块（AdGuard）读 hosts 拿到的是干净内容；
-//   - 只把「GitHub 地址集合」的 443 重定向到本机引擎，范围精确到 GitHub，别的流量一律不碰；
-//   - 地址集合来自各受管域当下的解析结果 + 请求期实测已通过的地址，不展开官方网段、不落表；
+//   - 只把「GitHub 的地址范围」的 443 重定向到本机引擎，别的流量一律不碰；
+//   - 地址范围 = 权威段表（meta.json 的 web/pages）里非 /32 的 IPv4 段（主干，
+//     浏览器连段内哪一条都在链内、不看 DNS 脸色）+ 段外的解析地址与请求期实测地址
+//     （覆盖 api、assets 这类落在段外的域）；不写 /etc/hosts、不落额外的表；
 //   - 规则由引擎自己装（redirect_watch.go）：启动建一次、网络事件驱动重建、空了就补，
 //     不做「开机装一次就再也不管」；
 //   - 模块自己去连上游的那一路流量由链首 `-m owner --uid-owner 0 -j RETURN` 放走
@@ -17,16 +19,79 @@ import (
 	"net"
 	"os"
 	"sort"
+	"strings"
 	"sync/atomic"
 )
 
 // redirectChain4 是模块自建的 nat 链（本机内核对 IPv6 nat 支持不全，只做 IPv4）。
 const redirectChain4 = "GHFAST"
 
+// authorityHost 是「这条规则来自权威段主干」的标记，只用于日志与计数，不是真实域名。
+const authorityHost = "authority"
+
 // addrRow 是一条「地址 + 它属于哪个受管域」的对应关系。
 type addrRow struct{ ip, host string }
 
-// collectAddrs 取各受管域当下的 IPv4 地址：按域名排序（输出稳定）、IP 全局去重。
+// authorityCIDRs 从权威段表（meta.json 的 web/pages）取「非 /32 的 IPv4 段」，
+// 当作劫持范围的主干。口径（用户 2026-12-31 拍定）：浏览器连到段内哪一条都在链内，
+// 不看 DNS 当下回哪一条。2026-12-31 实测：流量下运营商 DNS 回 140.82.112.3/114.3 轮转，
+// 而模块跟随 53 拿到的答案固定是 20.247.166.64（AdGuard 缓存），两边一分叉就整段绕过
+// 模块直连，主域卡死；WiFi 恰好撞上同一批地址才秒上。
+// 只取 web + pages：2026-12-31 实测这份表 web 里 81 条 IPv4 大段就是 GitHub 的全部边缘段
+// （4 条自有 /20、/22 加 77 个 Azure /28，20.247.166.64/28 正在其中），pages 全 /32 不必铺，
+// api 的 4 条已被 web 覆盖。表里那几百条 Azure 碎段在 hooks 等字段，不属于本模块范围，不取。
+func (e *engine) authorityCIDRs() []string {
+	e.metaMu.Lock()
+	m := e.metaDoc
+	e.metaMu.Unlock()
+	if m == nil {
+		return nil
+	}
+	all := make([]string, 0, len(m.Web)+len(m.Pages))
+	all = append(all, m.Web...)
+	all = append(all, m.Pages...)
+	var out []string
+	seen := map[string]bool{}
+	for _, c := range all {
+		_, n, err := net.ParseCIDR(strings.TrimSpace(c))
+		if err != nil || n.IP.To4() == nil {
+			continue
+		}
+		if ones, _ := n.Mask.Size(); ones == 32 {
+			continue
+		}
+		s := n.String()
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+// authoritySpans 把 authorityCIDRs 解析成网段，供「这条地址是否已被段覆盖」判重用。
+func (e *engine) authoritySpans() []*net.IPNet {
+	var spans []*net.IPNet
+	for _, c := range e.authorityCIDRs() {
+		if _, n, err := net.ParseCIDR(c); err == nil {
+			spans = append(spans, n)
+		}
+	}
+	return spans
+}
+
+// inSpans 判断地址是否已落在某个权威段内（段内不必再单独铺一条规则）。
+func inSpans(spans []*net.IPNet, p net.IP) bool {
+	for _, n := range spans {
+		if n.Contains(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// collectAddrs 取劫持范围的完整集合：权威段主干在前，段外的解析地址在后。
 // IPv6 一律不取：本机内核没有 ip6tables nat 表，规则写了也不生效。
 // 第二个返回值是「当下一个地址都解析不出来的受管域数」，调用方用它判断是否还没覆盖全。
 func (e *engine) collectAddrs() ([]addrRow, int) {
@@ -36,6 +101,10 @@ func (e *engine) collectAddrs() ([]addrRow, int) {
 	}
 	sort.Strings(hosts)
 	var rows []addrRow
+	spans := e.authoritySpans()
+	for _, c := range e.authorityCIDRs() {
+		rows = append(rows, addrRow{ip: c, host: authorityHost})
+	}
 	seen := map[string]bool{}
 	missing := 0
 	for _, h := range hosts {
@@ -46,6 +115,9 @@ func (e *engine) collectAddrs() ([]addrRow, int) {
 				continue
 			}
 			got = true
+			if inSpans(spans, p) {
+				continue
+			}
 			if seen[ip] {
 				continue
 			}
@@ -83,7 +155,12 @@ func (e *engine) ruleAdd(ip string) {
 	// （2026-12-30 实测 ip6tables -t nat 报 Table does not exist），v6 地址写进来
 	// 必然 host/network not found。注意这只是「拦截层」的边界：v6 地址照样可以
 	// 作为反代上游被 dial，两件事互不影响，所以选路层不对 v6 做任何预设。
-	if p := net.ParseIP(ip); p == nil || p.To4() == nil {
+	p := net.ParseIP(ip)
+	if p == nil || p.To4() == nil {
+		return
+	}
+	// 段内地址已由权威段规则覆盖，不再单独铺一条：整链条数才不会随解析抖动膨胀。
+	if inSpans(e.authoritySpans(), p) {
 		return
 	}
 	// 与整链重建共用同一把锁：两边同时 -F/-A 会把同一批地址各加一遍。

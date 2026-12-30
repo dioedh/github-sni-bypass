@@ -73,6 +73,16 @@ func (r endpointRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	// SNI 跟着域名走：req.Host 是保留下来的原始域名，用它取该域自己的 SNI，
 	// 不能按端点取（同端点被多域共用时会串，见 endpointFor 注释）。
 	host := strings.ToLower(strings.TrimSuffix(req.Host, "."))
+	// 首字节对冲只对无请求体的方法：GET/HEAD 天然幂等，重发一份不产生副作用。
+	// 目的就是砍掉"TCP 通、HTTP 静默"这种僵尸地址带来的等满 5 秒才换人的白屏。
+	if (req.Method == http.MethodGet || req.Method == http.MethodHead) && r.e.online() {
+		return r.roundTripHedged(req, host)
+	}
+	return r.roundTripOnce(req, host)
+}
+
+// roundTripOnce 是「发一次 → 真取不回就当场重测换人再发一次」的原始路径。
+func (r endpointRT) roundTripOnce(req *http.Request, host string) (*http.Response, error) {
 	resp, err := r.e.transportForEndpoint(req.URL.Host, host).RoundTrip(req)
 	if err == nil {
 		return resp, nil
@@ -89,10 +99,107 @@ func (r endpointRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	addr, _ := r.e.rematerialize(host, req.URL.Path)
 	if addr == "" {
-		return nil, err
+		// 这个域刚被重测过（5 秒防抖），说明换人已经在别处完成或正在进行。
+		// 先挂到正在进行的那一轮上等结果（有界），别让同批并发请求各自 502；
+		// 没有正在测的才只读缓存，缓存里空就快速失败，不让每个请求各测一遍。
+		if addr = r.e.joinProbe(host, 3*time.Second); addr == "" {
+			if addr, _ = r.e.cachedUpstream(host); addr == "" {
+				return nil, err
+			}
+		}
 	}
 	req.URL.Host = net.JoinHostPort(addr, "443")
 	return r.e.transportForEndpoint(req.URL.Host, host).RoundTrip(req)
+}
+
+// roundTripHedged 是首字节对冲：请求发出 1 秒还没拿到响应头，就向另一条候选并行发同一请求，
+// 先到者胜、另一条取消。用户 2026-12-30 拍定阈值 1 秒、每域并行上限 2 条。
+func (r endpointRT) roundTripHedged(req *http.Request, host string) (*http.Response, error) {
+	// 同一域并发对冲闸：首屏几十个资源同时慢下来时，不加这道闸就是请求整体翻倍。
+	if !r.e.hedgeAcquire(host) {
+		return r.roundTripOnce(req, host)
+	}
+	defer r.e.hedgeRelease(host)
+
+	ctx := req.Context()
+	type out struct {
+		resp *http.Response
+		err  error
+		alt  bool
+	}
+	ch := make(chan out, 2)
+
+	// 第一份：走当前缓存端点，立刻发（内部含失败即重测换人）。
+	gen1 := req.Clone(ctx)
+	go func() {
+		resp, err := r.roundTripOnce(gen1, host)
+		ch <- out{resp: resp, err: err}
+	}()
+
+	timer := time.NewTimer(hedgeDelay)
+	defer timer.Stop()
+	select {
+	case first := <-ch:
+		return first.resp, first.err
+	case <-timer.C:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	curIP := req.URL.Host
+	if h, _, err := net.SplitHostPort(curIP); err == nil {
+		curIP = h
+	}
+	altIP, _ := r.e.pickAlternate(host, curIP)
+	if altIP == "" {
+		// 没有第二条候选：退回等第一份，不做无意义的翻倍。
+		first := <-ch
+		return first.resp, first.err
+	}
+
+	altCtx, altCancel := context.WithCancel(ctx)
+	defer altCancel()
+	gen2 := req.Clone(altCtx)
+	gen2.Body = nil
+	gen2.URL.Host = net.JoinHostPort(altIP, "443")
+	r.e.logf("对冲：%s 首字节 1 秒未到，并行改试 %s", host, altIP)
+	go func() {
+		resp, err := r.e.transportForEndpoint(gen2.URL.Host, host).RoundTrip(gen2)
+		ch <- out{resp: resp, err: err, alt: true}
+	}()
+
+	remaining, lastErr := 2, error(nil)
+	for remaining > 0 {
+		select {
+		case x := <-ch:
+			remaining--
+			if x.resp != nil {
+				altCancel()
+				if x.alt {
+					r.e.logf("对冲：%s 由备选 %s 胜出", host, altIP)
+				}
+				// 落败的那份若稍后才返回，把它的正文关掉，避免连接泄漏。
+				go func() {
+					select {
+					case y := <-ch:
+						if y.resp != nil {
+							y.resp.Body.Close()
+						}
+					case <-time.After(5 * time.Second):
+					}
+				}()
+				return x.resp, nil
+			}
+			lastErr = x.err
+			if x.alt {
+				// 备选也取不回：后台把这个域立刻重测一遍，别让缓存里留着慢地址。
+				go r.e.rematerializeAsync(host, req.URL.Path)
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
 }
 
 // ServeHTTP 是 443 的入口（http.Server 的 Handler）。
@@ -116,11 +223,16 @@ func (e *engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "relay mode", http.StatusNotImplemented)
 		return
 	}
-	// 下载域（objects / release-assets）走镜像站代取：资源 URL 留在原域，
-	// 字节由本进程从镜像站取回后回吐（照 上一代版本 的 RS_MIRROR_HARD）。
-	// 镜像这条路失败就落回下面的直连反代，不阻断。
-	if e.isMirrorHost(host) && e.serveMirror(w, r, host) {
-		return
+	// 下载域（objects / release-assets）两条腿互为备用：
+	//   镜像开 → 先走镜像站代取，镜像失败（站不可达 / 3xx 指向站外）就落直连；
+	//   直连模式下 → 先走直连，拿不到可用上游时由 ErrorHandler 回镜像。
+	// 两条腿各有一次机会，靠 mirrorTriedKey 标记避免来回打转。
+	// 资源 URL 留在原域、字节由本进程取回后回吐（照 上一代版本 的 RS_MIRROR_HARD）。
+	if e.isDownloadHost(host) && e.mirrorEnabled() {
+		if e.serveMirror(w, r, host) {
+			return
+		}
+		r = r.WithContext(context.WithValue(r.Context(), mirrorTriedKey{}, true))
 	}
 	e.proxyFor(host).ServeHTTP(w, r)
 }
@@ -146,6 +258,17 @@ func (e *engine) proxyFor(host string) *httputil.ReverseProxy {
 		ErrorLog:      log.New(engLogWriter{e}, "", 0),
 		FlushInterval: 100 * time.Millisecond,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			// 下载域的另一条腿：直连没拿到可用上游（或真取不回内容）时，改用镜像站代取。
+			// 这里用 mirrorFallbackOn（不看 mirror.mode）：手动选 direct 只是「直连先走」，
+			// 兜底这条腿必须还在，否则该请求只能 502。
+			// 镜像已经在入口那条腿试过就不再回，避免两边来回打转。
+			if e.isDownloadHost(host) && e.mirrorFallbackOn() {
+				if v, _ := r.Context().Value(mirrorTriedKey{}).(bool); !v {
+					if e.serveMirror(w, r, host) {
+						return
+					}
+				}
+			}
 			// 浏览器自己取消的请求不是故障（Firefox 的 collector 上报之类），
 			// 照 上游实现 不逐条记日志：一页能刷上万行，把整机 IO 拖慢。
 			if err != nil && !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "context canceled") {
@@ -162,7 +285,7 @@ func (e *engine) proxyDirector(host string) func(*http.Request) {
 	return func(req *http.Request) {
 		// URL.Host 用上游端点，这样 Transport 的池 key 就是「IP:Port」，
 		// 与 Titanium 的 UpStreamEndPoint 同粒度；Host 头保留原域名，GitHub 按它路由。
-		ep, _ := e.endpointFor(host)
+		ep, _ := e.endpointFor(host, req.URL.Path)
 		req.URL.Scheme = "https"
 		req.URL.Host = ep
 		req.Host = host
@@ -175,11 +298,11 @@ func (e *engine) proxyDirector(host string) func(*http.Request) {
 
 // endpointFor 返回该域这次要连的上游端点 "ip:443" 与连它时的 SNI。
 //
-// 没有表：每次取都先看上一次实测通过的那条还连得上（真连一次 443），连得上就用它；
-// 连不上就当场重新实测（官方网段 / 该域在 53 上的解析，并发连打，首通即用）。
+// 没有表：第一次访问该域时现场实测一条（官方网段 / 该域在 53 上的解析，并发连打，首通即用），
+// 之后直接复用缓存，不再在请求路径上做 TCP 探测；缓存地址真取不回内容才作废换人。
 // 不落盘、不预扫、不建候选池。
-func (e *engine) endpointFor(host string) (string, string) {
-	if ip, sni := e.liveUpstream(host); ip != "" {
+func (e *engine) endpointFor(host, path string) (string, string) {
+	if ip, sni := e.liveUpstream(host, path); ip != "" {
 		ep := net.JoinHostPort(ip, "443")
 		e.epMu.Lock()
 		// 键必须带域名：同一个 Fastly 端点（185.199.108.0/22）会被 githubassets、

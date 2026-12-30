@@ -62,9 +62,59 @@ func (e *engine) loadMirrorConfig() {
 		names = append(names, h)
 	}
 	e.logf("下载域镜像：站=%s 域=%s", e.mirrorStation, strings.Join(names, ","))
+	// 运行期开关的初始态：镜像开。文件存在且写着 direct 时才关，
+	// 所以老用户不建这个文件、行为与之前完全一致。
+	e.mirrorModeOn = true
+	e.mirrorModeExp = time.Time{}
+}
+
+// mirrorSwitchOn 读运行期开关。文件 <state>/mirror.mode 首行小写比较：
+//   direct / off / 0  = 下载域走自己的反代（现场实测官方 IP）
+//   mirror / on / 1   = 下载域交镜像站代取（默认，文件不存在也按这个）
+//
+// 1 秒缓存：一次 stat 加几十字节读，40 并发下也就每秒一次 IO，不会成为请求路径上的开销；
+// 换来的是 action.sh 写完文件后下一枪就按新模式走，不用重启引擎、不断线。
+func (e *engine) mirrorSwitchOn() bool {
+	e.mirrorMu.Lock()
+	defer e.mirrorMu.Unlock()
+	now := time.Now()
+	if now.Before(e.mirrorModeExp) {
+		return e.mirrorModeOn
+	}
+	on := true
+	if e.state != "" {
+		if b, err := os.ReadFile(e.state + "/mirror.mode"); err == nil {
+			switch strings.ToLower(strings.TrimSpace(string(b))) {
+			case "direct", "off", "0":
+				on = false
+			}
+		}
+	}
+	if on != e.mirrorModeOn {
+		if on {
+			e.logf("下载方式切换：镜像站（%s）", e.mirrorStation)
+		} else {
+			e.logf("下载方式切换：官方 IP 直连（镜像层关闭）")
+		}
+	}
+	e.mirrorModeOn = on
+	e.mirrorModeExp = now.Add(time.Second)
+	return on
 }
 
 func (e *engine) mirrorEnabled() bool {
+	if e.mirrorStation == "" || len(e.mirrorHard) == 0 {
+		return false
+	}
+	return e.mirrorSwitchOn()
+}
+
+// mirrorFallbackOn 是「镜像腿能不能当兜底用」，只看配置、不看运行期开关。
+//
+// 手动切到 direct 的语义是「先走直连」，不是「把兜底拆掉」：直连这条腿
+// 拿不到可用边缘时，请求只剩镜像这一条路，否则只能回 502。
+// 两条腿互为备用（双向），每请求每条腿最多一次，靠 mirrorTriedKey 防打转。
+func (e *engine) mirrorFallbackOn() bool {
 	return e.mirrorStation != "" && len(e.mirrorHard) > 0
 }
 
@@ -74,6 +124,22 @@ func (e *engine) isMirrorHost(host string) bool {
 	}
 	return e.mirrorHard[strings.ToLower(strings.TrimSuffix(host, "."))]
 }
+
+// isDownloadHost 判断是不是那两个下载域，与运行期开关无关。
+//
+// 直连模式下它们同样是「只有镜像站代取才有意义」的域：实测证明主站 web 段
+// 不托管这两个 Host（用它必得 404），53 给的那几条也不一定服务它们。
+// 所以判据不能被 mirror.mode 关掉，否则直连模式又会把请求配到错的边缘上。
+func (e *engine) isDownloadHost(host string) bool {
+	return e.mirrorHard[strings.ToLower(strings.TrimSuffix(host, "."))]
+}
+
+// mirrorTriedKey 是「这条请求已经走过镜像腿」的上下文标记。
+//
+// 下载域的两条腿互为备用：镜像失败落直连、直连拿不到可用上游回镜像。
+// 不标记的话两边会互相调用来回打转（镜像失败→直连失败→又回镜像），
+// 所以同一请求内每条腿最多走一次。
+type mirrorTriedKey struct{}
 
 // mirrorIPs 解析镜像站地址，v4/v6 都收。
 // 列表不再按协议族筛选：下面的 mirrorTransport 是多条并行竞速拨号、谁快用谁、

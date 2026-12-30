@@ -48,7 +48,7 @@ if ($doBump) {
     # 封版名（<主> 系特殊版 / <主> 系最终版）不做数字递增：它是终态标签，
     # 版本推进只走 versionCode，写回时保留原字样，只换括号里的版数。
     # 不认这个形式就会在下面 [int]'6 系特殊版' 直接抛 InvalidArgument，打包停在第一段。
-    if ($bare -match '^(\d+\s*系(最终版|特殊版)|\d+(?:\.\d+){1,2}\s+\S+)$') {
+    if ($bare -match '^(\d+\s*系(最终预览版|最终版|特殊版)|\d+(?:\.\d+){1,2}\s+\S+)$') {
         $code = $code + 1
         $ver = $bare
     } else {
@@ -89,7 +89,7 @@ if (-not (Test-Path -LiteralPath $DistDir)) { New-Item -ItemType Directory -Path
 # 打出来的包立刻被自己的检查判 FAIL，等于一条规则把另一条堵死。
 # 封版名是例外：check.ps1 认的是 <id>-<主> 系特殊版 (N).zip，再加 v 会被判认不出命名。
 $bareVer = $ver -replace '^v', ''
-$zipPath = if ($bareVer -match '^(\d+\s*系(最终版|特殊版)|\d+(?:\.\d+){1,2}\s+\S+)$') {
+$zipPath = if ($bareVer -match '^\d+\s*系(最终预览版|最终版|特殊版)$') {
     Join-Path $DistDir ("{0}-{1} ({2}).zip" -f $id, $bareVer, $code)
 } else {
     Join-Path $DistDir ("{0}-v{1} ({2}).zip" -f $id, $bareVer, $code)

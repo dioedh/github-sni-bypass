@@ -139,7 +139,7 @@ if (-not (Test-Path -LiteralPath $propPath)) {
         # 封版名：允许「<数字> 系最终版」这种不带点分的语义化写法（模块生命周期结束时用），
         # 以及「<点分版本> <语义名>」这种带语义后缀的写法（如 6.8.3 内部重构版，作者指定）。
         # 剥离展示文字后仍按数字分段校验，不允许借它绕过数字规则。
-        if ($verText -match '^\d+\s*系(最终版|特殊版)$') { $verText = ($verText -split '\s+')[0] }
+        if ($verText -match '^\d+\s*系(最终预览版|最终版|特殊版)$') { $verText = ($verText -split '\s+')[0] }
         elseif ($verText -match '^(\d+(?:\.\d+){1,2})\s+\S+$') { $verText = $Matches[1] }
         $segs = $verText -split '\.'
         $bad = @()
@@ -1404,7 +1404,7 @@ if ($null -eq $selfTest) {
 $distDir2 = Join-Path $Root 'dist'
 if (Test-Path -LiteralPath $distDir2) {
     $odd2 = @(Get-ChildItem -LiteralPath $distDir2 -Filter *.zip -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notmatch '(-v\d+\.\d+\.\d+|-\d+\s*系(最终版|特殊版)|-\d+(?:\.\d+){1,2}\s+\S+)(\s*\(\d+\))?\.zip$' })
+        Where-Object { $_.Name -notmatch '(-v\d+\.\d+\.\d+|-\d+\s*系(最终预览版|最终版|特殊版)|-v\d+(?:\.\d+){1,2}\s+\S+)(\s*\(\d+\))?\.zip$' })
     # 包名后缀里的 (N) 也必须等于 versionCode：包名是给人和更新源看的第二处展示，同样不许漂移。
     # 只对「本次产出的那个包」对账：R31 要求 dist 历史版本全部保留，而历史包后缀对应的是它自己
     # 那一版的 versionCode；拿当前 versionCode 去比，每次升版本都会把历史包全判红，唯一能过的
@@ -1422,7 +1422,7 @@ if (Test-Path -LiteralPath $distDir2) {
             $suffix = [int]$Matches[1]
             $verTag = ''
             if ($z.Name -match '-v(\d+\.\d+\.\d+)') { $verTag = $Matches[1] }
-            elseif ($z.Name -match '-(\d+(?:\.\d+){1,2})\s+\S+') { $verTag = $Matches[1] }
+            elseif ($z.Name -match '-v?(\d+(?:\.\d+){1,2})\s+\S+') { $verTag = $Matches[1] }
             # 版本标签对不上当前 version（历史包）或认不出标签（封版名）：后缀归它自己那一版，不按当前口径判。
             if ($verTag -eq '' -or ($curVer -ne '' -and $verTag -ne $curVer)) { continue }
             if ($suffix -ne [int]$prop['versionCode']) { $badPack += $z.Name }
