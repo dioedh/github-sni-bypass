@@ -58,8 +58,8 @@ Magisk / KernelSU 模块：给 GitHub 相关域名在本机开一条证书反代
 2 小时重取一次），按段并发枚举，逐条现场实测：能不能真把该域内容送回来、延迟是否正常。
 测出来就立刻写进重定向规则集；测不出就当场判死换下一条，绝不复用死地址。
 
-**8. 自检链**
-每次开机 `boot-completed.sh` 拉一次 `selfcheck.sh`（同一 `boot_id` 只跑一次），结论落
+**8. 开机拉起与自检链**
+开机由 `service.sh` 拉起引擎与守护进程，打点落 `run/svc.start`；每次开机 `boot-completed.sh` 拉一次 `selfcheck.sh`（同一 `boot_id` 只跑一次），结论落
 `/data/adb/github-sni-bypass/run/selfcheck.txt`。判据只有两项：
 `接管在位`（规则挂上且地址覆盖达标、无重复）、`取回可用`（引擎走本机 443 真取 github.com 首页，
 2xx / 正文 ≥100KB / 首字节 ≤3s，并抽 3 条页面引用的 githubassets 资源全 2xx）。
