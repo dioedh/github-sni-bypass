@@ -11,7 +11,7 @@
 
 - 本次为用户明确指令的预览版上传，跳过了发布规范第三节第 0 条的三遍检测（用户 2026-12-31：「不用测，直接上传就行了，这是预览版」）。替代证据：同一份包装机后真重启，`accept.ps1` 9 项 0 失败，`run/selfcheck.txt` 三项全通过（20s），随后手动重跑三项仍全通过（26s）；`check.ps1` 0 失败、`release-check.ps1` 0 失败 1 项警告（`docs`/`system`/`zygisk` 三个目录为文档与占位，`build.ps1` 排除表已明确排除）。
 - WARN 说明：`check.ps1` 的「已升 N 个版本未上传仓库」在本条发布后即失效。
-- 平台侧落点：tag `v6-系最终预览版`（git 引用名不许空格，版本名里的空格用连字符替代），Release 标记为 prerelease。**GitHub 会把 Release 资产名强制归一化成 ASCII**：本地包名 `github-sni-bypass-6 系最终预览版 (495).zip` 上传后变成 `github-sni-bypass-6.495.zip`（中文与括号被剥掉、分隔符归成点），改名接口也不接受中文，属平台限制，不是打包问题。回读三项：下载 200、大小 3312954 B、SHA256 `dcba947837e0…129b2`，与本地一致；API 侧 `state=uploaded`、`digest=sha256:dcba947837e0…129b2` 同值。
+- 平台侧落点：tag `v6-系最终预览版`（git 引用名不许空格，版本名里的空格用连字符替代），Release 标记为 prerelease。**GitHub 会把 Release 资产名强制归一化成 ASCII**：本地包名 `github-sni-bypass-6 系最终预览版 (495).zip` 上传后变成 `github-sni-bypass-6.495.zip`（中文与括号被剥掉、分隔符归成点），改名接口也不接受中文，属平台限制，不是打包问题。回读三项：下载 200、大小 3312953 B、SHA256 `ffa47cc1e313…63dd`，与本地一致；API 侧 `state=uploaded`、`digest=sha256:ffa47cc1e313…63dd` 同值。该包在对齐发布提交后重打一次：`build-info.txt` 的 `commit` 由打包装机时的 `e051286` 修正为 `fc2a3bd`，否则线上资产记的提交号指不到它自己的源码；资产已替换并回读通过，版本号与 `versionCode` 未变（同一版本返工不升号）。
 
 **回滚计划**
 
