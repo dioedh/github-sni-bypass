@@ -28,8 +28,11 @@ foreach ($l in $lines) {
     if ($l -match '^\s*([A-Za-z0-9_.-]+)\s*=(.*)$') { $prop[$Matches[1]] = $Matches[2].Trim() }
 }
 $id = $prop['id']
-$ver = $prop['version']
+# 版本号后的 (N) 是历史版本数（= versionCode）的展示位：进位、算包名都只用裸版本，
+# 后缀在写回 module.prop 与出包时按新的 versionCode 补，旧格式（不带后缀）也能直接接。
+$ver = ($prop['version'] -replace '\s*\(\d+\)\s*$', '').Trim()
 $code = [int]$prop['versionCode']
+
 
 # ---- 3. 版本递增（除最高位外每段一位，超 9 进位；versionCode +1）----
 # 骨架模板自己（不在 modules\ 下）绝不写回版本：否则 clone 出来打一次包，
@@ -41,9 +44,17 @@ if ($doBump) {
     # version 允许带 v 前缀（v1.2.3），check.ps1 就是这么判的。
     # 递增只在裸数字上做，前缀原样保留，否则 [int]'v1' 会直接抛异常。
     $vp = if ($ver -cmatch '^v') { 'v' } else { '' }
-    $parts = @(($ver -replace '^v', '') -split '\.')
+    $bare = ($ver -replace '^v', '') -replace '\s*\(\d+\)\s*$', ''
+    # 封版名（<主> 系特殊版 / <主> 系最终版）不做数字递增：它是终态标签，
+    # 版本推进只走 versionCode，写回时保留原字样，只换括号里的版数。
+    # 不认这个形式就会在下面 [int]'6 系特殊版' 直接抛 InvalidArgument，打包停在第一段。
+    if ($bare -match '^(\d+\s*系(最终版|特殊版)|\d+(?:\.\d+){1,2}\s+\S+)$') {
+        $code = $code + 1
+        $ver = $bare
+    } else {
     # 末位加 1，段值超过 9 就归零向高位进。最高位没有上限：
     # 9.9.9 -> 10.0.0，段数不变，不额外加段。
+    $parts = @($bare -split '\.')
     $i = $parts.Count - 1
     while ($i -ge 0) {
         $n = [int]$parts[$i] + 1
@@ -53,9 +64,10 @@ if ($doBump) {
     }
     $ver = $vp + ($parts -join '.')
     $code = $code + 1
+    }
 
     $newLines = foreach ($l in $lines) {
-        if ($l -match '^\s*version\s*=') { "version=$ver" }
+        if ($l -match '^\s*version\s*=') { "version=$ver ($code)" }
         elseif ($l -match '^\s*versionCode\s*=') { "versionCode=$code" }
         else { $l }
     }
@@ -75,8 +87,13 @@ if (-not (Test-Path -LiteralPath $DistDir)) { New-Item -ItemType Directory -Path
 # 包名统一带 v：R31 与 check.ps1 第 27 段只认 <id>-v<版本>.zip。
 # module.prop 里写 1.2.3 还是 v1.2.3 都归一到同一个名字，否则清单少写一个 v，
 # 打出来的包立刻被自己的检查判 FAIL，等于一条规则把另一条堵死。
+# 封版名是例外：check.ps1 认的是 <id>-<主> 系特殊版 (N).zip，再加 v 会被判认不出命名。
 $bareVer = $ver -replace '^v', ''
-$zipPath = Join-Path $DistDir ("{0}-v{1}.zip" -f $id, $bareVer)
+$zipPath = if ($bareVer -match '^(\d+\s*系(最终版|特殊版)|\d+(?:\.\d+){1,2}\s+\S+)$') {
+    Join-Path $DistDir ("{0}-{1} ({2}).zip" -f $id, $bareVer, $code)
+} else {
+    Join-Path $DistDir ("{0}-v{1} ({2}).zip" -f $id, $bareVer, $code)
+}
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
 
 # 排除按"规则"来，不靠文件名清单：清单法漏一个名字，那个文件就会跟着包上手机。

@@ -469,7 +469,14 @@ function Resolve-ProbeResult {
         $detail = ($bad | Select-Object -First 3 | ForEach-Object { "$($_.Name)：$($_.Msg)" }) -join '；'
         return @{ Level = 'FAIL'; Msg = ("{0} 项中 {1} 项失败：{2}" -f $items.Count, $bad.Count, $detail) }
     }
-    if ($null -ne $R.Rc -and $R.Rc -ne 0) {
+    # 退出码行必须存在：协议要求脚本末尾 echo "__RC__$?"。
+    # 缺这一行说明脚本根本没跑到结尾（adb 掉线、被 kill、sh 语法错），
+    # 这时前面打出来的几条结果不能当结论——否则「只打出 2 项」会被判成
+    # "2 项全部通过"（2026-12-30 实机踩到：开机回线抖动把 6 项截成 2 项，报绿）。
+    if ($null -eq $R.Rc) {
+        return @{ Level = 'FAIL'; Msg = ("输出不完整：{0} 项结果之后没有 __RC__ 退出码行，脚本没跑到结尾（掉线/被杀/语法错），不能当通过" -f $items.Count) }
+    }
+    if ($R.Rc -ne 0) {
         return @{ Level = 'FAIL'; Msg = ("{0} 项都报 OK，但脚本退出码是 {1}，前后矛盾" -f $items.Count, $R.Rc) }
     }
     return @{ Level = 'PASS'; Msg = ("{0} 项全部通过：{1}" -f $items.Count, $names) }

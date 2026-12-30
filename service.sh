@@ -84,17 +84,18 @@ if [ -n "$_ID" ]; then
   export STATE
   # 与 post-fs-data 同一口径：证书挂载实现是旧模块 上一代版本 原样搬入，配置从 conf/config.conf 取。
   [ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
-  # 云端加速配置开关要在引擎进程的环境里（引擎读 GHRP_CLOUD），source 之后必须 export。
-  export GHRP_CLOUD
   # 443 转发模式（引擎读 GHRP_MODE）：http＝反代+连接池，relay＝字节直通回退。
   export GHRP_MODE
   # 下载域镜像（引擎读 GHRP_MIRROR_HARD / GHRP_MIRROR_STATION）：照 上一代版本 的 RS_MIRROR_HARD。
   export GHRP_MIRROR_HARD GHRP_MIRROR_STATION
   if [ -f "$MODDIR/lib/hosts.sh" ]; then
     . "$MODDIR/lib/hosts.sh"
-    hosts_install
+    hosts_restore
   fi
-  # ---- 引擎尽早起：hosts 一钉定，443 就必须有人应答 ----
+  # ---- 接管：重定向规则由引擎自己装（src/ghfast/redirect_watch.go）----
+  # 启动建一次 → 内核网络事件驱动重建 → 规则为空时 30 秒补一次。
+  # 脚本侧不再扮演安装角色：以前在这里建一次导致两路并发叠规则，且开机没网就只装 0 条。
+  # ---- 引擎尽早起：重定向规则一装，443 就必须有人应答 ----
   # post-fs-data 已经把域名钉到回环，如果这里先挂证书（146×2 张 + certack，几秒），
   # 这段时间 443 没人听，开机后立刻打开 GitHub 就是连接被拒。
   # 引擎只依赖 CA 目录与 conf，不依赖系统证书库挂载，所以放在 hosts 之后、证书之前，
@@ -118,6 +119,10 @@ if [ -n "$_ID" ]; then
       done
     ) &
     _ENGINE_PID=$!
+    # 引擎已在后台循环里拉起（443 先有人应答），这里不再建重定向规则。
+    # 规则地址要靠逐域实测拿，而开机 2 秒时 53 还没起、-addrs 一条都测不出来，
+    # 装出来的链只有 owner RETURN（2026-12-30 实测：真重启后 GitHub 全程直连）。
+    # 建规则的唯一执行点是 boot-completed.sh（系统开机完成、网络就绪之后）。
   fi
   if [ -f "$MODDIR/lib/cacert.sh" ]; then
     . "$MODDIR/lib/cacert.sh"

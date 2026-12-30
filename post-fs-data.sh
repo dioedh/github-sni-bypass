@@ -49,9 +49,10 @@ _UP=$(cut -d. -f1 /proc/uptime 2>/dev/null)
 [ -n "$_ID" ] && echo "$_BOOT $_UP" > "$_RUN/pfd.start" 2>/dev/null
 # ---- 打点结束 ----
 
-# ---- 业务：hosts 钉定 + 系统证书库装配 ----
-# 顺序不能反：先让域名指向回环（zygote 起来后立刻按 hosts 解析），
-# 再把 CA 挂进 init 命名空间，保证第一批应用起来时信任链已经就位。
+# ---- 业务：撤掉旧的 hosts 钉定 + 系统证书库装配 ----
+# 接管方式已改为 iptables 精确重定向（lib/redirect.sh），系统 hosts 必须保持干净：
+# 上一版把受管域 bind 挂到回环，别人模块读 hosts 会拿到回环地址，必须在这里撤掉。
+# 证书挂载照旧，保证第一批应用起来时信任链已经就位。
 if [ -n "$_ID" ]; then
   STATE=/data/adb/$_ID
   export STATE
@@ -60,7 +61,7 @@ if [ -n "$_ID" ]; then
   [ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
   if [ -f "$MODDIR/lib/hosts.sh" ]; then
     . "$MODDIR/lib/hosts.sh"
-    hosts_install
+    hosts_restore
   fi
   if [ -f "$MODDIR/lib/cacert.sh" ]; then
     . "$MODDIR/lib/cacert.sh"

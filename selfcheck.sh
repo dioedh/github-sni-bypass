@@ -66,15 +66,23 @@ _OKS=0
 
 # 每项上限（秒）：超时直接判 FAIL，不把开机拖住
 _TIMEBOX=20
+# 取回项要等网络就绪并真取页面，单独给更长上限
+_TIMEBOX_FETCH=150
 
-# _item <名称> <命令...>   —— 退出码 0 记 OK，否则记 FAIL
+# _item [-t 秒] <名称> <命令...>   —— 退出码 0 记 OK，否则记 FAIL
+# 失败时把 diag 诊断并进说明列：结论里直接带"是哪一环断的"，不用再登设备逐项翻
 _item() {
+  _tb=$_TIMEBOX
+  if [ "$1" = "-t" ]; then
+    _tb=$2
+    shift 2
+  fi
   _name=$1
   shift
   # 名称不许带竖线：结论是 `名称|状态|说明` 三段制，名称里再出现 | 会让读结论的一方切错列
   _name=$(printf '%s' "$_name" | tr '|' '_')
   if command -v timeout >/dev/null 2>&1; then
-    if timeout "$_TIMEBOX" "$@" >/dev/null 2>&1; then _r=OK; else _r=FAIL; fi
+    if timeout "$_tb" "$@" >/dev/null 2>&1; then _r=OK; else _r=FAIL; fi
   else
     if "$@" >/dev/null 2>&1; then _r=OK; else _r=FAIL; fi
   fi
@@ -83,32 +91,22 @@ _item() {
     echo "$_name|OK|通过" >> "$_OUT"
   else
     _FAIL=$((_FAIL + 1))
-    echo "$_name|FAIL|退出码非 0 或超时（上限 ${_TIMEBOX}s）" >> "$_OUT"
+    _d=$(sh "$MODDIR/lib/probe.sh" diag 2>/dev/null | tr '\n' ' ' | tr '|' '/')
+    echo "$_name|FAIL|退出码非 0 或超时（上限 ${_tb}s）；诊断 ${_d}" >> "$_OUT"
   fi
 }
 
 # ---- 检查项：从下面开始按顺序加 ----
+# 只留两项功能判据（2026-12-30 重定，旧的存在性七项已删）：
+#   1 接管在位：流量进得来
+#   2 取回可用：进来了出得去（首页 + 页面真实引用的静态资源）
+# 引擎进程、端口、证书、上游地址这些前提条件不进判据，失败时由 diag 附在说明里。
 
-# 1) 模块文件：清单可读
-_item '模块文件' test -r "$MODDIR/module.prop"
+# 1) 接管在位：GHFAST 挂在 nat OUTPUT，链内地址覆盖清单域达到下限，且无重复地址
+_item '接管在位' sh "$MODDIR/lib/probe.sh" redirect
 
-# 2) 数据目录：自己的数据目录可写（写不进去说明权限或挂载有问题）
-_item '数据目录' test -w "$_RUN"
-
-# 3) 引擎与域名清单在位
-_item '反代引擎' sh "$MODDIR/lib/probe.sh" engine
-
-# 4) hosts 钉定：系统生效的 hosts 里有 127.0.0.1 github.com
-_item 'hosts钉定' sh "$MODDIR/lib/probe.sh" hosts
-
-# 5) 证书入库：CA 指纹文件在系统证书库里
-_item '证书入库' sh "$MODDIR/lib/probe.sh" cert
-
-# 6) 443 监听：内核 LISTEN 里有 127.0.0.1:443 或 [::1]:443
-_item '443监听' sh "$MODDIR/lib/probe.sh" listen
-
-# 7) 本地 TLS：用系统证书库校验一次叶证书（验信任链，不验端口）
-_item '本地TLS' sh "$MODDIR/lib/probe.sh" tls
+# 2) 取回可用：等网络就绪后，引擎走本机 443 取首页并抽样 3 条 githubassets 资源
+_item -t "$_TIMEBOX_FETCH" '取回可用' sh "$MODDIR/lib/probe.sh" fetch
 
 # ---- 检查项到此结束 ----
 

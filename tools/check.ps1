@@ -1,5 +1,5 @@
-﻿# 模块基线 · 打包前静态检查
-# suite: 48
+# 模块基线 · 打包前静态检查
+# suite: 49
 # 用法: .\tools\check.ps1 [-Root <模块目录>]
 param([string]$Root = '')
 
@@ -133,16 +133,31 @@ if (-not (Test-Path -LiteralPath $propPath)) {
         # 强行要求裸数字会让所有历史模块在检查里常红，反而盖住真正的问题。
         # 除最高位外每段只允许一位数字（超 9 向高位进），这是硬规则。
         # 最高位例外：9.9.9 进位后是 10.0.0，硬卡一位会把正常递增判成违规。
-        $verText = $prop['version'] -replace '^v', ''
-        # 封版名：允许「<数字> 系最终版」这种不带点分的语义化写法（模块生命周期结束时用）。
+        # 版本号后的 (N) 是历史版本数（= versionCode）的展示位，不参与分段判定：
+        # 先剥掉再按数字段校验，不许借它绕过数字规则。裸版本才是包名、tag、update.json 用的那个。
+        $verText = ($prop['version'] -replace '^v', '') -replace '\s*\(\d+\)\s*$', ''
+        # 封版名：允许「<数字> 系最终版」这种不带点分的语义化写法（模块生命周期结束时用），
+        # 以及「<点分版本> <语义名>」这种带语义后缀的写法（如 6.8.3 内部重构版，作者指定）。
         # 剥离展示文字后仍按数字分段校验，不允许借它绕过数字规则。
-        if ($verText -match '^\d+\s*系最终版$') { $verText = ($verText -split '\s+')[0] }
+        if ($verText -match '^\d+\s*系(最终版|特殊版)$') { $verText = ($verText -split '\s+')[0] }
+        elseif ($verText -match '^(\d+(?:\.\d+){1,2})\s+\S+$') { $verText = $Matches[1] }
         $segs = $verText -split '\.'
         $bad = @()
         if ($segs.Count -gt 0 -and $segs[0] -notmatch '^\d+$') { $bad += $segs[0] }
         for ($si = 1; $si -lt $segs.Count; $si++) { if ($segs[$si] -notmatch '^\d$') { $bad += $segs[$si] } }
         if ($bad.Count -eq 0) { Add-Result 'OK' "version 分段合规: $($prop['version'])" }
         else { Add-Result 'FAIL' "version 除最高位外每段只能一位数字(0-9)，超 9 需进位（9.9.9 进位为 10.0.0）: $($prop['version'])" }
+        # 括号里的历史版本数必须等于 versionCode：展示副本不绑死就会漂移，
+        # 绑死之后它只是 versionCode 的显示，不是第二个计数器（版数真源永远只有 versionCode）。
+        if ($prop['version'] -match '\((\d+)\)\s*$' -and $prop.ContainsKey('versionCode')) {
+            $shown = [int]$Matches[1]
+            $codev = [int]$prop['versionCode']
+            if ($shown -eq $codev) { Add-Result 'OK' "版本号后缀版本数与 versionCode 一致: ($shown)" }
+            else { Add-Result 'FAIL' "版本号后缀 ($shown) 与 versionCode $codev 不一致：历史版本数只能等于 versionCode" }
+        }
+        elseif ($prop.ContainsKey('versionCode')) {
+            Add-Result 'WARN' "version 没带历史版本数后缀，模块卡片上看不到版数；建议写成 version=1.0.0 ($($prop['versionCode']))"
+        }
     }
     if ($prop.ContainsKey('versionCode')) {
         if ($prop['versionCode'] -match '^\d+$') { Add-Result 'OK' "versionCode: $($prop['versionCode'])" }
@@ -1372,7 +1387,7 @@ if ($null -eq $selfTest) {
     }
     if ($null -ne $probeTxt) {
         $miss = @()
-        foreach ($k in @('零引用', 'shell 语法', '单实例', 'IPv6', '卸载', '套层', '逆序', '.tmp_', 'Start-Sleep', '学习表', '两套并存', '跨模块', '真重启', '编译入口', '方言', '世界可写', '非 0755', 'SELinux 上下文', '工具清单', '缺工具补齐能力', '仓库里躺着工具本体', '索引手抄套件号')) {
+        foreach ($k in @('零引用', 'shell 语法', '单实例', 'IPv6', '卸载', '套层', '逆序', '.tmp_', 'Start-Sleep', '学习表', '两套并存', '跨模块', '真重启', '编译入口', '方言', '世界可写', '非 0755', 'SELinux 上下文', '工具清单', '缺工具补齐能力', '仓库里躺着工具本体', '版本号后缀', '索引手抄套件号')) {
             if ($probeTxt -notmatch [regex]::Escape($k)) { $miss += $k }
         }
         if ($miss.Count -gt 0) {
@@ -1389,9 +1404,35 @@ if ($null -eq $selfTest) {
 $distDir2 = Join-Path $Root 'dist'
 if (Test-Path -LiteralPath $distDir2) {
     $odd2 = @(Get-ChildItem -LiteralPath $distDir2 -Filter *.zip -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notmatch '(-v\d+\.\d+\.\d+|-\d+\s*系最终版)\.zip$' })
+        Where-Object { $_.Name -notmatch '(-v\d+\.\d+\.\d+|-\d+\s*系(最终版|特殊版)|-\d+(?:\.\d+){1,2}\s+\S+)(\s*\(\d+\))?\.zip$' })
+    # 包名后缀里的 (N) 也必须等于 versionCode：包名是给人和更新源看的第二处展示，同样不许漂移。
+    # 只对「本次产出的那个包」对账：R31 要求 dist 历史版本全部保留，而历史包后缀对应的是它自己
+    # 那一版的 versionCode；拿当前 versionCode 去比，每次升版本都会把历史包全判红，唯一能过的
+    # 办法是删历史包——R31 明令禁止。所以按包名里的版本标签与当前 version 比对，只认当前那一份。
+    $badPack = @()
+    if ($prop.ContainsKey('versionCode') -and $prop['versionCode'] -match '^\d+$') {
+        $curVer = ''
+        if ($prop.ContainsKey('version')) {
+            $curVer = ("$($prop['version'])" -replace '\s*\(\d+\)\s*$', '' -replace '^\s*v', '').Trim()
+            # 带语义后缀的封版名（如 6.8.3 内部重构版）对账时只取前面的点分版本
+            if ($curVer -match '^(\d+(?:\.\d+){1,2})\s+\S+$') { $curVer = $Matches[1] }
+        }
+        foreach ($z in @(Get-ChildItem -LiteralPath $distDir2 -Filter *.zip -File -ErrorAction SilentlyContinue)) {
+            if ($z.Name -notmatch '\((\d+)\)\.zip$') { continue }
+            $suffix = [int]$Matches[1]
+            $verTag = ''
+            if ($z.Name -match '-v(\d+\.\d+\.\d+)') { $verTag = $Matches[1] }
+            elseif ($z.Name -match '-(\d+(?:\.\d+){1,2})\s+\S+') { $verTag = $Matches[1] }
+            # 版本标签对不上当前 version（历史包）或认不出标签（封版名）：后缀归它自己那一版，不按当前口径判。
+            if ($verTag -eq '' -or ($curVer -ne '' -and $verTag -ne $curVer)) { continue }
+            if ($suffix -ne [int]$prop['versionCode']) { $badPack += $z.Name }
+        }
+    }
+    if ($badPack.Count -gt 0) {
+        Add-Result 'FAIL' ("包名后缀版本数与 versionCode 不一致：" + (($badPack | Select-Object -First 6) -join '、') + "；包名里的 (N) 只能等于 versionCode " + $prop['versionCode'])
+    }
     if ($odd2.Count -gt 0) {
-        Add-Result 'FAIL' ("dist 里有认不出命名的 zip：" + (($odd2 | Select-Object -First 6 | ForEach-Object { $_.Name }) -join '、') + "；改成 <id>-v<主>.<次>.<修>.zip 或 <id>-<主> 系最终版.zip，或删掉")
+        Add-Result 'FAIL' ("dist 里有认不出命名的 zip：" + (($odd2 | Select-Object -First 6 | ForEach-Object { $_.Name }) -join '、') + "；改成 <id>-v<主>.<次>.<修> (<历史版本数>).zip 或 <id>-<主> 系最终版.zip，或删掉")
     }
 }
 

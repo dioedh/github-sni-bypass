@@ -12,11 +12,11 @@ ver=$(sed -n 's/^version=//p' module.prop 2>/dev/null)
 echo "GitHub SNI Bypass (ciadpi)  $ver"
 echo "------------------------------------------------------------"
 echo "做什么"
-echo "  手机内部给自己搭一条只服务 GitHub 的回环反代：受管域由 hosts 指回本机，"
-echo "  本地自签 CA 终结 TLS，再把请求反代到该域当前的上游地址。"
-echo "  上游地址、端口、SNI 全部照 上游实现的云端加速条目，不自己扫 IP。"
+echo "  手机内部给自己搭一条只服务 GitHub 的回环反代：只把 GitHub 的地址重定向到本机引擎，"
+echo "  本地自签 CA 终结 TLS，再把请求反代到该域当前实测可用的上游地址。"
+echo "  上游地址每次现场实测，不建候选池、不拉任何 IP 表。"
 echo "  下载域（objects / release-assets）改由镜像站代取，资源 URL 仍留在原域。"
-echo "  只接管 GitHub 相关域名，其余流量全部直连；卸载即还原 hosts。"
+echo "  只接管 GitHub 相关地址，其余流量全部直连；不写系统 hosts，卸载即撤规则。"
 echo "------------------------------------------------------------"
 echo "当前状态"
 
@@ -42,12 +42,12 @@ else
   echo "  443 监听    : 未发现"
 fi
 
-# 受管域名与 hosts 落地
+# 受管域名与重定向规则落地
 ndom=$(grep -vc '^[[:space:]]*#' conf/domains.conf 2>/dev/null)
 [ -n "$ndom" ] || ndom=0
-nhosts=$(awk '/# ghfast start/{f=1;next} /# ghfast end/{f=0} f' /system/etc/hosts 2>/dev/null | grep -c .)
-[ -n "$nhosts" ] || nhosts=0
-echo "  受管域名    : $ndom 条（hosts 块内 $nhosts 行）"
+nrule=$(iptables -t nat -S GHFAST 2>/dev/null | grep -c 'REDIRECT --to-ports 443')
+[ -n "$nrule" ] || nrule=0
+echo "  受管域名    : $ndom 条（重定向规则 $nrule 条）"
 
 # 下载域镜像
 station=$(sed -n 's/^GHRP_MIRROR_STATION=//p' conf/config.conf 2>/dev/null | tr -d '"')
@@ -59,15 +59,8 @@ else
   echo "  下载域镜像  : 未启用"
 fi
 
-# 云端条目
-if [ -f "$STATE/accelerate.map" ]; then
-  echo "  云端条目    : $(grep -c . "$STATE/accelerate.map" 2>/dev/null) 条"
-else
-  echo "  云端条目    : 尚无（开机未联网或 GHRP_CLOUD=0）"
-fi
-
 echo "最近日志"
 tail -3 "$STATE/ghfast.log" 2>/dev/null | sed 's/^/  /'
 [ -f "$STATE/ghfast.log" ] || echo "  （暂无日志）"
 echo "------------------------------------------------------------"
-echo "改配置：conf/config.conf（GHRP_MODE=http|relay、GHRP_MIRROR_STATION、GHRP_CLOUD），改完重启生效。"
+echo "改配置：conf/config.conf（GHRP_MODE=http|relay、GHRP_MIRROR_STATION），改完重启生效。"

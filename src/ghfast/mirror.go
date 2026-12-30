@@ -75,29 +75,21 @@ func (e *engine) isMirrorHost(host string) bool {
 	return e.mirrorHard[strings.ToLower(strings.TrimSuffix(host, "."))]
 }
 
-// mirrorIPs 解析镜像站地址，只取 IPv4。
-// 实测（2026-12-29，PKR110，蜂窝/WiFi 同口径）：手机到 gh-proxy.com 的
-// v4 200 / 1.04s，v6 000 / 0.016s（无路由，立刻失败）。所以这里过滤成 v4，
-// 不把必然失败的 v6 地址送进连接池。若站上确实没有 A 记录，才退回全部结果。
+// mirrorIPs 解析镜像站地址，v4/v6 都收。
+// 列表不再按协议族筛选：下面的 mirrorTransport 是多条并行竞速拨号、谁快用谁、
+// 死地址只在本次请求内淘汰，所以 v6 进来了连不上就自然被竞速甩掉，不会拖坏请求。
+// （此前这里硬筛 v4 的依据是当时观测到 v6 000/无路由；2026-12-30 复测本机已有
+//  240e 双栈地址、ping6 正常，那个观测前提已经不成立，不该继续当死规矩。）
 func (e *engine) mirrorIPs() []string {
 	e.mirrorMu.Lock()
 	defer e.mirrorMu.Unlock()
 	if len(e.mirrorIPList) > 0 && time.Now().Before(e.mirrorIPExp) {
 		return e.mirrorIPList
 	}
-	all := e.lookupHost(e.mirrorStation)
-	var v4 []string
-	for _, ip := range all {
-		if p := net.ParseIP(ip); p != nil && p.To4() != nil {
-			v4 = append(v4, ip)
-		}
-	}
-	if len(v4) == 0 {
-		v4 = all
-	}
-	e.mirrorIPList = v4
+	list := normIPs(e.lookupHost(e.mirrorStation))
+	e.mirrorIPList = list
 	e.mirrorIPExp = time.Now().Add(60 * time.Second)
-	return v4
+	return list
 }
 
 // mirrorTransport 取连镜像站的出站 Transport：按 IP 列表缓存（列表变了就换一份），

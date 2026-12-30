@@ -10,7 +10,6 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/rsa"
@@ -18,7 +17,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
-	"encoding/json"
 	"encoding/pem"
 	"flag"
 	"fmt"
@@ -48,34 +46,8 @@ const (
 	// 卡在 2s 会让「1.4/2.2s 能成的那次」被判失败、白换下一条。
 	upConnTimeout  = 1500 * time.Millisecond
 	upTLSHandshake = 3 * time.Second
-	// 同一次请求内最多试几条上游候选：首选（列表第一条）连不上才往下走，跨族也算。
-	// WiFi 上第一条 IPv6 就成，永远走不到第二条；蜂窝上 IPv6 被整段 reset 时
-	// 靠它在几十毫秒内落到 IPv4，不让整页资源排队等超时。
-	// 取 4 而不是 3：同族地址常常有 4 个，名额太小会把另一族的余地挤掉，
-	// 只剩一条跨族候选时，那条再抖一下就整页失败。
-	upCandidates = 4
-	probeTimeout = 8 * time.Second
-	// 域 → 上游端点的缓存有效期。上游实现的 OnRequest 每个请求都重新走
-	// GetReverseProxyIp 解析、没有跨请求 IP 缓存；这里必须同样短，否则浏览器
-	// 重试时会被塞回刚才已经连不上的那个 IP，只能干等缓存过期（实测：CSS 首次
-	// 打 185.199.108.154 失败后重试仍打同一 IP，页面就一直无样式）。
-	// 1 秒只用来合并同一瞬间的并发请求，不做跨轮记忆。
-	endpointTTL = 1 * time.Second
+	probeTimeout   = 8 * time.Second
 )
-
-type epEntry struct {
-	ep  string
-	sni string
-	exp time.Time
-}
-
-// candEntry 是「某个域这一秒内还能换成哪些端点」（含端口，按解析顺序，不含首选那条）。
-// 换候选本身只发生在一次请求内、用完就丢；这里暂存一秒只是为了不让整页几十个资源
-// 各查一遍 DNS。TTL 取 endpointTTL，IP 变了自然过期。
-type candEntry struct {
-	eps []string
-	exp time.Time
-}
 
 type engine struct {
 	caCert *x509.Certificate
@@ -88,9 +60,16 @@ type engine struct {
 	domains   map[string]bool
 	sniRepl   map[string]string   // domains.conf 第二列：连上游时用来替换真名的 SNI（空=不发 SNI）
 	ipRepl    map[string][]string // domains.conf 第三列：配置的上游 IP（对应 上游实现的 ForwardDomainIP，填了就不解析）
-	cloudMu   sync.RWMutex
-	cloud     map[string]cloudUp // 从 上游实现 云端 api/Accelerate/All 拉来的 Github 分组（域名→上游地址+ServerName）
-	snapMu    sync.RWMutex
+	// state 是运行状态目录（-state 参数），拉 meta.json 时要落在这里。
+	state string
+	// 官方网段表 meta.json 的内存副本，2 小时重取一次；它不是候选池，实测仍逐条真连。
+	metaMu  sync.Mutex
+	metaDoc *metaDoc
+	metaAt  time.Time
+	// 每域上一次实测通过的地址（只在进程内，不落盘）。连不通就当场丢掉重测。
+	liveMu sync.Mutex
+	liveUp map[string]liveUp
+	snapMu sync.RWMutex
 	snap      map[string][]string // 上一次运行解析到的地址（落盘，重启后解析不到时用）
 	snapDirty bool
 	// upSess 是连上游时的 TLS 会话缓存。上游实现的反代内核是 Titanium/.NET 的 SslStream，
@@ -105,11 +84,9 @@ type engine struct {
 	proxies map[string]*httputil.ReverseProxy
 	// 连接池按上游端点（IP:Port）共享，粒度照 Titanium 的 UpStreamEndPoint。
 	transports map[string]*http.Transport
-	// 域 → 上游端点缓存（TTL 内复用），IP 变化时自然过期。
-	epMu      sync.Mutex
-	epCache   map[string]epEntry
-	epSni     map[string]string
-	candCache map[string]candEntry
+	// 端点 → 连它时用的 SNI（建 Transport 时读一次）。
+	epMu  sync.Mutex
+	epSni map[string]string
 	// 下载域镜像（照 上一代版本 的 RS_MIRROR_HARD）：站名与域名清单来自 conf/config.conf。
 	mirrorStation string
 	mirrorHard    map[string]bool
@@ -145,7 +122,9 @@ func main() {
 		confPath  = flag.String("conf", "", "域名/IP 配置目录（默认 <MODDIR>/conf）")
 		probeDo   = flag.String("probe", "", "对本地 443 用该域名做一次真实 TLS 校验")
 		upCheck   = flag.String("upcheck", "", "诊断：直连该域名上游，打印根证书数量与握手结果")
-		cloudSync = flag.Bool("cloudsync", false, "诊断：拉一次 上游实现 云端加速配置并打印 Github 分组结果")
+		addrsDo   = flag.Bool("addrs", false, "打印各受管域当下的解析地址（重定向规则集的地址来源）")
+		fetchDo   = flag.String("fetch", "", "自检：经本机 443 反代取回该 URL，打印状态码与首字节耗时")
+		fetchPage = flag.String("fetchpage", "", "自检：取回该页面并抽样其静态资源，验资源能不能真回来")
 	)
 	flag.Parse()
 
@@ -153,9 +132,9 @@ func main() {
 		certs:      map[string]*tls.Certificate{},
 		proxies:    map[string]*httputil.ReverseProxy{},
 		transports: map[string]*http.Transport{},
-		epCache:    map[string]epEntry{},
+		liveUp:     map[string]liveUp{},
 		epSni:      map[string]string{},
-		candCache:  map[string]candEntry{},
+		state:      *stateDir,
 	}
 
 	if *initCA {
@@ -182,15 +161,26 @@ func main() {
 		return
 	}
 
-	if *cloudSync {
-		e.roots = systemRoots()
-		e.syncCloud(*stateDir)
-		e.cloudMu.RLock()
-		for k, v := range e.cloud {
-			fmt.Printf("CLOUD %s -> %s sni=%q\n", k, v.addr, v.sni)
+	if *addrsDo {
+		if err := e.loadConf(*confPath); err != nil {
+			fmt.Fprintf(os.Stderr, "ADDRS_ERR %v\n", err)
+			os.Exit(1)
 		}
-		fmt.Printf("CLOUD_TOTAL=%d\n", len(e.cloud))
-		e.cloudMu.RUnlock()
+		e.addrsDump()
+		return
+	}
+
+	if *fetchDo != "" {
+		if err := fetchOneCheck(*fetchDo); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *fetchPage != "" {
+		if err := fetchPageCheck(*fetchPage); err != nil {
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -374,6 +364,21 @@ func (e *engine) mintLeaf(host string) (*tls.Certificate, error) {
 
 // ---------------------------------------------------------------- 启动 ----
 
+// loadConf 只加载域名清单与两列覆盖配置，供 -addrs 这类不起服务的子命令复用。
+func (e *engine) loadConf(conf string) error {
+	if conf == "" {
+		conf = filepath.Join(modDir(), "conf")
+	}
+	p := filepath.Join(conf, "domains.conf")
+	e.domains = loadDomains(p)
+	e.sniRepl = loadSniRepl(p)
+	e.ipRepl = loadIpRepl(p)
+	if len(e.domains) == 0 {
+		return fmt.Errorf("域名清单为空：%s", p)
+	}
+	return nil
+}
+
 func (e *engine) run(state, conf string) error {
 	if conf == "" {
 		conf = filepath.Join(modDir(), "conf")
@@ -393,13 +398,10 @@ func (e *engine) run(state, conf string) error {
 		return err
 	}
 	e.roots = systemRoots()
-	e.domains = loadDomains(filepath.Join(conf, "domains.conf"))
-	e.sniRepl = loadSniRepl(filepath.Join(conf, "domains.conf"))
-	e.ipRepl = loadIpRepl(filepath.Join(conf, "domains.conf"))
-	e.loadMirrorConfig()
-	if len(e.domains) == 0 {
-		return fmt.Errorf("域名清单为空：%s", filepath.Join(conf, "domains.conf"))
+	if err := e.loadConf(conf); err != nil {
+		return err
 	}
+	e.loadMirrorConfig()
 
 	release, err := acquireLock(filepath.Join(state, "run"))
 	if err != nil {
@@ -413,15 +415,9 @@ func (e *engine) run(state, conf string) error {
 	// 先载入盘上快照，解析主路径全部拿不到时才用它，保证挂载一完成就能连上游。
 	e.loadIpSnap(state)
 	go e.snapLoop(state)
-	// 照 上游实现：启动即拉云端加速配置（匿名明文接口），之后定时刷新；
-	// 拉不到就用盘上上一份，仍没有就退回域名解析，不影响起服务。
-	// GHRP_CLOUD=0 可整体关掉（回到只用 domains.conf + 跟随 53 的行为）。
-	if os.Getenv("GHRP_CLOUD") != "0" {
-		e.loadCloud(state)
-		go e.cloudLoop(state)
-	} else {
-		e.logf("云端配置：已按 GHRP_CLOUD=0 关闭")
-	}
+	// 重定向规则的安装归引擎自己：启动建一次，之后由内核网络事件驱动重建，
+	// 规则为空时每 30 秒补一次（redirect_watch.go）。开机没网也不会整天不接管。
+	go e.startRedirectWatch()
 	if err := e.serve(); err != nil {
 		return err
 	}
@@ -737,54 +733,37 @@ func (e *engine) dialUpstreamTLSProto(host string, protos []string) (*tls.Conn, 
 		return nil, fmt.Errorf("解析不到地址")
 	}
 	ips = public
-	// 照 上游实现 `new IPEndPoint(ip, item.PortId)`：端口也由云端配置给，缺省 443。
-	port := 443
-	if up, ok := e.cloudFor(host); ok && up.port > 0 {
-		port = up.port
+	// 照 上游实现 GetReverseProxyIp + Implementation_DnsAnalysisServiceImpl（`?.First()`）：
+	// 顺序取第一条，不并发赛跑、不失败换下一条——换下一条等于每个请求白付一个握手预算。
+	ip := ips[0]
+	d := net.Dialer{Timeout: upConnTimeout}
+	raw, err := d.Dial("tcp", net.JoinHostPort(ip, "443"))
+	if err != nil {
+		e.logf("上游连不上 %s @ %s：%v", host, ip, err)
+		return nil, err
 	}
-	// 首选仍是列表第一条（照 `?.First()`）；连不上就在本次请求内换下一条，换族也换。
-	// 双网环境下整族地址被对端 reset 时（蜂窝上的 IPv6 就是这样），
-	// 只认第一条等于每条请求都白付一次失败，整页资源排队等超时。
-	var lastErr error
-	for i, ip := range ips {
-		if i >= upCandidates {
-			break
-		}
-		d := net.Dialer{Timeout: upConnTimeout}
-		raw, err := d.Dial("tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
-		if err != nil {
-			lastErr = err
-			e.logf("上游连不上 %s @ %s：%v", host, ip, err)
-			continue
-		}
-		// 照 上游实现 HttpProxyServiceImpl:268-284 ——连上游时改写 ClientHello 的 server_name 扩展：
-		// 配置里给了替代 SNI 就用它替换，没给就整个删掉（Go 里 ServerName 为空即不发送 SNI）。
-		// 同时照 :385-391 OnCertificateValidation 的 e.IsValid = true：删了 SNI 后上游证书的域名
-		// 必然对不上目标域，所以上游证书一律放行，不按域名校验。
-		tc := tls.Client(raw, &tls.Config{
-			ServerName:         e.upstreamSNI(host),
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: true,
-			NextProtos:         protos,
-			// 复用同一域名的 TLS 会话（TLS1.3 PSK），把整条握手的往返省掉。
-			ClientSessionCache: e.sessCache(host),
-		})
-		tHand := time.Now()
-		_ = raw.SetDeadline(time.Now().Add(upTLSHandshake))
-		if herr := tc.Handshake(); herr != nil {
-			raw.Close()
-			lastErr = herr
-			e.logf("上游握手失败 %s @ %s：%v", host, ip, herr)
-			continue
-		}
-		_ = raw.SetDeadline(time.Time{})
-		if ip != ips[0] {
-			e.logf("上游 %s 首选 %s 连不上，换 %s", host, ips[0], ip)
-		}
-		e.logf("上游 %s → %s（握手 %dms）", host, ip, time.Since(tHand).Milliseconds())
-		return tc, nil
+	// 照 上游实现 HttpProxyServiceImpl:268-284 ——连上游时改写 ClientHello 的 server_name 扩展：
+	// 配置里给了替代 SNI 就用它替换，没给就整个删掉（Go 里 ServerName 为空即不发送 SNI）。
+	// 同时照 :385-391 OnCertificateValidation 的 e.IsValid = true：删了 SNI 后上游证书的域名
+	// 必然对不上目标域，所以上游证书一律放行，不按域名校验。
+	tc := tls.Client(raw, &tls.Config{
+		ServerName:         e.upstreamSNI(host),
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: true,
+		NextProtos:         protos,
+		// 复用同一域名的 TLS 会话（TLS1.3 PSK），把整条握手的往返省掉。
+		ClientSessionCache: e.sessCache(host),
+	})
+	tHand := time.Now()
+	_ = raw.SetDeadline(time.Now().Add(upTLSHandshake))
+	if err := tc.Handshake(); err != nil {
+		raw.Close()
+		e.logf("上游握手失败 %s @ %s：%v", host, ip, err)
+		return nil, err
 	}
-	return nil, lastErr
+	_ = raw.SetDeadline(time.Time{})
+	e.logf("上游 %s → %s（握手 %dms）", host, ip, time.Since(tHand).Milliseconds())
+	return tc, nil
 }
 
 // loadSniRepl 读 domains.conf 第二列：`域名 [替代SNI]`。
@@ -844,13 +823,6 @@ func loadIpRepl(path string) map[string][]string {
 // 默认不发，照 上游实现 里 ServerName 为空即 Extensions.Remove("server_name")——这条是之前把 github.com
 // 从 000 拉回 200 的实测结论，不许回退；只有 domains.conf 第二列显式填了名字才替换。
 func (e *engine) upstreamSNI(host string) string {
-	// 云端配置给了 ServerName 就按它改写（上游实现 :268-284），空就是删掉 server_name。
-	if up, ok := e.cloudFor(host); ok {
-		if up.sni == "-" {
-			return ""
-		}
-		return up.sni
-	}
 	h := strings.ToLower(strings.TrimSuffix(host, "."))
 	pick := func(v string) string {
 		if v == "-" {
@@ -880,7 +852,14 @@ func loadDomains(path string) map[string]bool {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		out[strings.ToLower(line)] = true
+		// 只认第一列。domains.conf 是「域名 [替代SNI] [上游IP]」三列格式，
+		// 整行当域名会造出 "gist.github.com github.com" 这种不存在的名字：
+		// 该域既不会出现在 -addrs 里、也永远解析不出，等于静默丢域（2026-12-30 实测）。
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		out[strings.ToLower(f[0])] = true
 	}
 	return out
 }
@@ -899,40 +878,14 @@ func (e *engine) managed(host string) bool {
 			return true
 		}
 	}
-	// 照 上游实现：受管面来自云端条目的 Hosts，不是本地手写清单。
-	// hosts 已把云端域钉到回环，这里不认就等于把这些域打死（且比不钉更糟）。
-	if _, ok := e.cloudFor(host); ok {
-		return true
-	}
-	e.cloudMu.RLock()
-	defer e.cloudMu.RUnlock()
-	for d := range e.cloud {
-		if d != "" && strings.HasSuffix(h, "."+d) {
-			return true
-		}
-	}
 	return false
 }
 
 func (e *engine) resolveHost(host string) []string {
-	// 云端配置（上游实现 api/Accelerate/All）里有这个域：按它给的上游地址连，不再解析本域。
-	// 这就是 上游实现「配置里给了 ForwardDomainIP 就直连、不查 DNS」的搬法。
-	if up, ok := e.cloudFor(host); ok {
-		// 云端给的是 IP（ForwardDomainIP）就直接连它；给的是转发域名（ForwardDomainName）
-		// 就照 上游实现 GetReverseProxyIp 把它解析出来。不做「连不通再退回本域」这类兜底，
-		// 上游实现 运行时也没有兜底——配置由云端维护，客户端照着连。
-		if net.ParseIP(up.addr) != nil {
-			return []string{up.addr}
-		}
-		if ips := e.lookupHost(up.addr); len(ips) > 0 {
-			return ips
-		}
-		e.logf("云端上游域名 %s 解析不到，退回解析本域 %s", up.addr, host)
-	}
 	return e.lookupHost(host)
 }
 
-// lookupHost 是原解析主路径：跟随设备上监听 53 的解析器，没人应答才用内置 DoH。
+// lookupHost 是解析主路径：唯一跟随设备上监听 53 的解析器。
 func (e *engine) lookupHost(host string) []string {
 	// 配置里给了上游 IP 就直接用（上游实现 ForwardDomainIP 同义），不再解析，避开被污染的答案。
 	if ips, ok := e.ipRepl[host]; ok && len(ips) > 0 {
@@ -944,9 +897,9 @@ func (e *engine) lookupHost(host string) []string {
 		}
 	}
 
-	// 解析主路径：跟随设备上当前监听 53 的解析器。谁接管了 53 就跟谁——
-	// 系统自带的跟随系统，模块接管的跟随模块；不看系统 hosts（已被本模块钉到回环）。
-	// 只有 53 上没人应答时，才用内置的 上游实现 DNS 列表作备选。
+	// 解析主路径：唯一来源——跟随设备上当前监听 53 的解析器。谁接管了 53 就跟谁，
+	// 系统自带的跟随系统，模块接管的跟随模块；不看系统 hosts（已被本模块钉到回环），
+	// 也不内置任何公共 DNS / DoH 预设。
 	var ips []string
 	listeners := port53Listeners()
 	if len(listeners) > 0 {
@@ -956,12 +909,6 @@ func (e *engine) lookupHost(host string) []string {
 		}
 	} else {
 		e.logf("53 上没有监听者")
-	}
-	if len(ips) == 0 {
-		ips = dohLookup(host, e.roots)
-	}
-	if len(ips) == 0 {
-		ips = udpLookupVia(steamppUDP, host)
 	}
 	// 解析主路径全空：用上一次进程解析到并落盘的地址（重启前数据对接重启后）。
 	// 只在拿不到任何答案时兜一下，不影响「每次 OnRequest 重新解析」的口径。
@@ -982,151 +929,26 @@ func (e *engine) lookupHost(host string) []string {
 
 // ---------------------------------------------------------------- 上游地址 ----
 
-type dohEndpoint struct {
-	ip     string
-	sni    string
-	path   string
-	dohKey string
-}
-
-// dohEndpoints 的顺序照 上游实现 移动端非系统代理那条路径：
-// HttpProxyServiceImpl.GetReverseProxyIp 里 !IsWindows && !IsSystemProxy 走的是
-// AnalysisDomainIpByAliDns，即 AliDNS 优先；所以这里 Ali 放第一，Dnspod、Google 顺次作备选。
-// 上游实现 用 RFC8484 /dns-query，这里取的是同一批服务商公开的 JSON /resolve 端口，地址与优先级一致。
-var dohEndpoints = []dohEndpoint{
-	{"223.5.5.5", "dns.alidns.com", "/resolve", "name"},
-	{"1.12.12.12", "doh.pub", "/resolve", "name"},
-	{"120.53.53.53", "doh.pub", "/resolve", "name"},
-	{"8.8.8.8", "dns.google", "/resolve", "name"},
-}
-
-type dohAnswer struct {
-	Status int `json:"Status"`
-	Answer []struct {
-		Type int    `json:"type"`
-		Data string `json:"data"`
-	} `json:"Answer"`
-}
-
-func dohLookup(host string, roots *x509.CertPool) []string {
-	for _, ep := range dohEndpoints {
-		ips := queryDoh(ep, host, roots)
-		if len(ips) > 0 {
+// follow53LookupA 只查 A 记录，供枚举/探测取候选地址用。
+// 解析源唯一：设备上当前监听 53 的那个解析器（port53Listeners 读内核 socket 表得到），
+// 不内置任何公共 DNS / DoH 预设，也不读 system hosts——hosts 已被本模块钉到回环。
+func follow53LookupA(host string) []string {
+	for _, srv := range port53Listeners() {
+		if ips := dnsQuery(srv, host, 1); len(ips) > 0 {
 			return ips
 		}
 	}
 	return nil
 }
-
-// DoH 的 Transport 按端点常驻复用：上游实现的 DnsAnalysis 走 HttpClientFactory，
-// 连接是复用的；这里原来每次解析都新建 Transport 再 CloseIdleConnections，
-// 等于每次解析都重做一遍 TCP+TLS 握手，在抖动链路上是纯浪费。
-var (
-	dohMu   sync.Mutex
-	dohTrs  = map[string]*http.Transport{}
-	dohSess = tls.NewLRUClientSessionCache(8)
-)
-
-func dohTransport(ep dohEndpoint, roots *x509.CertPool) *http.Transport {
-	dohMu.Lock()
-	defer dohMu.Unlock()
-	if tr, ok := dohTrs[ep.ip]; ok {
-		return tr
-	}
-	tr := &http.Transport{
-		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			d := net.Dialer{Timeout: 4 * time.Second}
-			raw, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ep.ip, "443"))
-			if err != nil {
-				return nil, err
-			}
-			tc := tls.Client(raw, &tls.Config{
-				ServerName:         ep.sni,
-				MinVersion:         tls.VersionTLS12,
-				RootCAs:            roots,
-				ClientSessionCache: dohSess,
-			})
-			if err := tc.HandshakeContext(ctx); err != nil {
-				raw.Close()
-				return nil, err
-			}
-			return tc, nil
-		},
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          4,
-		MaxIdleConnsPerHost:   2,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   4 * time.Second,
-		ResponseHeaderTimeout: 3 * time.Second,
-	}
-	dohTrs[ep.ip] = tr
-	return tr
-}
-
-// queryDoh 与 上游实现 `Dns.GetHostAddressesAsync(url)?.First()` 同一口径：一次解析
-// 同时拿到 v4+v6，按系统 resolver 的 RFC 6724 顺序，IPv6 排在前，取第一条就是 v6。
-// 2026-12-29 实测（同一份 224273B 的 primer CSS）：
-//
-//	githubdocs.rmbgame.net 的 IPv6 段 2606:50c0:8003::154 → 手机 200 / 1.54s（145KB/s）
-//	它的 IPv4 段 185.199.109.154 → 手机 000 / 15s 超时
-//
-// 此前这里写死 type=A、只收 Type==1，等于每次都选中那条死路，这是「照抄了还不行」的真因。
-func queryDoh(ep dohEndpoint, host string, roots *x509.CertPool) []string {
-	v6 := queryDohType(ep, host, roots, "AAAA", 28)
-	v4 := queryDohType(ep, host, roots, "A", 1)
-	switch {
-	case len(v6) == 0:
-		return v4
-	case len(v4) == 0:
-		return v6
-	}
-	return append(v6, v4...)
-}
-
-func queryDohType(ep dohEndpoint, host string, roots *x509.CertPool, qtype string, want int) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	tr := dohTransport(ep, roots)
-	cl := &http.Client{Transport: tr, Timeout: 4 * time.Second}
-	url := fmt.Sprintf("https://%s/%s?%s=%s&type=%s", ep.ip, strings.TrimPrefix(ep.path, "/"), ep.dohKey, host, qtype)
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil
-	}
-	req.Host = ep.sni
-	req.Header.Set("Accept", "application/dns-json")
-	resp, err := cl.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil
-	}
-	var out dohAnswer
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
-		return nil
-	}
-	var ips []string
-	seen := map[string]bool{}
-	for _, a := range out.Answer {
-		if a.Type != want {
-			continue
-		}
-		ip := strings.TrimSpace(a.Data)
-		if net.ParseIP(ip) == nil || seen[ip] {
-			continue
-		}
-		seen[ip] = true
-		ips = append(ips, ip)
-	}
-	return ips
-}
-
 // ------------------------------------------------ 解析：全局跟随 53 监听者 ----
 
-// port53Listeners 读内核 socket 表，找出当前所有在 53 端口监听的本地地址。
-// 口径：设备上谁接管了 53 就跟随谁——系统自带的跟随系统，模块接管的跟随模块。
+// port53Listeners 给出解析要问的 53 地址，口径是「设备上谁接管了 53 就跟谁」。
+//
+// 2026-12-30 实测：AdGuard 绑的是 127.0.0.1:43483，53 上没有监听 socket，
+// 是 iptables 的 `-A OUTPUT -j ADGUARD` + `--dport 53 -j REDIRECT --to-ports 43483`
+// 把发往 53 的包转给它。所以只读 socket 表找 :0035 会永远为空（这正是 CDN 域一直
+// 拿不到候选、只能靠内置 DoH 的原因）。正确做法是直接问 127.0.0.1:53，让内核去转，
+// 谁接管就落到谁手上；socket 表里若另有绑在具体地址上的解析器，再一并补上。
 func port53Listeners() []string {
 	var out []string
 	seen := map[string]bool{}
@@ -1137,6 +959,7 @@ func port53Listeners() []string {
 		seen[addr] = true
 		out = append(out, addr)
 	}
+	add("127.0.0.1:53")
 	for _, f := range []string{"/proc/net/udp", "/proc/net/udp6"} {
 		b, err := os.ReadFile(f)
 		if err != nil {
@@ -1193,13 +1016,11 @@ func port53Listeners() []string {
 	return out
 }
 
-// steamppUDP：上游实现 DefaultDnsServerList 的 UDP 列表，作为「53 上没人应答」时的备选。
-var steamppUDP = []string{"223.5.5.5:53", "119.29.29.29:53", "114.114.114.114:53"}
 
 func udpLookupVia(servers []string, host string) []string {
 	for _, srv := range servers {
-		// 与 queryDoh 同一口径：先 AAAA 再 A，IPv6 在前（系统 resolver 的 RFC 6724 顺序，
-		// 上游实现 `?.First()` 取到的就是 v6）。只查 A 会永远选中那条不通的 IPv4。
+		// 只问这一个解析器，把 AAAA 与 A 的答案并成一个列表交出去，
+		// 不排协议族优先级——谁能用由后面的实测/试连决定。
 		var ips []string
 		ips = append(ips, dnsQuery(srv, host, 28)...)
 		ips = append(ips, dnsQuery(srv, host, 1)...)
@@ -1351,19 +1172,7 @@ func upstreamCheck(host string) {
 		ips = udpLookupVia(listeners, host)
 	}
 	fmt.Printf("FOLLOW53_IPS=%v\n", ips)
-	if len(ips) == 0 {
-		for _, ep := range dohEndpoints {
-			got := queryDoh(ep, host, pool)
-			fmt.Printf("DOH %s@%s -> %v\n", ep.sni, ep.ip, got)
-			if len(got) > 0 && len(ips) == 0 {
-				ips = got
-			}
-		}
-	}
-	if len(ips) == 0 {
-		ips = udpLookupVia(steamppUDP, host)
-		fmt.Printf("BUILTIN_UDP_IPS=%v\n", ips)
-	}
+
 	for _, ip := range ips {
 		d := net.Dialer{Timeout: dialTimeout}
 		raw, derr := d.Dial("tcp", net.JoinHostPort(ip, "443"))
@@ -1406,7 +1215,7 @@ func probeLocal(host string) error {
 
 func (e *engine) logf(format string, args ...any) {
 	if e.logFile == nil {
-		// 诊断子命令（-cloudsync 等）没有日志文件时打到 stderr，别把失败吞掉。
+		// 诊断子命令没有日志文件时打到 stderr，别把失败吞掉。
 		fmt.Fprintf(os.Stderr, "%s %s\n", time.Now().Format("2006-01-02 15:04:05"), fmt.Sprintf(format, args...))
 		return
 	}

@@ -35,6 +35,16 @@ for _t in /system/etc/hosts /system/etc/security/cacerts /apex/com.android.consc
   [ -n "$_src" ] && _unmounted_ok=0
 done
 
+# 先撤重定向规则，再停进程：规则还挂在 OUTPUT 上而引擎已经被杀，
+# GitHub 的 443 会全部变成连接被拒，比不接管更糟。
+if [ -n "$_modid" ] && [ -f "$MODPATH/lib/redirect.sh" ]; then
+  : "${MODDIR:=$MODPATH}"
+  STATE="/data/adb/$_modid"
+  export STATE
+  . "$MODDIR/lib/redirect.sh"
+  redirect_clear
+fi
+
 # 停掉常驻守护与反代进程（只认本模块路径，不误杀别人的进程）
 for _p in $(pgrep -f "/data/adb/modules/$_modid/bin/ghfast" 2>/dev/null); do
   kill "$_p" 2>/dev/null

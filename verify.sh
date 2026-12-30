@@ -1,11 +1,15 @@
 #!/system/bin/sh
 # ---------------------------------------------------------------------------
-# verify.sh —— 模块效果验收（每条都对应 features.md 里的同名功能）
+# verify.sh —— 模块效果验收（由 PC 发起，深度验收；判据与 selfcheck.sh 同一套）
 #
 # 每行输出：名称|OK|说明   或   名称|FAIL|说明
 # 退出码：  0 = 全部 OK；非 0 = 有 FAIL
 #
-# 判据全部走 lib/probe.sh：自检链与验收共用同一套口径，不在这里另写一份。
+# 只验两项功能判据（2026-12-30 重定，旧的存在性七项已删）：
+#   接管在位 —— 流量进得来：GHFAST 挂在 nat OUTPUT、链内地址覆盖清单域达标、无重复地址
+#   取回可用 —— 进来了出得去：首页 2xx/正文达标/首字节在限内，且页面真实引用的
+#               githubassets 资源抽 3 条全 2xx、首字节在限内
+# 失败时把 diag 诊断打进说明列，用来定位是哪一环断的，不再单列前提项。
 # ---------------------------------------------------------------------------
 : "${MODDIR:=${0%/*}}"
 : "${MODID:=github-sni-bypass}"
@@ -14,45 +18,27 @@
 _PROBE="$MODDIR/lib/probe.sh"
 _rc=0
 
-if test -r "$MODDIR/module.prop"; then
-  echo '模块文件|OK|module.prop 可读'
+# 重定向规则的地址来自逐域实测：系统开机完成（53 能给真答案）之后引擎才测得出地址、
+# 才建得起规则，在那之前 CHAIN 里只有 owner RETURN、一条 REDIRECT 都没有——这是启动顺序，
+# 不是接管失效。所以先给一段就绪窗口再判，窗口内始终测不出来才算 FAIL。
+_rdr=0
+while [ "$_rdr" -lt 90 ]; do
+  sh "$_PROBE" redirect >/dev/null 2>&1 && break
+  sleep 3
+  _rdr=$((_rdr + 3))
+done
+
+if sh "$_PROBE" redirect >/dev/null 2>&1; then
+  echo '接管在位|OK|GHFAST 挂在 nat OUTPUT，链内地址覆盖清单域达标且无重复'
 else
-  echo '模块文件|FAIL|module.prop 不可读'
+  echo "接管在位|FAIL|$(sh "$_PROBE" diag 2>/dev/null | tr '\n' ' ' | tr '|' '/')"
   _rc=1
 fi
 
-if sh "$_PROBE" engine >/dev/null 2>&1; then
-  echo '反代引擎|OK|bin/ghfast 可执行且域名清单非空'
+if sh "$_PROBE" fetch >/dev/null 2>&1; then
+  echo '取回可用|OK|首页 2xx 且正文达标，抽样资源全 2xx'
 else
-  echo '反代引擎|FAIL|bin/ghfast 不可执行或域名清单为空'
-  _rc=1
-fi
-
-if sh "$_PROBE" hosts >/dev/null 2>&1; then
-  echo 'hosts钉定|OK|系统 hosts 含 127.0.0.1 github.com'
-else
-  echo 'hosts钉定|FAIL|系统 hosts 里没有钉定行'
-  _rc=1
-fi
-
-if sh "$_PROBE" cert >/dev/null 2>&1; then
-  echo '证书入库|OK|CA 指纹文件在系统证书库'
-else
-  echo '证书入库|FAIL|系统证书库里找不到 CA 指纹文件'
-  _rc=1
-fi
-
-if sh "$_PROBE" listen >/dev/null 2>&1; then
-  echo '443监听|OK|内核 LISTEN 有 127.0.0.1:443 或 [::1]:443'
-else
-  echo '443监听|FAIL|内核 LISTEN 里没有 443'
-  _rc=1
-fi
-
-if sh "$_PROBE" tls >/dev/null 2>&1; then
-  echo '本地TLS|OK|用系统证书库校验叶证书通过'
-else
-  echo '本地TLS|FAIL|本地 443 的叶证书没通过系统信任链'
+  echo "取回可用|FAIL|$(sh "$_PROBE" diag 2>/dev/null | tr '\n' ' ' | tr '|' '/')"
   _rc=1
 fi
 
