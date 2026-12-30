@@ -55,7 +55,7 @@ ColorOS 定制模块（Magisk / KernelSU）：给 GitHub 相关域名在本机�
 
 **7. 上游网段：来自 GitHub 官方，本模块只做现场实测**
 模块不拉任何第三方 IP 表、不建候选池，也不自己维护任何地址清单。上游网段的唯一来源是
-GitHub 官方公布的权威网段清单 `https://api.github.com/meta`。这份清单**由 GitHub 官方
+GitHub 官方公布的权威网段清单 —— [点开直接看网段表：https://api.github.com/meta](https://api.github.com/meta)。这份清单**由 GitHub 官方
 （GitHub, Inc.）提供并维护**，作用是声明哪些 IP 网段属于 GitHub 自己。
 
 模块只把它当输入用：内存里留一份副本（2 小时重取一次），在这些段内并发枚举，逐条现场实测——
