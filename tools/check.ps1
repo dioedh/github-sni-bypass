@@ -1,5 +1,5 @@
-# 模块基线 · 打包前静态检查
-# suite: 49
+﻿# 模块基线 · 打包前静态检查
+# suite: 50
 # 用法: .\tools\check.ps1 [-Root <模块目录>]
 param([string]$Root = '')
 
@@ -129,35 +129,11 @@ if (-not (Test-Path -LiteralPath $propPath)) {
         else { Add-Result 'FAIL' "id 必须小写、无空格、仅 a-z0-9._- : $($prop['id'])" }
     }
     if ($prop.ContainsKey('version')) {
-        # 允许可选的 v 前缀：v2.6.3 与 2.6.3 都算合规。Magisk 生态普遍带 v，
-        # 强行要求裸数字会让所有历史模块在检查里常红，反而盖住真正的问题。
-        # 除最高位外每段只允许一位数字（超 9 向高位进），这是硬规则。
-        # 最高位例外：9.9.9 进位后是 10.0.0，硬卡一位会把正常递增判成违规。
-        # 版本号后的 (N) 是历史版本数（= versionCode）的展示位，不参与分段判定：
-        # 先剥掉再按数字段校验，不许借它绕过数字规则。裸版本才是包名、tag、update.json 用的那个。
-        $verText = ($prop['version'] -replace '^v', '') -replace '\s*\(\d+\)\s*$', ''
-        # 封版名：允许「<数字> 系最终版」这种不带点分的语义化写法（模块生命周期结束时用），
-        # 以及「<点分版本> <语义名>」这种带语义后缀的写法（如 6.8.3 内部重构版，作者指定）。
-        # 剥离展示文字后仍按数字分段校验，不允许借它绕过数字规则。
-        if ($verText -match '^\d+\s*系(最终预览版|最终版|特殊版)$') { $verText = ($verText -split '\s+')[0] }
-        elseif ($verText -match '^(\d+(?:\.\d+){1,2})\s+\S+$') { $verText = $Matches[1] }
-        $segs = $verText -split '\.'
-        $bad = @()
-        if ($segs.Count -gt 0 -and $segs[0] -notmatch '^\d+$') { $bad += $segs[0] }
-        for ($si = 1; $si -lt $segs.Count; $si++) { if ($segs[$si] -notmatch '^\d$') { $bad += $segs[$si] } }
-        if ($bad.Count -eq 0) { Add-Result 'OK' "version 分段合规: $($prop['version'])" }
-        else { Add-Result 'FAIL' "version 除最高位外每段只能一位数字(0-9)，超 9 需进位（9.9.9 进位为 10.0.0）: $($prop['version'])" }
-        # 括号里的历史版本数必须等于 versionCode：展示副本不绑死就会漂移，
-        # 绑死之后它只是 versionCode 的显示，不是第二个计数器（版数真源永远只有 versionCode）。
-        if ($prop['version'] -match '\((\d+)\)\s*$' -and $prop.ContainsKey('versionCode')) {
-            $shown = [int]$Matches[1]
-            $codev = [int]$prop['versionCode']
-            if ($shown -eq $codev) { Add-Result 'OK' "版本号后缀版本数与 versionCode 一致: ($shown)" }
-            else { Add-Result 'FAIL' "版本号后缀 ($shown) 与 versionCode $codev 不一致：历史版本数只能等于 versionCode" }
-        }
-        elseif ($prop.ContainsKey('versionCode')) {
-            Add-Result 'WARN' "version 没带历史版本数后缀，模块卡片上看不到版数；建议写成 version=1.0.0 ($($prop['versionCode']))"
-        }
+        # 版本号「写法」不再机器校验（2026-12-31 定，见第 27 段删除说明）：
+        # 分段规则、封版名 / 语义后缀的剥离白名单、版本号后 (N) 与 versionCode 的相等关系，全部撤掉。
+        # 写法（点分版本、6 系最终预览版 (495) 这类封版名放哪、括号值取多少）只作口头要求，由人核。
+        # 这里只保留「version 非空可读」，以及下面 versionCode 必须是整数——update.json 对账要用它。
+        Add-Result 'OK' "version: $($prop['version'])"
     }
     if ($prop.ContainsKey('versionCode')) {
         if ($prop['versionCode'] -match '^\d+$') { Add-Result 'OK' "versionCode: $($prop['versionCode'])" }
@@ -1387,7 +1363,7 @@ if ($null -eq $selfTest) {
     }
     if ($null -ne $probeTxt) {
         $miss = @()
-        foreach ($k in @('零引用', 'shell 语法', '单实例', 'IPv6', '卸载', '套层', '逆序', '.tmp_', 'Start-Sleep', '学习表', '两套并存', '跨模块', '真重启', '编译入口', '方言', '世界可写', '非 0755', 'SELinux 上下文', '工具清单', '缺工具补齐能力', '仓库里躺着工具本体', '版本号后缀', '索引手抄套件号')) {
+        foreach ($k in @('零引用', 'shell 语法', '单实例', 'IPv6', '卸载', '套层', '逆序', '.tmp_', 'Start-Sleep', '学习表', '两套并存', '跨模块', '真重启', '编译入口', '方言', '世界可写', '非 0755', 'SELinux 上下文', '工具清单', '缺工具补齐能力', '仓库里躺着工具本体', '版本号写法', '索引手抄套件号')) {
             if ($probeTxt -notmatch [regex]::Escape($k)) { $miss += $k }
         }
         if ($miss.Count -gt 0) {
@@ -1397,44 +1373,15 @@ if ($null -eq $selfTest) {
         }
     }
 }
-# 27) dist 包命名检查（R31）
-#     认不出 -v<主>.<次>.<修>.zip 或封版名 -<主> 系最终版.zip 的包点名，逼人改名或删掉，不设兼容分支。
-#     封版名：version 字段已允许「<主> 系最终版」（见上文封版名规则），dist 命名必须同一口径，
-#     否则封版包一出就被判 FAIL，两条规则自相矛盾。
-$distDir2 = Join-Path $Root 'dist'
-if (Test-Path -LiteralPath $distDir2) {
-    $odd2 = @(Get-ChildItem -LiteralPath $distDir2 -Filter *.zip -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notmatch '(-v\d+\.\d+\.\d+|-\d+\s*系(最终预览版|最终版|特殊版)|-v\d+(?:\.\d+){1,2}\s+\S+)(\s*\(\d+\))?\.zip$' })
-    # 包名后缀里的 (N) 也必须等于 versionCode：包名是给人和更新源看的第二处展示，同样不许漂移。
-    # 只对「本次产出的那个包」对账：R31 要求 dist 历史版本全部保留，而历史包后缀对应的是它自己
-    # 那一版的 versionCode；拿当前 versionCode 去比，每次升版本都会把历史包全判红，唯一能过的
-    # 办法是删历史包——R31 明令禁止。所以按包名里的版本标签与当前 version 比对，只认当前那一份。
-    $badPack = @()
-    if ($prop.ContainsKey('versionCode') -and $prop['versionCode'] -match '^\d+$') {
-        $curVer = ''
-        if ($prop.ContainsKey('version')) {
-            $curVer = ("$($prop['version'])" -replace '\s*\(\d+\)\s*$', '' -replace '^\s*v', '').Trim()
-            # 带语义后缀的封版名（如 6.8.3 内部重构版）对账时只取前面的点分版本
-            if ($curVer -match '^(\d+(?:\.\d+){1,2})\s+\S+$') { $curVer = $Matches[1] }
-        }
-        foreach ($z in @(Get-ChildItem -LiteralPath $distDir2 -Filter *.zip -File -ErrorAction SilentlyContinue)) {
-            if ($z.Name -notmatch '\((\d+)\)\.zip$') { continue }
-            $suffix = [int]$Matches[1]
-            $verTag = ''
-            if ($z.Name -match '-v(\d+\.\d+\.\d+)') { $verTag = $Matches[1] }
-            elseif ($z.Name -match '-v?(\d+(?:\.\d+){1,2})\s+\S+') { $verTag = $Matches[1] }
-            # 版本标签对不上当前 version（历史包）或认不出标签（封版名）：后缀归它自己那一版，不按当前口径判。
-            if ($verTag -eq '' -or ($curVer -ne '' -and $verTag -ne $curVer)) { continue }
-            if ($suffix -ne [int]$prop['versionCode']) { $badPack += $z.Name }
-        }
-    }
-    if ($badPack.Count -gt 0) {
-        Add-Result 'FAIL' ("包名后缀版本数与 versionCode 不一致：" + (($badPack | Select-Object -First 6) -join '、') + "；包名里的 (N) 只能等于 versionCode " + $prop['versionCode'])
-    }
-    if ($odd2.Count -gt 0) {
-        Add-Result 'FAIL' ("dist 里有认不出命名的 zip：" + (($odd2 | Select-Object -First 6 | ForEach-Object { $_.Name }) -join '、') + "；改成 <id>-v<主>.<次>.<修> (<历史版本数>).zip 或 <id>-<主> 系最终版.zip，或删掉")
-    }
-}
+# 27) dist 包名与版本号判据 —— 已删除（2026-12-31 用户定）
+#     删掉的是「整条版本号机器判据」，不复存在任何写法白名单或对账：
+#       · version 分段规则（除最高位每段一位）、封版名 / 语义后缀的剥离白名单；
+#       · 版本号后 (N) 与 versionCode 的相等关系；
+#       · dist 包名形状（-v<版本>.zip / -<主> 系xxx (N).zip）与包名后缀对账。
+#     理由：这三套口径互相打架（封版名不带 v、语义后缀、GitHub 把 Release 资产名归一化成 ASCII），
+#     白名单每加一种写法就要同时改 build.ps1 / check.ps1 / release-check.ps1 三处，判据本身成了缺陷来源。
+#     改为口头要求（发布规范 三.1 / 三.2）：版本号看得出是哪一版、包名与 Release 资产名对得上，由人核。
+#     唯一保留的版本相关机器判据是 update.json 与 module.prop 的 versionCode 一致（release-check.ps1 第 2 段）。
 
 # 31) 权限与 SELinux（R33）
 #     口径对照 topjohnwu/Magisk scripts/util_functions.sh 的 set_perm()：
