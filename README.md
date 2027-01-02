@@ -4,66 +4,73 @@ ColorOS 定制模块（Magisk / KernelSU）：把 GitHub 受管域名的 443 流
 
 - **接管**：`nat OUTPUT` 精确重定向，不写 hosts、不改路由、不建 TUN
 - **上游**：只用 GitHub 官方权威网段表，段内现场实测，取回即用
-- **安装**：面具 / KernelSU 刷 zip → 重启一次
+- **共存**：有 AdGuardHome 就做它的上游，没有就自己独占 53
+- **安装**：面具 / KernelSU 刷 zip → 重启一次，开机数秒即生效
 
 ## 功能
 
 | # | 功能 | 做什么 | 落在哪 |
 |---|---|---|---|
-| 1 | 443 重定向接管 | 在 `nat OUTPUT` 建 `GHFAST` 链，对 `uid 0` 放行，其余把 GitHub 的地址范围在 443 上重定向到本机。范围 = 权威段表（meta.json 的 `web`/`pages`）里非 /32 的 IPv4 段为主干（浏览器连段内哪一条都在链内，不看 DNS 回哪条），再补段外的域名解析地址与请求期实测地址。开机建一次，网络变化时重建，规则集空时补建，没变就不动链 | `lib/redirect.sh` |
-| 2 | 证书注入 | 首次装机生成本机 CA（RSA 2048 / SHA-256 / 100 年，起算固定 2026-01-01 UTC、到期 2126-01-01 UTC；叶证书跟随同一窗口），就地装配进系统证书库并 bind 到 APEX；火狐另登记进 Conscrypt 用户库并打开「第三方证书根」 | `lib/cacert.sh` `lib/fftrust.sh` |
-| 3 | 反代引擎 | `bin/ghfast` 听 `127.0.0.1:443` 与 `[::1]:443`，按 ClientHello 的 SNI 现签叶证书，连上游时改写或删掉 `server_name`；只服务清单内域名，不是开放代理 | `bin/ghfast` `src/ghfast` |
-| 4 | 上游解析 | 跟随设备当前 53 端口的实际监听者（系统在管跟系统，被别人接管跟那个模块），不读系统 hosts；解析不出或解析到回环就判死换下一条 | `src/ghfast` |
-| 5 | 连接池与多路复用 | 同一上游端点保留空闲连接 90 秒；上游支持 h2 时一条连接复用整页资源，谈不成降级 h1.1 | `src/ghfast/proxy.go` |
-| 6 | 下载域镜像与切换 | `objects.githubusercontent.com` 与 `release-assets.githubusercontent.com` 默认交镜像站代取，资源 URL 全程留在原域，镜像不可达落回直连反代；「操作」页可按 `+` / `-` 在两域自身实测 IP 直连与镜像代取之间切换 | `src/ghfast/mirror.go` `action.sh` |
-| 7 | 上游网段与实测 | 不拉第三方表、不建候选池；从 GitHub 官方网段表取段，段内并发枚举、逐条现场实测，测出即写入规则，测不出当场换下一条 | `src/ghfast/enum_fast.go` |
-| 8 | 开机拉起 | `service.sh` 拉起引擎与守护进程，打点落 `run/svc.start`；运行期补挂证书库并做单实例守护 | `service.sh` |
-| 9 | 自检链 | 每次开机 `boot-completed.sh` 拉一次 `selfcheck.sh`（同一 `boot_id` 只跑一次），结论落 `run/selfcheck.txt`，跑完即退 | `boot-completed.sh` `selfcheck.sh` |
-| 10 | 「操作」按钮与下载切换 | 管理器里点「操作」跑 `action.sh`，只读打印进程、443 监听、规则条数、当前下载方式与最近日志；最下面给出 `+` / `-` 两个切换方向与可复制命令 | `action.sh` |
+| 1 | 443 重定向接管 | 在 `nat OUTPUT` 建 `GHFAST` 链，`uid 0` 放行，其余把 GitHub 受管域的命中地址在 443 上重定向到本机。规则集来自域名清单与段表，开机建一次、网络变化时重建、规则集空时补建，没变就不动链 | `lib/redirect.sh` |
+| 2 | 反代引擎 | `bin/ghfast` 听 `127.0.0.1:443`，按 ClientHello 的 SNI 现签叶证书、连上游时改写或删掉 `server_name`；只服务清单内域名，不是开放代理 | `bin/ghfast` `src/ghfast` |
+| 3 | 证书注入 | 首次装机生成本机 CA（RSA 2048 / SHA-256 / 100 年，起算固定 2026-01-01 UTC、到期 2126-01-01 UTC；叶证书跟随同一窗口），装配进系统证书库并 bind 到 APEX；火狐另登记进 Conscrypt 用户库并打开「第三方证书根」 | `lib/cacert.sh` `lib/fftrust.sh` |
+| 4 | 上游段表与实测 | 从 GitHub 官方网段表取段（`web` / `pages` 中非 /32 的 IPv4 段为主干），段内并发枚举、逐条现场实测，测出即写入规则；段表 6 小时重取一次，选定的地址持续使用直到失效再重新枚举 | `src/ghfast/resolve.go` |
+| 5 | DNS 接管 | 内置三条明文 DNS 全量参与解析，再由 `dnscrypt-proxy`（`127.0.0.1:5353`）收口；解析结果过段表核对，剔除污染后靠枚举恢复真实地址。检测到启用的 AdGuardHome 就把 6 个基域的上游指到 `127.0.0.1:15353`（在它启动前写好，它起来即生效，不重启它）；没有 AdGuard 时自己 bind `127.0.0.1:53` 独占 | `src/ghfast/dnsd.go` `lib/agh.sh` `conf/dnscrypt-proxy.toml` |
+| 6 | 下载域镜像 | `objects.githubusercontent.com`、`release-assets.githubusercontent.com`、`codeload.github.com`、`raw.githubusercontent.com` 四个域先由镜像站 `gh-proxy.com` 代取，资源 URL 全程留在原域；镜像不可达自动落回直连反代，直连失败再回镜像。没有手动开关 | `src/ghfast/mirror.go` `conf/config.conf` |
+| 7 | 开机即用 | `post-fs-data.sh` 在证书段之后直接拉起 `dnscrypt-proxy` 与 `ghfast`（不等任何就绪条件），`service.sh` 只做幂等补位，`boot-completed.sh` 开机完成后拉一次自检 | `lib/early.sh` `post-fs-data.sh` `service.sh` |
+| 8 | 自检链 | 每次开机跑一遍 `selfcheck.sh`（同一 `boot_id` 只跑一次，单项有超时，跑完即退），结论落 `run/selfcheck.txt` | `boot-completed.sh` `selfcheck.sh` |
 
-## 下载方式切换（只影响两个下载域）
+## 接管哪些域名
 
-在管理器点「操作」进去，最下面就是 `+` / `-` 两个方向。
+清单唯一真源是 `conf/domains.conf`，十条：五条精确域 + 五类通配域，不枚举子域。
 
-| 动作 | 结果 |
+| 类型 | 规则 |
 | --- | --- |
-| `+` | `objects` / `release-assets` 两域走镜像站代取（`gh-proxy.com`），字节由本机取回后按原域回吐 |
-| `-` | 两域关闭镜像层，走自己的反代，按该域现场实测的 GitHub 官方 IP 取回 |
-| 已是目标状态 | 直接打印「当前已是镜像 / 当前已是直连，跳过」，不做任何改动、不重启 |
-| 生效方式 | 只写 `<state>/mirror.mode`，引擎在请求路径上按 1 秒缓存读取，切换不重启进程、不断 443 监听、不重建连接池 |
-| 怎么执行 | `su -c 'sh /data/adb/modules/github-sni-bypass/action.sh +'`，减号同理换成 `-` |
-| 持久性 | 状态落在 `/data/adb/github-sni-bypass`，重启手机后保持；删掉 `mirror.mode` 即回到默认（镜像开） |
+| 精确 | `github.com`、`api.github.com`、`githubstatus.com`、`gist.github.com`、`vscode-auth.github.com` |
+| 通配 | `*.github.com`、`*.github.io`、`*.githubapp.com`、`*.githubassets.com`、`*.githubusercontent.com` |
 
-`-` 之后如果用不动，是链路真实结果：这两族的真边缘（Fastly `185.199.x.133`）在本网络不可用，系统 DNS 只给 20.x 共享前置且对对象路径统一 301/400/405，直连常常拿不到字节，不是模块故障。
+## 与 AdGuard 共存还是独占 53
+
+两种形态都由同一套机制判断，不按线路或网络分支。
+
+| 形态 | 判据 | 本模块做什么 |
+| --- | --- | --- |
+| 有 AdGuardHome（且启用） | 模块目录在、未 disable | 不抢 53，只做它的上游：把六个基域 `[/域/]127.0.0.1:15353` 写进它的 YAML，它启动时读到即生效 |
+| 没有 AdGuardHome | 模块目录不存在或已 disable | 自己 bind `127.0.0.1:53`（udp+tcp）独占，解析走 `dnscrypt-proxy` |
+
+判据不靠「53 上有没有人在 listen」：AdGuard 形态下 53 上一个人都没有，它的包在 `nat` 层就被改道到自己的随机端口，按 `ss` 判会把「它在工作」误判成「没人管」。
+
+## 下载域镜像
+
+| 域 | 默认行为 |
+| --- | --- |
+| `objects.githubusercontent.com` | 镜像站代取，字节由本机取回后按原域回吐（不做 302，GitHub 的 CSP 不认别的域） |
+| `release-assets.githubusercontent.com` | 同上 |
+| `codeload.github.com` | 同上 |
+| `raw.githubusercontent.com` | 同上 |
+
+镜像腿失效自动落直连反代，直连再失败自动回镜像，全程对用户无感，没有手动切换。
 
 ## 自检与验收
 
-判据只有三项，其余（进程、端口、证书、可测地址数）作失败时的附诊断。
+`verify.sh` 九项，跑在真机上看效果；`selfcheck.sh` 开机自跑同一套判据的前几项，结论落 `run/selfcheck.txt`。
 
-| 项 | 判据 | 结论位置 |
-| --- | --- | --- |
-| 接管在位 | 链已挂上，链内地址条数 ≥ 清单域数 × 60%，地址无重复 | `run/selfcheck.txt` |
-| 取回可用 | 引擎走本机 443 真取 `github.com` 首页：2xx、正文 ≥ 100KB、首字节 ≤ 3s；再抽 3 条 githubassets 资源，全 2xx 且首字节 ≤ 3s | 同上 |
-| 换网恢复 | 打一次换网等价标记（状态目录写 `refresh.now`），引擎消费后按换网处理重新取上游；标记被消费后 60 秒内必须重新取回成功 | 同上 |
-
-`verify.sh` 用同一套三项判据做效果验收；失败时说明列自动附诊断（进程、清单域数、链内地址数、CA 入库、当下可测地址数）。
-
-## 上游网段：从哪来、谁维护、跟我有什么关系
-
-| 问题 | 答案 |
+| 项 | 判据 |
 | --- | --- |
-| 从哪来 | [点开直接看网段表：https://api.github.com/meta](https://api.github.com/meta) |
-| 是什么 | GitHub 官方声明「哪些 IP 网段属于 GitHub」的清单 |
-| 由谁提供、谁维护 | GitHub 官方（GitHub, Inc.）提供并维护 |
-| 模块怎么用 | 内存留一份副本（2 小时重取一次），只在段内枚举、逐条现场实测，取回即用、取不回换下一条 |
-| 与本模块的关系 | 只当输入。清单内容、准确性、增删与可用性全由官方决定，**与本模块及作者无关**；模块不生成、不修改、不判定段归属，也不对其变动或失效负责 |
-
-官方改了段而本机没取到新清单时，表现就是该域暂时不通，属官方侧变化，不是模块故障。
+| 接管在位 | `nat OUTPUT` 挂着 `GHFAST`，链内 443 有 REDIRECT，链首有 `uid 0` 放行 |
+| 引擎监听 | `127.0.0.1:443` 有 LISTEN |
+| 主站取回 | 走真实应用路径（`su 2000`）取 `github.com` 首页：200 且正文 ≥ 50KB |
+| 子域取回 | 同路径取 `raw.githubusercontent.com` 一个文件：200 且正文 ≥ 100 字节 |
+| 下载域取回 | `codeload` 取小编译包前 1KB（Range）：200/206 即算拿到字节 |
+| 证书入库 | 系统库或 APEX 库里有 `<CA hash>.0` |
+| 火狐信任 | 两个 Conscrypt 用户库各有一张与 `ca.der` 同内容的证书，两处开关为 true |
+| AdGuard 上游注入 | 有启用的 AdGuardHome 时六个基域逐个指到 `127.0.0.1:15353`；没有时记「不适用」 |
+| 53 通路 | 53 上来的查询必须落到真在听的端口，专抓「nat 指向空端口」导致整机解析全断 |
 
 ## 安装
 
 1. 面具 / KernelSU 里刷入 `github-sni-bypass-*.zip`；
-2. 重启一次（证书在 `post-fs-data` 阶段装配，重定向规则由引擎在网络就绪后建，真重启才完整生效）；
+2. 重启一次（证书在 `post-fs-data` 阶段装配；引擎也在这一阶段就拉起来，不必等开机完成）；
 3. 系统设置里能看到一张名为 `GitHub Accel CA` 的证书，说明装配成功。
 
 不重启也能用：`service.sh` 会再补挂一次证书库并拉起引擎，只是已在跑的应用要重开。
@@ -79,6 +86,7 @@ ColorOS 定制模块（Magisk / KernelSU）：把 GitHub 受管域名的 443 流
 | 系统 | **为 ColorOS 定制**，基于 ColorOS 15 实测（一加 PKR110 / Android 15） |
 | 其他定制系统 | MIUI / HyperOS / OriginOS / Flyme 等未适配，证书库布局与 APEX 挂载可能不同，需自测 |
 | 形态 | 只支持 Magisk / KernelSU 的 zip 模块，没有 LSPosed 版本 |
+| 协议族 | 只接管 IPv4；上游这一层不支持 IPv6，已在模块里显式声明，不做 v6 接管 |
 | 范围 | 只处理 GitHub 相关域名，不代理其他站点；不是翻墙工具 |
 | 限制 | 上游整段被封时无力回天；对做了证书固定（certificate pinning）的应用，自签证书会被拒 |
 
@@ -87,21 +95,23 @@ ColorOS 定制模块（Magisk / KernelSU）：把 GitHub 受管域名的 443 流
 | 路径 | 内容 |
 | --- | --- |
 | `bin/ghfast` | 反代引擎（aarch64 静态二进制，源码在 `src/ghfast`） |
+| `bin/dnscrypt-proxy` | 本机 DNS 收口（`127.0.0.1:5353`） |
 | `conf/domains.conf` | 接管的域名（唯一真源） |
-| `conf/config.conf` | 证书装配、火狐信任、转发模式、镜像站开关 |
+| `conf/config.conf` | 证书装配、火狐信任、镜像站、内置 DNS 上游 |
+| `conf/dnscrypt-proxy.toml` | DNS 收口配置 |
 | `lib/redirect.sh` | 443 精确重定向（`GHFAST` 链）与撤销 |
-| `lib/hosts.sh` | 撤销历史版本写过的 hosts 钉定（不再钉定） |
 | `lib/cacert.sh` | 系统证书库装配 |
 | `lib/certack.sh` | 把 CA 登记为「已确认」，消掉系统那条证书监控通知 |
 | `lib/fftrust.sh` | 火狐用户库登记 + 第三方根开关 |
-| `lib/probe.sh` | 自检 / 验收探针（唯一判据实现：`redirect` / `fetch` / `diag`） |
-| `post-fs-data.sh` | 最早装配证书库、撤历史 hosts |
-| `service.sh` | 运行期补挂 + 单实例守护 |
+| `lib/agh.sh` | AdGuardHome 探测、上游注入与回滚 |
+| `lib/early.sh` | 开机即用：`post-fs-data` 阶段拉起 DNS 与引擎（幂等） |
+| `lib/ratelimit.sh` | 探测频次限流（按目标分桶） |
+| `lib/hosts.sh` | 撤销历史版本写过的 hosts 钉定（不再钉定） |
+| `post-fs-data.sh` | 最早装配证书库、拉起 DNS 与引擎、写 AdGuard 上游 |
+| `service.sh` | 幂等补位 + 单实例守护 |
 | `boot-completed.sh` | 开机完成后拉一次自检 |
-| `selfcheck.sh` | 模块自检链（接管在位、取回可用） |
-| `verify.sh` | 效果验收（与自检同一套两项判据） |
-| `action.sh` | 管理器「操作」按钮 |
-| `features.md` | 功能清单（`check.ps1` 对账用） |
+| `selfcheck.sh` | 模块自检链，结论落 `run/selfcheck.txt` |
+| `verify.sh` | 九项效果验收 |
 
 <details>
 <summary>详细原理（折叠）</summary>
@@ -112,15 +122,15 @@ ColorOS 定制模块（Magisk / KernelSU）：把 GitHub 受管域名的 443 流
 
 **火狐为什么要单独走一条**：火狐自带根库，不认系统库里新增的 CA，所以 `lib/fftrust.sh` 把 CA 登记进 Conscrypt 用户库（`/data/misc/keychain/cacerts-added` 与 `/data/misc/user/0/cacerts-added`），同时把「第三方证书根」开关置为 true，两样都到位才认。
 
-**为什么够不着别的应用流量**：只把 GitHub 的地址范围（权威段表 `web`/`pages` 里非 /32 的 IPv4 段，加上段外的域名解析地址与实测地址）的 443 端口重定向到本机，微信、淘宝、抖音这类应用的流量完全按原路走。
+**为什么够不着别的应用流量**：只把 GitHub 受管域的命中地址在 443 端口重定向到本机，微信、淘宝、抖音这类应用的流量完全按原路走。
 
-**为什么不自带 DoH**：全局跟随设备 53 端口的实际接管者——先问 `127.0.0.1:53`（内核 REDIRECT 会把包交给真正处理 53 的程序，可能是 AdGuard 这类模块），再从 `/proc/net/udp{,6}` 补上绑在具体地址上的 `:0035` 监听者；不叠加公共 DNS、不读系统 hosts，避免多源解析互相打架。
+**为什么要跑 dnscrypt-proxy**：内置三条明文 DNS 在这类网络里会被投毒（返回 `46.82.174.68`、`2001::1` 这类地址），所以解析统一收口到本机 `5353`，结果再过一遍官方段表核对，剔除污染后靠段内枚举恢复真实地址。不读系统 hosts，也不写 hosts。
 
 **镜像为什么不做 302 跳转**：GitHub 的 CSP 只认原域，把请求 302 到镜像域，脚本和样式会被直接拒绝执行；所以字节由本机取回后按原域回吐，query 原样保留。
 
-**上游为什么必须现场实测**：同一上游端点复用前不只看 TCP 连通，真实请求取不回（超时 / 重置 / 正文与 `Content-Length` 不符）就当场作废该端点，按本次请求路径重测换人再发一次；测出的截断正文不交给浏览器。
+**上游为什么必须现场实测**：同一上游端点复用前不只看 TCP 连通，真实请求取不回（超时 / 重置 / 正文与 `Content-Length` 不符）就当场作废该端点，按本次请求路径重测换人再发一次；延迟只用于排序，不用来判死。
 
-**为什么不分协议族先后**：A 与 AAAA 一视同仁，v4/v6 由现场实测结果决定，不做优先或排除。
+**开机为什么能这么快**：`post-fs-data` 阶段只依赖 `bin/` 与证书，不需要等 zygote 或网络就绪，所以 DNS 与引擎在这一阶段就拉起；`service.sh` 只按「是否已在跑」幂等补位，不重复启动。
 
 </details>
 
@@ -133,5 +143,5 @@ $env:CGO_ENABLED='0'; $env:GOOS='linux'; $env:GOARCH='arm64'
 go build -trimpath -ldflags '-s -w' -o ..\..\bin\ghfast .
 
 # 静态检查 + 出包（统一入口）
-.\tools\build.ps1 -Root .\modules\github-sni-bypass -Json
+.\build.ps1 -Root .
 ```

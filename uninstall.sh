@@ -35,6 +35,17 @@ for _t in /system/etc/hosts /system/etc/security/cacerts /apex/com.android.consc
   [ -n "$_src" ] && _unmounted_ok=0
 done
 
+# 先把 AdGuardHome 的上游还原（装过它上游就必须收回）：
+# 不回滚的话卸载后 GitHub 域仍被指到 127.0.0.1:15353，模块已不存在，GitHub 会解析不到。
+# 必须在停引擎之前做：回滚里要重启 AdGuardHome 让它读回原配置，那时引擎还在也不影响。
+if [ -n "$_modid" ] && [ -f "$MODPATH/lib/agh.sh" ]; then
+  : "${MODDIR:=$MODPATH}"
+  STATE="/data/adb/$_modid"
+  export STATE
+  . "$MODDIR/lib/agh.sh"
+  agh_upstream_rollback
+fi
+
 # 先撤重定向规则，再停进程：规则还挂在 OUTPUT 上而引擎已经被杀，
 # GitHub 的 443 会全部变成连接被拒，比不接管更糟。
 if [ -n "$_modid" ] && [ -f "$MODPATH/lib/redirect.sh" ]; then
@@ -52,6 +63,21 @@ done
 
 # certack 在 /data/local/tmp 落过 XML/ABX 中间文件，卸载一并清掉
 rm -f /data/local/tmp/certack.*.xml /data/local/tmp/certack.*.abx 2>/dev/null
+
+# 火狐层登记进 Conscrypt 用户库的那张 CA 是本模块放的，卸载一并收回（§32 卸载对称）。
+# 只删与 ca.der 内容完全相同的文件，用户自己装的其它证书一律不动。
+if [ -n "$_modid" ] && [ -f "/data/adb/$_modid/ca/ca.der" ]; then
+  _ca_md5=$(md5sum "/data/adb/$_modid/ca/ca.der" 2>/dev/null | cut -d' ' -f1)
+  if [ -n "$_ca_md5" ]; then
+    for _ud in /data/misc/keychain/cacerts-added /data/misc/user/0/cacerts-added; do
+      [ -d "$_ud" ] || continue
+      for _uf in "$_ud"/*; do
+        [ -f "$_uf" ] || continue
+        [ "$(md5sum "$_uf" 2>/dev/null | cut -d' ' -f1)" = "$_ca_md5" ] && rm -f "$_uf" 2>/dev/null
+      done
+    done
+  fi
+fi
 
 # 数据目录：模块所有运行期产物（打点、日志、缓存、CA）都在 /data/adb/<id>/，
 # 卸载时整目录删掉，模块目录之外不留任何东西。

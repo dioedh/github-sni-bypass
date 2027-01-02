@@ -1,1308 +1,550 @@
-// ghfast —— GitHub 证书反代（设备侧唯一实现）
+// GitHub SNI Bypass 反代引擎。
 //
-// 语义对齐 上游实现的「GitHub 加速」：
+// 结构对齐 FastGithub（irscript/FastGithub）：
+//   - 候选只取该域 DNS 解析答案，落在域级缓存里，缓存有就直接用，不再解析、不再测速；
+//   - 候选按 TCP 建连耗时升序排，全部保留（MAX_IP_COUNT 只用于日志展示，不截断）；
+//   - 转发时按排好的顺序逐条试连，谁先连上就用谁，全失败才报错；
+//   - TTL 分层：域地址 10 分钟、正常延迟 5 分钟、出错 1 分钟。
 //
-//	hosts 把 GitHub 相关域名钉到回环地址，本进程在 443 终止 TLS，
-//	按 ClientHello 的 SNI 用本机 CA 现签叶证书，再以同一 SNI 连上游真实 IP 并透传字节。
-//
-// 只做三件事：签发证书、选上游 IP、双向透传。不做 TUN、不改路由、不接管别的域名。
+// 判据比 FastGithub 多一层 TLS 握手：本机实测（2027-01-01，流量线路 100）
+// github.com 解析到 140.82.114.3，ICMP 238ms 通、curl -4 十五秒 rc=124，
+// 即 TCP 能建连但 TLS 被掐断。只看 TCP 会把这种地址当可用现役选出去，
+// 用户侧表现为「模块在跑但页面打不开」。所以候选必须过 TLS 才算可用。
 package main
 
 import (
-	"bufio"
-	"crypto/md5"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/binary"
-	"encoding/pem"
+	"context"
 	"flag"
-	"fmt"
-	"io"
-	"math/big"
 	"net"
-	"net/http"
-	"net/http/httputil"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
-const (
-	caCommonName = "GitHub Accel CA"
-	caOrg        = "Delete&"
-	caValidYears = 100
-	certStartYea = 2026
-	// 照 上游实现 HttpProxyServiceImpl.cs:168-190 GetReverseProxyIp：每次 OnRequest 都重新解析、
-	// 只取第一条，从不跨请求缓存 IP。
-	dialTimeout = 6 * time.Second
-	// 上游单条候选的预算：这条线路到 GitHub 的 185.199.x 段抖动很大，
-	// 实测 TLS 握手 1.0～8.5s 不等（TCP 连接反而 0.12～1.2s 就成），
-	// 卡在 2s 会让「1.4/2.2s 能成的那次」被判失败、白换下一条。
-	upConnTimeout  = 1500 * time.Millisecond
-	upTLSHandshake = 3 * time.Second
-	probeTimeout   = 8 * time.Second
+// domainRule 是 domains.conf 的一行，字段语义对齐 FastGithub 的 DomainConfig：
+//
+//	TlsSni            -> noSNI（第二列写 '-'）
+//	TlsSniPattern     -> sni（@domain/@ipaddress/@random 或字面值）
+//	TlsIgnoreNameMismatch -> ignoreName
+//	IPAddress         -> ips（第三列）
+//	Timeout           -> timeout
+//	Destination       -> dest
+//	Response          -> resp
+//
+// name 支持 FastGithub 的表达式语义：'*' 表示除点之外的 0 到多个字符，
+// 所以 `*.github.com` 覆盖整棵子域树，而 `*` 不会跨过点去匹配 a.b.github.com。
+type domainRule struct {
+	name       string         // 域名表达式，小写
+	re         *regexp.Regexp // 含 '*' 时的匹配器；精确域名时为 nil
+	segs       int            // 段数，用于「更具体的表达式优先」
+	sni        string         // 指定 SNI 值；空 = 发真实域名
+	noSNI      bool           // 明确不发 SNI
+	ignoreName bool           // 忽略上游证书域名不匹配
+	ips        []string       // 固定上游地址（来自配置，不是解析结果）
+	timeout    time.Duration  // 0 = 用默认档
+	dest       string         // 请求目的地（绝对或相对 Uri），空 = 原样转发
+	resp       *respRule      // 非空 = 直接回自定义响应，其余配置不起作用
+}
+
+// respRule 对应 FastGithub 的 ResponseConfig：阻断请求并直接应答。
+type respRule struct {
+	status  int
+	ctype   string
+	content string
+}
+
+type config struct {
+	enable        bool     // 证书库装配开关，证书链读的就是这个键
+	mode          string   // http = 反代；relay 保留但不再使用
+	mirrorStation string   // 下载域镜像站
+	mirrorHard    []string // 固定先走镜像站的下载域
+	dnsUpstream   []string // 候选解析用的上游 DNS（绕开本机 53）
+}
+
+var (
+	modDir    string
+	stateDir  string
+	dnsListen string
+	dnsOwns53 bool   // 没有 AdGuardHome：由本进程自己改道接管 53
+	dnsPort   string // dnsListen 的端口，53 改道的 REDIRECT 目标
+	logFile   *os.File
+	logMu     sync.Mutex
+	rules     []domainRule
+	conff     config
 )
 
-type engine struct {
-	caCert *x509.Certificate
-	caKey  *rsa.PrivateKey
-
-	certMu sync.Mutex
-	certs  map[string]*tls.Certificate
-
-	roots     *x509.CertPool
-	domains   map[string]bool
-	sniRepl   map[string]string   // domains.conf 第二列：连上游时用来替换真名的 SNI（空=不发 SNI）
-	ipRepl    map[string][]string // domains.conf 第三列：配置的上游 IP（对应 上游实现的 ForwardDomainIP，填了就不解析）
-	// state 是运行状态目录（-state 参数），拉 meta.json 时要落在这里。
-	state string
-	// 官方网段表 meta.json 的内存副本，2 小时重取一次；它不是候选池，实测仍逐条真连。
-	metaMu  sync.Mutex
-	metaDoc *metaDoc
-	metaAt  time.Time
-	// 每域上一次实测通过的地址（只在进程内，不落盘）。连不通就当场丢掉重测。
-	liveMu sync.Mutex
-	liveUp map[string]liveUp
-	// 网络在线状态：由内核网络事件驱动刷新（netState，见 redirect_watch.go）。
-	// 本地没网（飞行模式 / 断网）时必须先把「没网」和「上游死」分开：
-	// 没网时一律不判上游死、不作废缓存、不枚举，否则缓存会被全判无效、还白耗电。
-	netMu     sync.Mutex
-	netOnline bool
-	netKey    string
-	// 每域最近一次重测的时刻：同一域失败风暴里 5 秒内只重测一次，避免几十个资源同时失败
-	// 时并发打出 16×N 条探测连接。
-	retryMu sync.Mutex
-	retryAt map[string]time.Time
-	// 每域最近一次后台评优的时刻：评优要在同域另外多测两条候选，一个域每次冷启动只跑一轮，
-	// 60 秒内不重复（换网清空后本来就会重新冷启动，不需要另加触发）。
-	evalMu sync.Mutex
-	evalAt map[string]time.Time
-	// 每域正在跑的对冲请求数：同一域最多 2 条并行对冲，防止首屏几十个资源把请求翻倍。
-	hedgeMu sync.Mutex
-	hedgeN  map[string]int
-
-	// 每域正在进行的那一轮实测：同一域的并发实测合并成一轮（probeOnce），
-	// 避免首屏几十个请求同时首访一个域时各自打一轮枚举。
-	probeMu sync.Mutex
-	probing map[string]*probeCall
-
-	snapMu sync.RWMutex
-	snap      map[string][]string // 上一次运行解析到的地址（落盘，重启后解析不到时用）
-	snapDirty bool
-	// upSess 是连上游时的 TLS 会话缓存。上游实现的反代内核是 Titanium/.NET 的 SslStream，
-	// 后者默认带 client session cache；Go 默认没有，不显式给就会每个请求都做一次完整握手，
-	// 在抖动的链路上每多一个往返就多一次超时机会。
-	// 注意：Go 的 cache key 取 tls.Config.ServerName，而本模块照 上游实现 经常把 SNI 删空，
-	// 空 SNI 会让所有域共用同一个 key、复用错会话，所以这里按域名各给一份。
-	sessMu sync.Mutex
-	sess   map[string]tls.ClientSessionCache
-	// 每个受管域一个 ReverseProxy，对应 上游实现的 EnableConnectionPool。
-	proxyMu sync.Mutex
-	proxies map[string]*httputil.ReverseProxy
-	// 连接池按上游端点（IP:Port）共享，粒度照 Titanium 的 UpStreamEndPoint。
-	transports map[string]*http.Transport
-	// 端点 → 连它时用的 SNI（建 Transport 时读一次）。
-	epMu  sync.Mutex
-	epSni map[string]string
-	// 下载域镜像（照 上一代版本 的 RS_MIRROR_HARD）：站名与域名清单来自 conf/config.conf。
-	mirrorStation string
-	mirrorHard    map[string]bool
-	mirrorMu      sync.Mutex
-	mirrorTr      *http.Transport
-	mirrorTrKey   string
-	mirrorIPList  []string
-	mirrorIPExp   time.Time
-	// 运行期在线开关：action.sh 的 + / - 只写 <state>/mirror.mode，
-	// 引擎请求期按 1 秒缓存读它，切换不重启进程、不断 443 监听、不重建连接池。
-	mirrorModeOn  bool
-	mirrorModeExp time.Time
-	// 两个下载域的边缘地址（公共 DNS over TCP 的结果），按域缓存 5 分钟。
-	// 只有 isDownloadHost 为真的域会读写它，其它域仍走「跟随设备 53」那条路径。
-	dlMu sync.Mutex
-	dlIP map[string]dlEntry
-	// 下载域整圈实测失败的时刻（1 分钟内不再重测，直接落镜像）。
-	dlFail map[string]time.Time
-	logMu         sync.Mutex
-	logFile       *os.File
-}
-
-// sessCache 取该域名专属的上游 TLS 会话缓存（上游/Titanium 的 session cache 对应物）。
-func (e *engine) sessCache(host string) tls.ClientSessionCache {
-	e.sessMu.Lock()
-	defer e.sessMu.Unlock()
-	if e.sess == nil {
-		e.sess = make(map[string]tls.ClientSessionCache)
-	}
-	c := e.sess[host]
-	if c == nil {
-		c = tls.NewLRUClientSessionCache(8)
-		e.sess[host] = c
-	}
-	return c
-}
-
-func main() {
-	var (
-		initCA    = flag.Bool("init", false, "生成或读取 CA，打印 CA_HASH_NAME")
-		caDir     = flag.String("ca", "/data/adb/github-sni-bypass/ca", "CA 目录")
-		stateDir  = flag.String("state", "/data/adb/github-sni-bypass", "模块数据目录")
-		confPath  = flag.String("conf", "", "域名/IP 配置目录（默认 <MODDIR>/conf）")
-		probeDo   = flag.String("probe", "", "对本地 443 用该域名做一次真实 TLS 校验")
-		upCheck   = flag.String("upcheck", "", "诊断：直连该域名上游，打印根证书数量与握手结果")
-		stagesDo  = flag.String("stages", "", "诊断：把该域每条候选拆成 TCP/TLS/首字节/正文 四段计时")
-		addrsDo   = flag.Bool("addrs", false, "打印各受管域当下的解析地址（重定向规则集的地址来源）")
-		fetchDo   = flag.String("fetch", "", "自检：经本机 443 反代取回该 URL，打印状态码与首字节耗时")
-		fetchPage = flag.String("fetchpage", "", "自检：取回该页面并抽样其静态资源，验资源能不能真回来")
-	)
-	flag.Parse()
-
-	e := &engine{
-		certs:      map[string]*tls.Certificate{},
-		proxies:    map[string]*httputil.ReverseProxy{},
-		transports: map[string]*http.Transport{},
-		liveUp:     map[string]liveUp{},
-		epSni:      map[string]string{},
-		state:      *stateDir,
-		retryAt:    map[string]time.Time{},
-		evalAt:     map[string]time.Time{},
-		hedgeN:     map[string]int{},
-		probing:    map[string]*probeCall{},
-		dlIP:       map[string]dlEntry{},
-		// 先按「有网」起步：netlink 一有事件会立刻用内核真实状态覆盖它，
-		// 开机早期没有事件时也不能因为状态未知就拒绝服务。
-		netOnline: true,
-	}
-
-	if *initCA {
-		hash, err := e.loadOrCreateCA(*caDir)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "INIT_ERR %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("CA_HASH_NAME=%s\n", hash)
-		return
-	}
-
-	if *probeDo != "" {
-		if err := probeLocal(*probeDo); err != nil {
-			fmt.Printf("PROBE_FAIL %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("PROBE_OK")
-		return
-	}
-
-	if *upCheck != "" {
-		upstreamCheck(*upCheck)
-		return
-	}
-
-	if *stagesDo != "" {
-		stagesCheck(*stagesDo)
-		return
-	}
-
-	if *addrsDo {
-		if err := e.loadConf(*confPath); err != nil {
-			fmt.Fprintf(os.Stderr, "ADDRS_ERR %v\n", err)
-			os.Exit(1)
-		}
-		e.addrsDump()
-		return
-	}
-
-	if *fetchDo != "" {
-		if err := fetchOneCheck(*fetchDo); err != nil {
-			os.Exit(1)
-		}
-		return
-	}
-
-	if *fetchPage != "" {
-		if err := fetchPageCheck(*fetchPage); err != nil {
-			os.Exit(1)
-		}
-		return
-	}
-
-	if err := e.run(*stateDir, *confPath); err != nil {
-		fmt.Fprintf(os.Stderr, "RUN_ERR %v\n", err)
-		os.Exit(1)
-	}
-}
-
-// ---------------------------------------------------------------- CA ----
-
-func (e *engine) loadOrCreateCA(dir string) (string, error) {
-	crtPath := filepath.Join(dir, "ca.crt")
-	keyPath := filepath.Join(dir, "ca.key")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	if fileExists(crtPath) && fileExists(keyPath) {
-		if err := e.readCA(crtPath, keyPath); err == nil {
-			return certHashName(e.caCert), nil
-		}
-		// 文件在但读不出来：按损坏处理，重签一张，避免每次开机都挂着旧坏证书。
-	}
-	if err := e.createCA(crtPath, keyPath); err != nil {
-		return "", err
-	}
-	return certHashName(e.caCert), nil
-}
-
-func (e *engine) createCA(crtPath, keyPath string) error {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+// adGuardActive 判断「53 最终会不会被 AdGuardHome 这类接管者占掉」。
+//
+// 判据取「模块启用状态」而不是「进程此刻在不在跑」：开机时本引擎常常先于 AdGuard 起来，
+// 按进程判会在那一刻判成「自己接管」，等它起来又把 53 抢走（nat OUTPUT 里 ADGUARD 排在 GHFAST 前面）。
+// 更糟的是那时 dnsOwns53 已是 true，转发会回落系统 DNS，而系统 DNS 又被 AdGuard 转回本进程——自环。
+// 有 disable / remove 标记就等于它下次开机不生效，那时 53 上才是系统 DNS，走自己接管才对。
+func adGuardActive() bool {
+	ents, err := os.ReadDir("/data/adb/modules")
 	if err != nil {
-		return err
-	}
-	serial, err := randSerial()
-	if err != nil {
-		return err
-	}
-	now := certNotBefore()
-	tpl := &x509.Certificate{
-		SerialNumber: serial,
-		Subject: pkix.Name{
-			CommonName:   caCommonName,
-			Organization: []string{caOrg},
-			Country:      []string{"CN"},
-		},
-		NotBefore:             now,
-		NotAfter:              now.AddDate(caValidYears, 0, 0),
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-		MaxPathLen:            1,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		DNSNames:              []string{caCommonName},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
-	if err != nil {
-		return err
-	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
-	if err := writeFile(crtPath, certPEM, 0o644); err != nil {
-		return err
-	}
-	if err := writeFile(keyPath, keyPEM, 0o600); err != nil {
-		return err
-	}
-	return e.readCA(crtPath, keyPath)
-}
-
-func (e *engine) readCA(crtPath, keyPath string) error {
-	cb, err := os.ReadFile(crtPath)
-	if err != nil {
-		return err
-	}
-	block, _ := pem.Decode(cb)
-	if block == nil {
-		return fmt.Errorf("ca.crt 不是 PEM")
-	}
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return err
-	}
-	kb, err := os.ReadFile(keyPath)
-	if err != nil {
-		return err
-	}
-	kblock, _ := pem.Decode(kb)
-	if kblock == nil {
-		return fmt.Errorf("ca.key 不是 PEM")
-	}
-	var key *rsa.PrivateKey
-	if k, err := x509.ParsePKCS1PrivateKey(kblock.Bytes); err == nil {
-		key = k
-	} else if k2, err2 := x509.ParsePKCS8PrivateKey(kblock.Bytes); err2 == nil {
-		if rk, ok := k2.(*rsa.PrivateKey); ok {
-			key = rk
-		}
-	}
-	if key == nil {
-		return fmt.Errorf("ca.key 解析失败")
-	}
-	e.caCert, e.caKey = cert, key
-	return nil
-}
-
-// certHashName 与 OpenSSL subject_hash_old 同口径：MD5(Subject DER) 前 4 字节按小端取整，8 位十六进制。
-// 文件名必须带序号后缀 `.0`：Android 的 DirectoryCertificateSource 只认 `<hash>.<n>`，
-// 没有 `.0` 的文件会被静默跳过（文件在、指纹对、日志全绿，客户端仍报「不认识的颁发机构」）。
-// 实测：裸 hash 时 curl 走系统库一律 unknown CA，补上 .0 后 api.github.com 直接 200。
-func certHashName(c *x509.Certificate) string {
-	sum := md5.Sum(c.RawSubject)
-	return fmt.Sprintf("%08x.0", binary.LittleEndian.Uint32(sum[:4]))
-}
-
-// certNotBefore 证书起始时刻：固定从今年（2026-01-01 UTC）算起。
-// 开机早期设备时钟常停在 1970/1971，按 time.Now() 签出来的证书一出生就过期，
-// 客户端一律报「不认识的颁发机构」（2026-12-29 实测踩过）。
-func certNotBefore() time.Time {
-	return time.Date(certStartYea, 1, 1, 0, 0, 0, 0, time.UTC)
-}
-
-// ---------------------------------------------------------------- 叶证书 ----
-
-func (e *engine) getCert(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	host := strings.ToLower(strings.TrimSuffix(hello.ServerName, "."))
-	if host == "" {
-		return nil, fmt.Errorf("ClientHello 没有 SNI")
-	}
-	if !e.managed(host) {
-		return nil, fmt.Errorf("未受管域名 %s", host)
-	}
-	e.certMu.Lock()
-	defer e.certMu.Unlock()
-	if c, ok := e.certs[host]; ok {
-		return c, nil
-	}
-	c, err := e.mintLeaf(host)
-	if err != nil {
-		return nil, err
-	}
-	e.certs[host] = c
-	return c, nil
-}
-
-func (e *engine) mintLeaf(host string) (*tls.Certificate, error) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return nil, err
-	}
-	serial, err := randSerial()
-	if err != nil {
-		return nil, err
-	}
-	notBefore := certNotBefore()
-	notAfter := e.caCert.NotAfter
-	cn := host
-	if len(cn) > 64 {
-		cn = cn[:64]
-	}
-	tpl := &x509.Certificate{
-		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: cn},
-		NotBefore:             notBefore,
-		NotAfter:              notAfter,
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		tpl.IPAddresses = []net.IP{ip}
-	} else {
-		tpl.DNSNames = []string{host}
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tpl, e.caCert, &key.PublicKey, e.caKey)
-	if err != nil {
-		return nil, err
-	}
-	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
-}
-
-// ---------------------------------------------------------------- 启动 ----
-
-// loadConf 只加载域名清单与两列覆盖配置，供 -addrs 这类不起服务的子命令复用。
-func (e *engine) loadConf(conf string) error {
-	if conf == "" {
-		conf = filepath.Join(modDir(), "conf")
-	}
-	p := filepath.Join(conf, "domains.conf")
-	e.domains = loadDomains(p)
-	e.sniRepl = loadSniRepl(p)
-	e.ipRepl = loadIpRepl(p)
-	if len(e.domains) == 0 {
-		return fmt.Errorf("域名清单为空：%s", p)
-	}
-	return nil
-}
-
-func (e *engine) run(state, conf string) error {
-	if conf == "" {
-		conf = filepath.Join(modDir(), "conf")
-	}
-	if err := os.MkdirAll(filepath.Join(state, "run"), 0o755); err != nil {
-		return err
-	}
-	e.logFile, _ = os.OpenFile(filepath.Join(state, "ghfast.log"),
-		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if e.logFile != nil {
-		if st, err := e.logFile.Stat(); err == nil && st.Size() > 1<<20 {
-			e.logFile.Truncate(0)
-			e.logFile.Seek(0, 0)
-		}
-	}
-	if _, err := e.loadOrCreateCA(filepath.Join(state, "ca")); err != nil {
-		return err
-	}
-	e.roots = systemRoots()
-	if err := e.loadConf(conf); err != nil {
-		return err
-	}
-	e.loadMirrorConfig()
-
-	release, err := acquireLock(filepath.Join(state, "run"))
-	if err != nil {
-		return err
-	}
-	defer release()
-
-	e.logf("启动：CA=%s", certHashName(e.caCert))
-	// 重启前数据对接重启后：上一次解析到的地址落盘，开机第一次解析就可能拿到空
-	// （实测开机日志反复出现「53 上没有监听者」「解析不到 api.steampp.net」）。
-	// 先载入盘上快照，解析主路径全部拿不到时才用它，保证挂载一完成就能连上游。
-	e.loadIpSnap(state)
-	go e.snapLoop(state)
-	// 重定向规则的安装归引擎自己：启动建一次，之后由内核网络事件驱动重建，
-	// 规则为空时每 30 秒补一次（redirect_watch.go）。开机没网也不会整天不接管。
-	go e.startRedirectWatch()
-	if err := e.serve(); err != nil {
-		return err
-	}
-	return nil
-}
-
-func acquireLock(runDir string) (func(), error) {
-	lockPath := filepath.Join(runDir, "ghfast.lock")
-	if pid, ok := readPid(lockPath); ok && processAlive(pid) {
-		return nil, fmt.Errorf("已有实例在跑（pid %d）", pid)
-	}
-	if err := os.MkdirAll(lockPath, 0o755); err != nil {
-		os.RemoveAll(lockPath)
-		if err = os.MkdirAll(lockPath, 0o755); err != nil {
-			return nil, err
-		}
-	}
-	pid := os.Getpid()
-	os.WriteFile(filepath.Join(lockPath, "pid"), []byte(fmt.Sprintf("%d\n", pid)), 0o644)
-	os.WriteFile(filepath.Join(runDir, "ghfast.pid"), []byte(fmt.Sprintf("%d\n", pid)), 0o644)
-	release := func() {
-		os.RemoveAll(lockPath)
-		os.Remove(filepath.Join(runDir, "ghfast.pid"))
-	}
-	return release, nil
-}
-
-func readPid(path string) (int, bool) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return 0, false
-	}
-	var pid int
-	if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &pid); err != nil || pid <= 0 {
-		return 0, false
-	}
-	return pid, true
-}
-
-func processAlive(pid int) bool {
-	if pid <= 0 {
 		return false
 	}
-	if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); err == nil {
+	for _, e := range ents {
+		if !e.IsDir() || !strings.Contains(strings.ToLower(e.Name()), "adguard") {
+			continue
+		}
+		base := filepath.Join("/data/adb/modules", e.Name())
+		if _, err := os.Stat(filepath.Join(base, "disable")); err == nil {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(base, "remove")); err == nil {
+			continue
+		}
 		return true
 	}
 	return false
 }
 
-func (e *engine) serve() error {
-	var wg sync.WaitGroup
-	errCh := make(chan error, 4)
-
-	start := func(network, addr string, handler func(net.Conn)) {
-		ln, err := net.Listen(network, addr)
-		if err != nil {
-			// 443 是主路径，绑定失败必须上报；80/::1 缺失只记日志。
-			if strings.HasSuffix(addr, ":443") {
-				errCh <- fmt.Errorf("绑定 %s 失败：%w", addr, err)
-			} else {
-				e.logf("跳过监听 %s：%v", addr, err)
-			}
-			return
-		}
-		e.logf("监听 %s", addr)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go handler(c)
-			}
-		}()
+// logf 写一行带 UTC 时间戳的日志。不格式化时间成本高的格式，日志量大时也不拖慢转发。
+func logf(format string, a ...any) {
+	logMu.Lock()
+	defer logMu.Unlock()
+	if logFile == nil {
+		return
 	}
+	ts := timeNowUTC()
+	logFile.WriteString(ts + " " + sprintf(format, a...) + "\n")
+}
 
-	go func() {
-		time.Sleep(300 * time.Millisecond)
-		errCh <- nil
-	}()
-	select {
-	case err := <-errCh:
-		if err != nil {
-			return err
-		}
-	case <-time.After(5 * time.Second):
-		return fmt.Errorf("监听启动超时")
+// managed 判定一个 ServerName 是否由本模块接管。
+//
+// 口径与 FastGithub 的 DomainPattern 一致：表达式里的 '*' 匹配除点之外的 0 到多个字符。
+// 命中顺序按「段数多的优先」，同段数时无 '*' 的字面段优先于含 '*' 的段，
+// 于是 github.com 会先于 *.github.com 命中，vscode-auth.github.com 不会落到通配上。
+func managed(host string) *domainRule {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" {
+		return nil
 	}
-
-	if e.modeRelay() {
-		start("tcp4", "127.0.0.1:443", e.handleTLS)
-		start("tcp6", "[::1]:443", e.handleTLS)
-		e.logf("443：relay 模式（字节直通，每连接各握手一次）")
-	} else {
-		// 照 上游实现 EnableConnectionPool：443 走 HTTP 反代，按域保留上游空闲连接。
-		for _, a := range []struct{ net, addr string }{
-			{"tcp4", "127.0.0.1:443"},
-			{"tcp6", "[::1]:443"},
-		} {
-			if err := e.startHTTPS(a.net, a.addr); err != nil {
-				if a.addr == "127.0.0.1:443" {
-					return fmt.Errorf("绑定 %s 失败：%w", a.addr, err)
-				}
-				e.logf("跳过监听 %s：%v", a.addr, err)
+	for i := range rules {
+		r := &rules[i]
+		if r.re == nil {
+			if r.name == host {
+				return r
 			}
+			continue
 		}
-		e.logf("443：http 反代模式（上游连接池，空闲 90s 复用）")
+		if r.re.MatchString(host) {
+			return r
+		}
 	}
-	start("tcp4", "127.0.0.1:80", e.handleHTTP)
-	// 照 上游实现 GithubSshReverseProxyHandler / GithubGitReverseProxyHandler：
-	// 本地 22 与 9418 纯 TCP 中继到 github.com 的同号端口（SshPort/GitPort）。
-	start("tcp4", "127.0.0.1:22", e.handleTCPRelay("github.com", 22))
-	start("tcp4", "127.0.0.1:9418", e.handleTCPRelay("github.com", 9418))
-
-	// 预连成功但客户端中途放弃（没走到取回那步）的上游会留在表里，定时回收避免堆积。
-	wg.Wait()
 	return nil
 }
 
-// ---------------------------------------------------------------- 连接 ----
-
-// configFor 照 上游实现 HttpProxyServiceImpl:96 `EnableHttp2 = true` 的口径：
-// 服务端固定声明自己支持 h2 与 http/1.1，由 TLS 握手按客户端报的列表自己协商。
-// 不去猜客户端、不去握手阶段连上游、也不改写客户端的结果——那都是自造机制。
-func (e *engine) configFor(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-	host := strings.ToLower(strings.TrimSuffix(hello.ServerName, "."))
-	if host == "" {
-		return nil, fmt.Errorf("ClientHello 没有 SNI")
-	}
-	if !e.managed(host) {
-		return nil, fmt.Errorf("未受管域名 %s", host)
-	}
-	// 照 上游实现：连接上游只发生在请求到来（OnRequest）那一刻，握手阶段不连上游。
-	return &tls.Config{
-		GetCertificate: e.getCert,
-		NextProtos:     upstreamALPN(),
-		MinVersion:     tls.VersionTLS12,
-	}, nil
-}
-
-// upstreamALPN 是 Titanium（上游实现的反代内核）在 EnableHttp2 时对外声明的协议序。
-func upstreamALPN() []string { return []string{"h2", "http/1.1"} }
-
-func (e *engine) handleTLS(c net.Conn) {
-	defer c.Close()
-	tReady := time.Now()
-	_ = c.SetDeadline(time.Now().Add(dialTimeout))
-	tlsConn := tls.Server(c, &tls.Config{
-		GetCertificate:     e.getCert,
-		GetConfigForClient: e.configFor,
-		NextProtos:         upstreamALPN(),
-		MinVersion:         tls.VersionTLS12,
-	})
-	if err := tlsConn.Handshake(); err != nil {
-		e.logf("本地握手失败：%v", err)
-		return
-	}
-	host := tlsConn.ConnectionState().ServerName
-	_ = c.SetDeadline(time.Time{})
-
-	// 照 上游实现的 TryGetDomainConfig：只服务清单里的域名。
-	// 清单外的 SNI 不签证书、不转发，避免把本机 443 变成开放代理。
-	if !e.managed(host) {
-		e.logf("未受管域名 %q，拒绝服务", host)
-		return
-	}
-
-	// 照 上游实现 OnRequest：请求到来这一刻才连上游，且只连一次。
-	// 两侧必须同一协议才能字节直通，所以上游按本地刚谈成的协议去谈；没谈成（空）就按 h1。
-	proto := tlsConn.ConnectionState().NegotiatedProtocol
-	if proto == "" {
-		proto = "http/1.1"
-	}
-	upTLS, err := e.dialUpstreamTLSProto(host, []string{proto})
-	if err != nil {
-		e.logf("上游不可达 %s（本地 ALPN=%q）：%v", host, proto, err)
-		return
-	}
-	defer upTLS.Close()
-	_ = upTLS.NetConn().SetDeadline(time.Time{})
-	// 就绪日志：本地 ALPN 决定浏览器是否复用同一条连接，上游协议决定能否字节直通，
-	// 耗时决定「页面要等多久才拿到这块资源」。这三项是定位「先乱后正常」的唯一客观依据。
-	e.logf("就绪 %s 本地=%q 上游=%q 耗时=%dms", host, proto, upTLS.ConnectionState().NegotiatedProtocol, time.Since(tReady).Milliseconds())
-
-	e.relay(tlsConn, upTLS)
-}
-
-func (e *engine) relay(a, b *tls.Conn) {
-	done := make(chan struct{}, 2)
-	go func() {
-		_, _ = io.Copy(b, a)
-		if t, ok := b.NetConn().(interface{ CloseWrite() error }); ok {
-			_ = t.CloseWrite()
+// splitFieldsMax 按空白切分，最多切成 n 段，多余部分整段留在最后一段里。
+// Response 的自定义内容带空格，用 strings.Fields 会把内容切碎。
+func splitFieldsMax(s string, n int) []string {
+	var out []string
+	for len(out) < n-1 {
+		s = strings.TrimLeft(s, " \t")
+		if s == "" {
+			return out
 		}
-		done <- struct{}{}
-	}()
-	go func() {
-		_, _ = io.Copy(a, b)
-		if t, ok := a.NetConn().(interface{ CloseWrite() error }); ok {
-			_ = t.CloseWrite()
+		i := strings.IndexAny(s, " \t")
+		if i < 0 {
+			return append(out, s)
 		}
-		done <- struct{}{}
-	}()
-	<-done
-	<-done
-}
-
-// handleTCPRelay 照 TcpReverseProxyHandler：按域名解析后连接同号端口，纯字节双向中继。
-func (e *engine) handleTCPRelay(host string, port int) func(net.Conn) {
-	return func(c net.Conn) {
-		defer c.Close()
-		ips := e.resolveHost(host)
-		var up net.Conn
-		var lastErr error
-		for _, ip := range ips {
-			if p := net.ParseIP(ip); p == nil || p.IsLoopback() || p.IsPrivate() || p.IsUnspecified() {
-				continue
-			}
-			d := net.Dialer{Timeout: dialTimeout}
-			conn, err := d.Dial("tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			up = conn
-			e.logf("TCP %s:%d → %s", host, port, ip)
-			break
-		}
-		if up == nil {
-			e.logf("TCP %s:%d 不可达：%v", host, port, lastErr)
-			return
-		}
-		defer up.Close()
-		done := make(chan struct{}, 2)
-		cp := func(dst, src net.Conn) {
-			_, _ = io.Copy(dst, src)
-			if t, ok := dst.(interface{ CloseWrite() error }); ok {
-				_ = t.CloseWrite()
-			}
-			done <- struct{}{}
-		}
-		go cp(up, c)
-		go cp(c, up)
-		<-done
-		<-done
+		out = append(out, s[:i])
+		s = s[i:]
 	}
-}
-
-func (e *engine) handleHTTP(c net.Conn) {
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	br := bufio.NewReader(io.LimitReader(c, 8192))
-	line, err := br.ReadString('\n')
-	if err != nil {
-		return
-	}
-	parts := strings.Fields(line)
-	if len(parts) < 3 {
-		return
-	}
-	host := ""
-	for {
-		l, err := br.ReadString('\n')
-		if err != nil {
-			break
-		}
-		l = strings.TrimRight(l, "\r\n")
-		if l == "" {
-			break
-		}
-		if strings.HasPrefix(strings.ToLower(l), "host:") {
-			host = strings.TrimSpace(l[5:])
-			break
-		}
-	}
-	if host == "" {
-		host = "github.com"
-	}
-	fmt.Fprintf(c, "HTTP/1.1 301 Moved Permanently\r\nLocation: https://%s%s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", host, parts[1])
-}
-
-// ---------------------------------------------------------------- 上游 ----
-
-func (e *engine) dialUpstreamTLS(host string) (*tls.Conn, error) {
-	return e.dialUpstreamTLSProto(host, []string{"http/1.1"})
-}
-
-// dialUpstreamTLSProto 按给定 ALPN 列表连上游，用于与客户端保持同一协议（h2 字节直通）。
-func (e *engine) dialUpstreamTLSProto(host string, protos []string) (*tls.Conn, error) {
-	if host == "" {
-		return nil, fmt.Errorf("空 SNI")
-	}
-	if len(protos) == 0 {
-		protos = []string{"http/1.1"}
-	}
-	ips := e.resolveHost(host)
-	// 照 上游实现：解析出回环就是 DNS 污染，直接判失败，绝不连回环（会连回自己）。
-	public := make([]string, 0, len(ips))
-	for _, ip := range ips {
-		p := net.ParseIP(ip)
-		if p == nil || p.IsLoopback() || p.IsPrivate() || p.IsUnspecified() {
-			continue
-		}
-		public = append(public, ip)
-	}
-	if len(public) == 0 {
-		if len(ips) > 0 {
-			e.logf("DNS 污染 %s：解析结果 %v 全是回环/私网，拒绝", host, ips)
-			return nil, fmt.Errorf("DNS 污染：%v", ips)
-		}
-		return nil, fmt.Errorf("解析不到地址")
-	}
-	ips = public
-	// 照 上游实现 GetReverseProxyIp + Implementation_DnsAnalysisServiceImpl（`?.First()`）：
-	// 顺序取第一条，不并发赛跑、不失败换下一条——换下一条等于每个请求白付一个握手预算。
-	ip := ips[0]
-	d := net.Dialer{Timeout: upConnTimeout}
-	raw, err := d.Dial("tcp", net.JoinHostPort(ip, "443"))
-	if err != nil {
-		e.logf("上游连不上 %s @ %s：%v", host, ip, err)
-		return nil, err
-	}
-	// 照 上游实现 HttpProxyServiceImpl:268-284 ——连上游时改写 ClientHello 的 server_name 扩展：
-	// 配置里给了替代 SNI 就用它替换，没给就整个删掉（Go 里 ServerName 为空即不发送 SNI）。
-	// 同时照 :385-391 OnCertificateValidation 的 e.IsValid = true：删了 SNI 后上游证书的域名
-	// 必然对不上目标域，所以上游证书一律放行，不按域名校验。
-	tc := tls.Client(raw, &tls.Config{
-		ServerName:         e.upstreamSNI(host),
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true,
-		NextProtos:         protos,
-		// 复用同一域名的 TLS 会话（TLS1.3 PSK），把整条握手的往返省掉。
-		ClientSessionCache: e.sessCache(host),
-	})
-	tHand := time.Now()
-	_ = raw.SetDeadline(time.Now().Add(upTLSHandshake))
-	if err := tc.Handshake(); err != nil {
-		raw.Close()
-		e.logf("上游握手失败 %s @ %s：%v", host, ip, err)
-		return nil, err
-	}
-	_ = raw.SetDeadline(time.Time{})
-	e.logf("上游 %s → %s（握手 %dms）", host, ip, time.Since(tHand).Milliseconds())
-	return tc, nil
-}
-
-// loadSniRepl 读 domains.conf 第二列：`域名 [替代SNI]`。
-// 照 上游实现 配置项的 ServerName 字段：填了就替换 ClientHello 里的 server_name，没填就不发 SNI。
-func loadSniRepl(path string) map[string]string {
-	out := map[string]string{}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return out
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		f := strings.Fields(line)
-		if len(f) >= 2 {
-			out[strings.ToLower(f[0])] = strings.ToLower(f[1])
-		}
+	if s = strings.TrimSpace(s); s != "" {
+		out = append(out, s)
 	}
 	return out
 }
 
-// loadIpRepl 读 domains.conf 第三列：`域名 [替代SNI] [上游IP,上游IP...]`。
-// 照 上游实现 配置项的 ForwardDomainIP：填了就直连这些 IP、不做 DNS 解析（它是提前把可用 IP 写进配置，
-// 靠这一步避开被掐死的 IP）；不填就照常跟随 53 解析。
-func loadIpRepl(path string) map[string][]string {
-	out := map[string][]string{}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return out
+// compilePattern 把域名表达式编译成正则，语义照 FastGithub 的 DomainPattern：
+// '*' 匹配除点之外的 0 到多个字符。不含 '*' 时返回 nil，走字符串精确比较。
+func compilePattern(p string) *regexp.Regexp {
+	if !strings.Contains(p, "*") {
+		return nil
 	}
-	for _, line := range strings.Split(string(b), "\n") {
+	var b strings.Builder
+	b.WriteString("^")
+	for i, part := range strings.Split(p, "*") {
+		if i > 0 {
+			b.WriteString("[^.]*")
+		}
+		b.WriteString(regexp.QuoteMeta(part))
+	}
+	b.WriteString("$")
+	re, err := regexp.Compile("(?i)" + b.String())
+	if err != nil {
+		return nil
+	}
+	return re
+}
+
+// loadDomains 读 conf/domains.conf，唯一真源，别处不得再抄一份。
+//
+//	第1列 域名表达式（* 表示除点外任意字符）
+//	第2列 SNI：'-' = 不发 SNI；留空 = 发真实域名；其它 = 该值（支持 @ipaddress/@random）
+//	第3列 固定上游 IP（逗号分隔），'-' 或空 = 走解析
+//	第4列 逗号分隔的选项：ignore-name / timeout=30s / dest=<uri> / respond=<code>:<ctype>:<body>
+func loadDomains() {
+	rules = rules[:0]
+	data, err := os.ReadFile(filepath.Join(modDir, "conf", "domains.conf"))
+	if err != nil {
+		logf("清单读取失败 %v", err)
+		return
+	}
+	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		f := strings.Fields(line)
-		if len(f) < 3 {
-			continue
-		}
-		var ips []string
-		for _, one := range strings.Split(f[2], ",") {
-			one = strings.TrimSpace(one)
-			if net.ParseIP(one) != nil {
-				ips = append(ips, one)
-			}
-		}
-		if len(ips) > 0 {
-			out[strings.ToLower(f[0])] = ips
-		}
-	}
-	return out
-}
-
-// upstreamSNI 返回连上游时实际要发的 SNI：空串表示不发（Go 的 tls 在 ServerName 为空时不写 server_name 扩展）。
-// 默认不发，照 上游实现 里 ServerName 为空即 Extensions.Remove("server_name")——这条是之前把 github.com
-// 从 000 拉回 200 的实测结论，不许回退；只有 domains.conf 第二列显式填了名字才替换。
-func (e *engine) upstreamSNI(host string) string {
-	h := strings.ToLower(strings.TrimSuffix(host, "."))
-	pick := func(v string) string {
-		if v == "-" {
-			return ""
-		}
-		return v
-	}
-	if v, ok := e.sniRepl[h]; ok {
-		return pick(v)
-	}
-	for d, v := range e.sniRepl {
-		if strings.HasSuffix(h, "."+d) {
-			return pick(v)
-		}
-	}
-	return ""
-}
-
-func loadDomains(path string) map[string]bool {
-	out := map[string]bool{}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return out
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		// 只认第一列。domains.conf 是「域名 [替代SNI] [上游IP]」三列格式，
-		// 整行当域名会造出 "gist.github.com github.com" 这种不存在的名字：
-		// 该域既不会出现在 -addrs 里、也永远解析不出，等于静默丢域（2026-12-30 实测）。
-		f := strings.Fields(line)
+		f := splitFieldsMax(line, 4)
 		if len(f) == 0 {
 			continue
 		}
-		out[strings.ToLower(f[0])] = true
-	}
-	return out
-}
-
-// managed 判断该 SNI 是否在受管清单内（含清单条目的下级子域）。
-func (e *engine) managed(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(host, "."))
-	if h == "" {
-		return false
-	}
-	if e.domains[h] {
-		return true
-	}
-	for d := range e.domains {
-		if strings.HasSuffix(h, "."+d) {
-			return true
-		}
-	}
-	return false
-}
-
-func (e *engine) resolveHost(host string) []string {
-	return e.lookupHost(host)
-}
-
-// lookupHost 是解析主路径：唯一跟随设备上监听 53 的解析器。
-func (e *engine) lookupHost(host string) []string {
-	// 配置里给了上游 IP 就直接用（上游实现 ForwardDomainIP 同义），不再解析，避开被污染的答案。
-	if ips, ok := e.ipRepl[host]; ok && len(ips) > 0 {
-		return ips
-	}
-	for d, ips := range e.ipRepl {
-		if len(ips) > 0 && strings.HasSuffix(host, "."+d) {
-			return ips
-		}
-	}
-
-	// 解析主路径：唯一来源——跟随设备上当前监听 53 的解析器。谁接管了 53 就跟谁，
-	// 系统自带的跟随系统，模块接管的跟随模块；不看系统 hosts（已被本模块钉到回环），
-	// 也不内置任何公共 DNS / DoH 预设。
-	var ips []string
-	listeners := port53Listeners()
-	if len(listeners) > 0 {
-		ips = udpLookupVia(listeners, host)
-		if len(ips) == 0 {
-			e.logf("跟随 53（%s）没解析出 %s", strings.Join(listeners, ","), host)
-		}
-	} else {
-		e.logf("53 上没有监听者")
-	}
-	// 解析主路径全空：用上一次进程解析到并落盘的地址（重启前数据对接重启后）。
-	// 只在拿不到任何答案时兜一下，不影响「每次 OnRequest 重新解析」的口径。
-	if len(ips) == 0 {
-		if snap := e.snapFor(host); len(snap) > 0 {
-			e.logf("解析不到 %s，用上次落盘的地址 %v", host, snap)
-			ips = snap
-		}
-	}
-	if len(ips) == 0 {
-		e.logf("上游 %s 解析失败（跟随 53 与内置 DNS 都没拿到地址）", host)
-	}
-	if len(ips) > 0 {
-		e.snapSet(host, ips)
-	}
-	return ips
-}
-
-// ---------------------------------------------------------------- 上游地址 ----
-
-// follow53LookupA 只查 A 记录，供枚举/探测取候选地址用。
-// 解析源唯一：设备上当前监听 53 的那个解析器（port53Listeners 读内核 socket 表得到），
-// 不内置任何公共 DNS / DoH 预设，也不读 system hosts——hosts 已被本模块钉到回环。
-func follow53LookupA(host string) []string {
-	for _, srv := range port53Listeners() {
-		if ips := dnsQuery(srv, host, 1); len(ips) > 0 {
-			return ips
-		}
-	}
-	return nil
-}
-// ------------------------------------------------ 解析：全局跟随 53 监听者 ----
-
-// port53Listeners 给出解析要问的 53 地址，口径是「设备上谁接管了 53 就跟谁」。
-//
-// 2026-12-30 实测：AdGuard 绑的是 127.0.0.1:43483，53 上没有监听 socket，
-// 是 iptables 的 `-A OUTPUT -j ADGUARD` + `--dport 53 -j REDIRECT --to-ports 43483`
-// 把发往 53 的包转给它。所以只读 socket 表找 :0035 会永远为空（这正是 CDN 域一直
-// 拿不到候选、只能靠内置 DoH 的原因）。正确做法是直接问 127.0.0.1:53，让内核去转，
-// 谁接管就落到谁手上；socket 表里若另有绑在具体地址上的解析器，再一并补上。
-func port53Listeners() []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(addr string) {
-		if addr == "" || seen[addr] {
-			return
-		}
-		seen[addr] = true
-		out = append(out, addr)
-	}
-	add("127.0.0.1:53")
-	for _, f := range []string{"/proc/net/udp", "/proc/net/udp6"} {
-		b, err := os.ReadFile(f)
-		if err != nil {
+		r := domainRule{name: strings.ToLower(f[0])}
+		if r.name == "" {
 			continue
 		}
-		for i, line := range strings.Split(string(b), "\n") {
-			if i == 0 {
-				continue
+		r.re = compilePattern(r.name)
+		r.segs = strings.Count(r.name, ".") + 1
+		if len(f) > 1 && f[1] != "" && f[1] != "@domain" {
+			if f[1] == "-" {
+				r.noSNI = true
+			} else {
+				r.sni = strings.ToLower(f[1])
 			}
-			fields := strings.Fields(line)
-			if len(fields) < 4 {
-				continue
-			}
-			local := fields[1]
-			if !strings.HasSuffix(local, ":0035") {
-				continue
-			}
-			// 只有未连接状态的监听 socket 才应答查询
-			if fields[3] != "07" {
-				continue
-			}
-			hostPort := strings.TrimSuffix(local, ":0035")
-			var ip net.IP
-			if len(hostPort) == 8 { // IPv4，小端十六进制
-				var a, b2, c, d4 uint64
-				fmt.Sscanf(hostPort, "%02X%02X%02X%02X", &a, &b2, &c, &d4)
-				ip = net.IPv4(byte(a), byte(b2), byte(c), byte(d4))
-			} else if len(hostPort) == 32 { // IPv6，每组为小端 32 位
-				raw := make([]byte, 16)
-				for g := 0; g < 4; g++ {
-					var w uint64
-					fmt.Sscanf(hostPort[g*8:(g+1)*8], "%08X", &w)
-					raw[g*4+0] = byte(w)
-					raw[g*4+1] = byte(w >> 8)
-					raw[g*4+2] = byte(w >> 16)
-					raw[g*4+3] = byte(w >> 24)
+		}
+		if len(f) > 2 && f[2] != "-" {
+			for _, ip := range strings.Split(f[2], ",") {
+				if ip = strings.TrimSpace(ip); ip != "" {
+					r.ips = append(r.ips, ip)
 				}
-				ip = net.IP(raw)
-			}
-			if ip == nil {
-				continue
-			}
-			switch {
-			case ip.IsUnspecified():
-				add("127.0.0.1:53")
-				add("[::1]:53")
-			case ip.To4() != nil:
-				add(ip.String() + ":53")
-			default:
-				add("[" + ip.String() + "]:53")
 			}
 		}
+		if len(f) > 3 {
+			for _, opt := range strings.Split(f[3], ",") {
+				opt = strings.TrimSpace(opt)
+				k, v, _ := strings.Cut(opt, "=")
+				switch strings.ToLower(strings.TrimSpace(k)) {
+				case "ignore-name":
+					r.ignoreName = true
+				case "timeout":
+					if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil {
+						r.timeout = d
+					}
+				case "dest":
+					r.dest = strings.TrimSpace(v)
+				case "respond":
+					// code:ctype:body，body 可省略
+					parts := strings.SplitN(v, ":", 3)
+					if len(parts) >= 2 {
+						rr := &respRule{ctype: strings.TrimSpace(parts[1])}
+						if n, err := strconv.Atoi(strings.TrimSpace(parts[0])); err == nil {
+							rr.status = n
+						}
+						if len(parts) == 3 {
+							rr.content = parts[2]
+						}
+						r.resp = rr
+					}
+				}
+			}
+		}
+		rules = append(rules, r)
 	}
-	return out
+	// 更具体的表达式先命中：段数多的在前；同段数时字面段优先于含 '*' 的段。
+	sort.SliceStable(rules, func(i, j int) bool {
+		if rules[i].segs != rules[j].segs {
+			return rules[i].segs > rules[j].segs
+		}
+		wi, wj := strings.Contains(rules[i].name, "*"), strings.Contains(rules[j].name, "*")
+		if wi != wj {
+			return !wi
+		}
+		return rules[i].name < rules[j].name
+	})
+	logf("清单载入 %d 条域（含通配）", len(rules))
 }
 
-
-func udpLookupVia(servers []string, host string) []string {
-	for _, srv := range servers {
-		// 只问这一个解析器，把 AAAA 与 A 的答案并成一个列表交出去，
-		// 不排协议族优先级——谁能用由后面的实测/试连决定。
-		var ips []string
-		ips = append(ips, dnsQuery(srv, host, 28)...)
-		ips = append(ips, dnsQuery(srv, host, 1)...)
-		if len(ips) > 0 {
-			return ips
-		}
-	}
-	return nil
-}
-
-// dnsQuery 一个 QTYPE（1=A，28=AAAA）；返回值按应答顺序，去重。
-func dnsQuery(server, host string, qtype uint16) []string {
-	var id [2]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		return nil
-	}
-	q := make([]byte, 0, 64)
-	q = append(q, id[0], id[1], 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
-	for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
-		if len(label) == 0 || len(label) > 63 {
-			return nil
-		}
-		q = append(q, byte(len(label)))
-		q = append(q, label...)
-	}
-	q = append(q, 0x00, byte(qtype>>8), byte(qtype), 0x00, 0x01)
-
-	conn, err := net.DialTimeout("udp", server, 3*time.Second)
+// loadConfig 读 conf/config.conf。只认 key=value，值可带双引号。
+func loadConfig() {
+	conff.enable = true // 证书链默认开：模块装了就是为了用
+	conff.mode = "http"
+	data, err := os.ReadFile(filepath.Join(modDir, "conf", "config.conf"))
 	if err != nil {
-		return nil
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := conn.Write(q); err != nil {
-		return nil
-	}
-	buf := make([]byte, 1500)
-	n, err := conn.Read(buf)
-	if err != nil || n < 12 {
-		return nil
-	}
-	resp := buf[:n]
-	if resp[0] != id[0] || resp[1] != id[1] {
-		return nil
-	}
-	qdcount := int(resp[4])<<8 | int(resp[5])
-	ancount := int(resp[6])<<8 | int(resp[7])
-	off := 12
-	for i := 0; i < qdcount; i++ {
-		off = skipDnsName(resp, off)
-		off += 4
-	}
-	var ips []string
-	seen := map[string]bool{}
-	add := func(ip string) {
-		if ip != "" && !seen[ip] {
-			seen[ip] = true
-			ips = append(ips, ip)
-		}
-	}
-	for i := 0; i < ancount && off >= 0 && off < n; i++ {
-		off = skipDnsName(resp, off)
-		if off < 0 || off+10 > n {
-			break
-		}
-		typ := int(resp[off])<<8 | int(resp[off+1])
-		rdlen := int(resp[off+8])<<8 | int(resp[off+9])
-		off += 10
-		if off+rdlen > n {
-			break
-		}
-		if typ == int(qtype) {
-			switch {
-			case typ == 1 && rdlen == 4:
-				add(net.IPv4(resp[off], resp[off+1], resp[off+2], resp[off+3]).String())
-			case typ == 28 && rdlen == 16:
-				add(net.IP(resp[off : off+16]).String())
-			}
-		}
-		off += rdlen
-	}
-	return ips
-}
-
-// skipDnsName 跳过一个（可能带压缩指针的）域名，返回下一个字段的偏移；越界返回 -1。
-func skipDnsName(b []byte, off int) int {
-	for off >= 0 && off < len(b) {
-		c := b[off]
-		if c == 0 {
-			return off + 1
-		}
-		if c&0xC0 == 0xC0 {
-			return off + 2
-		}
-		off += int(c) + 1
-	}
-	return -1
-}
-
-// ---------------------------------------------------------------- 自检/工具 ----
-
-// systemRoots 取系统根证书。Android 上 Go 的 SystemCertPool 常返回空池
-// （它只认 /etc 下那几份 bundle），此时直接扫 Android 自己的 cacerts 目录。
-func systemRoots() *x509.CertPool {
-	if pool, err := x509.SystemCertPool(); err == nil && pool != nil && len(pool.Subjects()) > 0 {
-		return pool
-	}
-	out := x509.NewCertPool()
-	dirs := []string{
-		"/apex/com.android.conscrypt/cacerts",
-		"/system/etc/security/cacerts",
-		"/data/misc/user/0/cacerts-added",
-	}
-	for _, dir := range dirs {
-		ents, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, ent := range ents {
-			b, err := os.ReadFile(filepath.Join(dir, ent.Name()))
-			if err != nil {
-				continue
-			}
-			for {
-				var blk *pem.Block
-				blk, b = pem.Decode(b)
-				if blk == nil {
-					break
-				}
-				if blk.Type != "CERTIFICATE" {
-					continue
-				}
-				if c, err := x509.ParseCertificate(blk.Bytes); err == nil {
-					out.AddCert(c)
-				}
-			}
-		}
-	}
-	return out
-}
-
-func upstreamCheck(host string) {
-	pool := systemRoots()
-	fmt.Printf("ROOTS=%d\n", len(pool.Subjects()))
-	listeners := port53Listeners()
-	fmt.Printf("PORT53=%v\n", listeners)
-	var ips []string
-	if len(listeners) > 0 {
-		ips = udpLookupVia(listeners, host)
-	}
-	fmt.Printf("FOLLOW53_IPS=%v\n", ips)
-
-	for _, ip := range ips {
-		d := net.Dialer{Timeout: dialTimeout}
-		raw, derr := d.Dial("tcp", net.JoinHostPort(ip, "443"))
-		if derr != nil {
-			fmt.Printf("DIAL %s FAIL %v\n", ip, derr)
-			continue
-		}
-		tc := tls.Client(raw, &tls.Config{ServerName: host, RootCAs: pool, MinVersion: tls.VersionTLS12})
-		herr := tc.Handshake()
-		fmt.Printf("HANDSHAKE %s %v\n", ip, herr)
-		if herr == nil {
-			st := tc.ConnectionState()
-			fmt.Printf("CHAIN %d SUBJ %s\n", len(st.PeerCertificates), st.PeerCertificates[0].Subject.String())
-		}
-		raw.Close()
-		if herr == nil {
-			return
-		}
-	}
-}
-
-func probeLocal(host string) error {
-	d := net.Dialer{Timeout: probeTimeout}
-	raw, err := d.Dial("tcp", "127.0.0.1:443")
-	if err != nil {
-		return fmt.Errorf("连不上本地 443：%w", err)
-	}
-	defer raw.Close()
-	_ = raw.SetDeadline(time.Now().Add(probeTimeout))
-	pool := systemRoots()
-	if len(pool.Subjects()) == 0 {
-		return fmt.Errorf("读不到系统证书库")
-	}
-	tc := tls.Client(raw, &tls.Config{ServerName: host, RootCAs: pool, MinVersion: tls.VersionTLS12})
-	if err := tc.Handshake(); err != nil {
-		return fmt.Errorf("证书校验失败：%w", err)
-	}
-	return nil
-}
-
-func (e *engine) logf(format string, args ...any) {
-	if e.logFile == nil {
-		// 诊断子命令没有日志文件时打到 stderr，别把失败吞掉。
-		fmt.Fprintf(os.Stderr, "%s %s\n", time.Now().Format("2006-01-02 15:04:05"), fmt.Sprintf(format, args...))
+		logf("配置读取失败 %v（按默认值继续）", err)
 		return
 	}
-	e.logMu.Lock()
-	defer e.logMu.Unlock()
-	fmt.Fprintf(e.logFile, "%s %s\n", time.Now().Format("2006-01-02 15:04:05"), fmt.Sprintf(format, args...))
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		switch k {
+		case "GHRP_ENABLE":
+			conff.enable = v == "1"
+		case "GHRP_MODE":
+			conff.mode = v
+		case "GHRP_MIRROR_STATION":
+			conff.mirrorStation = v
+		case "GHRP_MIRROR_HARD":
+			conff.mirrorHard = strings.Fields(v)
+		case "GHRP_DNS_UPSTREAM":
+			conff.dnsUpstream = strings.Fields(strings.ReplaceAll(v, ",", " "))
+		}
+	}
+	if len(conff.dnsUpstream) == 0 {
+		// FastGithub 的 FallbackDns 同义：必须支持 TCP 查询，且是线路可达的公共解析器。
+		conff.dnsUpstream = []string{"223.5.5.5:53", "119.29.29.29:53", "114.114.114.114:53"}
+	}
+	logf("配置载入 enable=%v mode=%s 镜像站=%q 下载域=%d 个 上游DNS=%d 个", conff.enable, conff.mode, conff.mirrorStation, len(conff.mirrorHard), len(conff.dnsUpstream))
 }
 
-func modDir() string {
-	if d := os.Getenv("MODDIR"); d != "" {
-		return d
-	}
-	if exe, err := os.Executable(); err == nil {
-		return filepath.Dir(filepath.Dir(exe))
-	}
-	return "."
+// ---- 接管装配 ----
+//
+// 口径（2027-01-01 重建）：接管不再按「段表 IP 清单」逐条下发，改成与网络无关的固定规则——
+// 所有出站 443 进引擎，引擎按 ClientHello 里的 ServerName 分流：受管域走反代，其余原样透传。
+// 这样切网、换运营商、换解析答案都不需要重建规则，旧那套“网络事件驱动重建链”整条删掉。
+//
+// 头部两条 RETURN 缺一不可：
+//   - 目的 127/8 直接放行，否则引擎自己连上游时又被重定向回自己，形成死循环；
+//   - uid 0 放行，否则 root 侧的安装、自检、模块自身出站全被卷进来。
+
+const redirChain = "GHFAST"
+
+func iptables(args ...string) (string, error) {
+	out, err := exec.Command("iptables", append([]string{"-t", "nat"}, args...)...).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
 }
 
-func randSerial() (*big.Int, error) {
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
-		return nil, err
+func redirectInstall() {
+	// 幂等：链已存在时 -N 会报错，忽略即可，随后 -F 清空按新口径重装。
+	iptables("-N", redirChain)
+	if _, err := iptables("-F", redirChain); err != nil {
+		logf("接管：清空旧链失败 %v", err)
+		return
 	}
-	buf[0] = (buf[0] & 0x7f) | 0x01
-	return new(big.Int).SetBytes(buf), nil
+	steps := [][]string{
+		{"-A", redirChain, "-d", "127.0.0.0/8", "-j", "RETURN"},
+		// 引擎自己发出的 DNS 查询直接放行，必须排在 `--uid-owner 0 -j RETURN` 之前：
+		// 那条 RETURN 只是退出本链，包会继续落到 nat OUTPUT 的下一条 ADGUARD——
+		// 它的 `-p udp --dport 53 -j REDIRECT --to-ports 44328` 把模块发往 223.5.5.5:53 的查询
+		// 改道回本机 AdGuard，AdGuard 再把受管域转给 127.0.0.1:15353（本进程），绕一圈拿回环。
+		// nat 表里 ACCEPT 是终止整表遍历，包按原目的地走默认路由出网，AdGuard 看不到它。
+		//
+		// 这里不能用 SO_MARK 放行：Android 的路由按 fwmark 选表，`ip rule` 末尾是
+		// `32000: from all unreachable`，自定义 mark 不命中任何路由表，包直接 network is unreachable
+		// （2027-01-02 17:57:49 实测，三条明文源全是这个报错）。按 uid0+53 放行不受路由表影响。
+		{"-A", redirChain, "-m", "owner", "--uid-owner", "0", "-p", "udp", "--dport", "53", "-j", "ACCEPT"},
+		{"-A", redirChain, "-m", "owner", "--uid-owner", "0", "-p", "tcp", "--dport", "53", "-j", "ACCEPT"},
+		{"-A", redirChain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"},
+	}
+	// 不碰 53：跟随「53 端口实际被谁接走」的那一方（AdGuard / 系统解析）。
+	// 2027-01-01 实测：nat OUTPUT 第 1 条是 ADGUARD，它把 dport 53 一律改道到自己的端口，
+	// 且只放行 uid0+gid9000；模块在这里再挂一条改道永远轮不到（包计数 0/0），
+	// 就算轮到了也是从别人手里抢，与跟随口径相反。解析一律交给原来那一方，模块只做 443。
+	// 只圈 GitHub 段：2027-01-01 实测，全量 443 会把整机所有 HTTPS 卷进引擎，
+	// 非受管域只能靠 SO_ORIGINAL_DST 透传，日志里成片 connection refused（106.38.225.x / 111.206.29.x），
+	// 页面加载被拖到乱序。这里按段一条一条装，段外流量一律不碰。
+	// 53 改道（自己接管形态）：与段表无关，段表空也要装——否则 DNS 接管等于没接。
+	// 链首已有的 `-d 127.0.0.0/8 RETURN` 与 `--uid-owner 0 RETURN` 同时是防环闸：
+	// 本进程自己转发出去的上游查询不会被再截一次（不然系统 DNS 也会被改道回来，环死）。
+	if dnsOwns53 && dnsPort != "" {
+		steps = append(steps,
+			[]string{"-A", redirChain, "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dnsPort},
+			[]string{"-A", redirChain, "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dnsPort},
+		)
+	}
+
+	webSegsMu.Lock()
+	segs := append([]*net.IPNet(nil), webSegs...)
+	webSegsMu.Unlock()
+	if len(segs) == 0 {
+		logf("接管：段表为空，本次只装 DNS 接管（443 段规则缺失，段表载入后需重启引擎）")
+	} else {
+		for _, n := range segs {
+			steps = append(steps, []string{"-A", redirChain, "-d", n.String(), "-p", "tcp", "--dport", "443", "-j", "REDIRECT", "--to-ports", "443"})
+		}
+	}
+	for i, s := range steps {
+		if out, err := iptables(s...); err != nil {
+			logf("接管：第 %d/%d 步 %v 失败 %v %s；接管不完整，链上只剩前 %d 条", i+1, len(steps), s, err, out, i)
+			return
+		}
+	}
+	// OUTPUT 只挂一次：反复 -I 会堆出多条同名跳转，流量被重复重定向。
+	// 用 -C 先问，没有才 -I。
+	if _, err := iptables("-C", "OUTPUT", "-j", redirChain); err != nil {
+		if out, err := iptables("-I", "OUTPUT", "-j", redirChain); err != nil {
+			logf("接管：挂 OUTPUT 失败 %v %s", err, out)
+			return
+		}
+	}
+	logf("接管在位：nat OUTPUT -> %s，按段表 REDIRECT 443 进引擎，按 ServerName 分流", redirChain)
 }
 
-func writeFile(path string, data []byte, mode os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
-		return err
+func redirectClear() {
+	for i := 0; i < 8; i++ {
+		if _, err := iptables("-D", "OUTPUT", "-j", redirChain); err != nil {
+			break
+		}
 	}
-	if err := os.Chmod(tmp, mode); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, path)
+	iptables("-F", redirChain)
+	iptables("-X", redirChain)
 }
 
-func fileExists(p string) bool {
-	st, err := os.Stat(p)
-	return err == nil && !st.IsDir()
+// 不再做「受管域解析补链」。
+//
+// 这段本来存在的理由：跟随口径下解析交给 53 的实际监听者，它给出的地址不保证落在 GitHub 自有段内
+// （2027-01-01 实测 github.com -> 20.6.7.17，17 条段全圈不到），所以要把解析结果补成 /32 才能进引擎。
+// 现在模块自己拿解析：受管域一律答 127.0.0.1 / ::1，客户端连的就是本机 443，不存在「段外地址漏出去」。
+// 留着反而是错的——补进来的是真地址 /32，会把本该进环回的流量又按真地址圈一遍，还多一次解析。
+
+// lockFile 持有单实例锁的文件描述符，必须留在包级。
+//
+// 用局部变量时函数返回后 *os.File 无人引用，GC 触发 finalizer 关掉 fd，flock 随 fd 关闭而释放：
+// 第一个进程还活着，锁却已经没了，第二个实例照样能过锁、装一遍链、最后在 bind 端口时失败退出。
+// 2027-01-02 实机实测：17:54:49 正常启动，17:55:06 又来一个实例打满启动日志并报
+// `listen udp 127.0.0.1:15353: bind: address already in use`、`listen tcp4 127.0.0.1:443: bind: address already in use`。
+var lockFile *os.File
+
+// lockInstance 单实例：引擎被重复拉起时，第二个进程立刻退出。
+// 用 flock 而不是 pid 文件——进程被 kill -9 时 pid 文件会留脏值，flock 随进程释放。
+func lockInstance(path string) bool {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return false
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return false
+	}
+	lockFile = f
+	return true
+}
+
+func main() {
+	state := flag.String("state", "/data/adb/github-sni-bypass", "运行数据目录")
+	conf := flag.String("conf", "/data/adb/modules/github-sni-bypass", "模块目录")
+	listen := flag.String("listen", "127.0.0.1:443", "接管入口监听地址")
+	dnsAddr := flag.String("dns", "127.0.0.1:15353", "DNS 接管监听地址（AdGuardHome 的上游）")
+	initCA := flag.Bool("init", false, "只准备 CA 并打印 CA_HASH_NAME 后退出（证书装配脚本调用）")
+	caPath := flag.String("ca", "", "CA 目录（配合 -init，缺省 <state>/ca）")
+	flag.Parse()
+
+	modDir = *conf
+	stateDir = *state
+
+	// 形态必须在起监听之前定下来：它决定监听地址本身。
+	//   有 AdGuardHome（模块启用）→ 做它的上游，监听 -dns 给的 127.0.0.1:15353，绝不碰 53；
+	//   没有（未装 / 已禁用）→ 自己独占 53：直接 bind 127.0.0.1:53，受管域自己答、其余转发系统 DNS。
+	// 判据取「模块启用状态」而不是「开机瞬间谁先跑」：按进程判会在 AdGuard 起得晚时把它锁出 53。
+	//
+	// 绑 127.0.0.1:53 而不是 0.0.0.0:53 是必须的：REDIRECT 只把目的改成 127.0.0.1:53，源仍是客户端真实地址。
+	// 绑 0.0.0.0 时内核给回包选的源是目的侧地址（如 192.168.1.60:53），与 conntrack 记的回程元组
+	// （127.0.0.1:53 → 客户端）对不上，反向还原不生效，包被客户端 socket 当陌生源丢掉（实测 NoPorts +1、客户端 0 字节）。
+	// 绑 127.0.0.1:53 后回包源固定 127.0.0.1:53，conntrack 认得，自动还原成客户端原本要问的那个 DNS 地址。
+	agActive := adGuardActive()
+	if agActive {
+		dnsListen = *dnsAddr
+	} else {
+		dnsListen = "127.0.0.1:53"
+	}
+	if _, p, err := net.SplitHostPort(dnsListen); err == nil {
+		dnsPort = p
+	}
+
+	// -init 是 lib/cacert.sh 与二进制之间的唯一契约入口：脚本只解析 CA_HASH_NAME 一行，
+	// 幂等——证书已存在时只读取并打印指纹，不重签（重签会让已装进系统库的那张失效）。
+	if *initCA {
+		runInit(*caPath)
+		return
+	}
+
+	os.MkdirAll(stateDir, 0o755)
+
+	if !lockInstance(filepath.Join(stateDir, "ghfast.lock.file")) {
+		return
+	}
+	var err error
+	logFile, err = os.OpenFile(filepath.Join(stateDir, "ghfast.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	defer logFile.Close()
+
+	loadConfig()
+	loadDomains()
+	// 接管规则是按段装的（只圈 GitHub 段），段表必须先就位，否则装出来是空链。
+	loadSegments()
+
+	// DNS 接管先起：它是 443 的上游入口——受管域解析到 127.0.0.1 之后，客户端连的就是本机 443。
+	// 起不来就只跑 443 段表这条兜底腿（App 缓存了真 IP 时仍能进引擎），不影响原有路径。
+	// 只在本进程确实在听 dnsListen 时才允许改道：startDNS 失败还装 53 重定向，
+	// 等于把 53 指向没人应答的端口，整机 DNS 全断——所以 dnsOwns53 只在成功分支置真。
+	if err := startDNS(dnsListen); err != nil {
+		logf("DNS 接管未起：%v（只跑 443 段表腿）", err)
+	} else if agActive {
+		logf("DNS 接管形态：AdGuardHome 模块启用，做它的上游（不抢 53，转发只走 dnscrypt 防环）")
+	} else {
+		dnsOwns53 = true
+		logf("DNS 接管形态：没有启用的 AdGuardHome，自己独占 53（受管域自己答，其余转发系统 DNS）")
+	}
+
+	redirectInstall()
+
+	ln, err := listenTCP(*listen)
+	if err != nil {
+		logf("监听 %s 失败 %v", *listen, err)
+		os.Exit(1)
+	}
+	logf("引擎启动：监听 %s，清单 %d 域", *listen, len(rules))
+
+	// 同端口再起一条 IPv6 环回：DNS 接管让受管域的 AAAA 回 ::1，只监听 127.0.0.1 时
+	// IPv6 客户端连 [::1]:443 会直接被拒（2027-01-01 首轮装机前的判据缺口），
+	// 浏览器要等一次失败才回落 v4。这里让两条栈各有一条真监听，地址选择仍由客户端自己定。
+	if la, err := net.ResolveTCPAddr("tcp", *listen); err == nil && la.IP != nil && la.IP.To4() != nil && !la.IP.IsUnspecified() {
+		if ln6, err := listenTCP(net.JoinHostPort("::1", strconv.Itoa(la.Port))); err == nil {
+			go serve(ln6)
+			logf("引擎启动：同端口再监听 [::1]:%d（AAAA 回 ::1 需要它）", la.Port)
+		} else {
+			logf("IPv6 环回监听失败 %v（AAAA 仍回 ::1，v6 客户端会连不上）", err)
+		}
+	}
+
+	// 解析器预热：开机后先把清单里每个域问一遍，页面第一枪就不用等 DNS。
+	go warmUp()
+
+	// 官方 meta 段表：开机动一次，之后每 6 小时一次，拉到新段就重装 443 段规则。
+	go metaLoop()
+
+	// 后台测速循环：对齐 FastGithub.DomainResolve.DomainResolveHostedService，
+	// 每 1 秒把所有登记过的域重测一遍。FastGithub 没有网变监听，换网收敛就靠它。
+	go speedLoop(context.Background())
+
+	sigc := make(chan os.Signal, 1)
+	signal.Notify(sigc, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sigc
+		logf("收到退出信号，撤接管")
+		redirectClear()
+		os.Exit(0)
+	}()
+
+	serve(ln)
 }

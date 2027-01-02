@@ -1,7 +1,0 @@
-#!/system/bin/sh
-# bin/ghrp —— 旧模块 lib/cacert.sh 里写死的二进制路径（BIN="$MODDIR/bin/ghrp"）。
-# 那份挂载实现是逐字节原样搬来的，一个字都不改，所以这里只做名字对接：
-# 本模块引擎叫 ghfast，转手 exec 过去，参数原样透传（-init -ca <dir> 等）。
-# exec 是进程替换，不会多留一层进程。
-_here=$(cd "${0%/*}" 2>/dev/null && pwd)
-exec "$_here/ghfast" "$@"

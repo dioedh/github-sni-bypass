@@ -265,6 +265,21 @@ ff_ca_audit() {
   [ -n "$(ff_ca_dirs)" ] || _fca_bad="$_fca_bad userstore_absent"
   # 开关判据按库枚举（不写死单一路径）：同一键可能同时存在于 fenix_preferences.xml 与
   # org.mozilla.firefox_preferences.xml，只查其中一个会把另一个的 false 漏过去，巡检假绿。
+  # 火狐层前置：判断用户区（CE）此刻能不能读。**只认系统自己的事实**
+  # （init 设的 sys.user.0.ce_available），不自造探测。
+  # 2026-12-31 实证：原先用「ls /data/data/<pkg> 失败」当判据，在 SDK35 上不成立——
+  # 未解锁时该目录照样列得出来，于是开机那一刻报 fenix_pref_missing gecko_profile_absent、
+  # 补装后仍报 ERROR，而 prefs.js / user.js 的 mtime 一直是 12-30 15:02，从没被动过；
+  # 真值在解锁后同一函数 rc=0 全绿。把「读不到」谎报成「没配置」会连带触发无谓补装，
+  # 用户库被堆成 2a24c0c1.0/.1/.2/.3 四份就是这么来的。
+  # 火狐没装同理：无该使用路径，两条开关判据不成立也不算缺项。
+  # 这里只标一个「未就绪」，两个开关判据整段跳过；真缺项（CA 没装）照旧报。
+  _fca_ff_skip=0
+  if [ ! -d "/data/data/$FF_PKG" ]; then
+    _fca_ff_skip=1
+  elif [ "$(getprop sys.user.0.ce_available 2>/dev/null)" != "true" ]; then
+    _fca_ff_skip=1
+  fi
   _fca_pl=0
   for _fcp in "$FF_PREFS_DIR"/*.xml; do
     [ -f "$_fcp" ] || continue
@@ -273,7 +288,7 @@ ff_ca_audit() {
     grep -q "name=\"$FF_PREF_KEY\" value=\"true\"" "$_fcp" 2>/dev/null \
       || _fca_bad="$_fca_bad fenix_pref_off:${_fcp##*/}"
   done
-  [ "$_fca_pl" -gt 0 ] || _fca_bad="$_fca_bad fenix_pref_missing"
+  [ "$_fca_pl" -gt 0 ] || [ "$_fca_ff_skip" = "1" ] || _fca_bad="$_fca_bad fenix_pref_missing"
   _fca_js=0
   for _fcu in /data/data/"$FF_PKG"/files/mozilla/*/user.js; do
     [ -f "$_fcu" ] || continue
@@ -283,7 +298,12 @@ ff_ca_audit() {
     grep -q 'security.certerrors.mitm.auto_enable_enterprise_roots", true' "$_fcu" 2>/dev/null \
       || _fca_bad="$_fca_bad gecko_autoenable_off"
   done
-  [ "$_fca_js" -gt 0 ] || _fca_bad="$_fca_bad gecko_profile_absent"
+  [ "$_fca_js" -gt 0 ] || [ "$_fca_ff_skip" = "1" ] || _fca_bad="$_fca_bad gecko_profile_absent"
+  # 只有火狐层读不到（其余全绿）→ 单独返回 2：调用方不补装、不报 ERROR，等下次巡检。
+  if [ "$_fca_ff_skip" = "1" ] && [ -z "$_fca_bad" ]; then
+    echo not_ready
+    return 2
+  fi
   [ -n "$_fca_bad" ] || return 0
   echo $_fca_bad
   return 1
@@ -337,14 +357,24 @@ ff_trust() {
   [ "${GHRP_ENABLE:-0}" = "1" ] || return 0
   [ -f "$HELPER" ] && [ -f "$CA_PEM" ] || return 0
   _fct_ok=0
-  if _fct_bad=$(ff_ca_audit); then
+  _fct_bad=$(ff_ca_audit)
+  _fct_rc=$?
+  if [ "$_fct_rc" = "0" ]; then
     _fct_ok=1
     log "证书巡检 ok：alias 在、per-user 用户库一致、火狐两处开关 true"
+  elif [ "$_fct_rc" = "2" ]; then
+    # 火狐 profile 此刻读不到（开机早期用户区未解锁）：不是缺项，不补装、不报 ERROR，
+    # 也不做后面的进程对账（证书状态本来就没判完，force-stop 火狐只会白关一次）。
+    log "证书巡检未就绪：火狐 profile 此刻读不到（开机早期用户区未解锁），本次不判缺项、不补装，等下次巡检"
+    return 0
   else
     log "证书巡检缺项：$(echo $_fct_bad)，开始补装"
     if ff_ca_install; then
       _fct_bad=$(ff_ca_audit)
-      if [ -n "$_fct_bad" ]; then
+      _fct_rc2=$?
+      if [ "$_fct_rc2" = "2" ]; then
+        log "证书补装后火狐层仍未就绪（用户区未解锁），CA 部分已处理，等下次巡检复核"
+      elif [ -n "$_fct_bad" ]; then
         log "ERROR 补装后仍有缺项：$(echo $_fct_bad)"
       else
         _fct_ok=1

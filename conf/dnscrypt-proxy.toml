@@ -1,0 +1,95 @@
+##############################################
+#  dnscrypt-proxy 配置（FastGithub 原样搬入）
+#
+#  与 FastGithub 自带那份的唯一差别：监听端口。
+#  FastGithub 写的是 127.0.0.1:53（它在 PC 上直接接管系统 53）；
+#  本模块的 53 一律跟随实际监听者（AdGuard / 系统 DNS），绝不抢占，
+#  所以这里只监听 127.0.0.1:5353，由引擎按需向它查询。
+##############################################
+
+# 只听本机 5353，不碰 53
+listen_addresses = ['127.0.0.1:5353']
+
+max_clients = 250
+
+# 服务器属性要求（与 FastGithub 一致）
+ipv4_servers = true
+ipv6_servers = false
+dnscrypt_servers = true
+doh_servers = true
+odoh_servers = false
+
+require_dnssec = false
+require_nolog = true
+require_nofilter = true
+
+disabled_server_names = []
+
+force_tcp = false
+
+# 单次查询超时（毫秒）
+timeout = 5000
+keepalive = 30
+
+# 证书重载间隔（分钟）
+cert_refresh_delay = 240
+
+# bootstrap：只用它拉服务器地址，用户查询不经过它
+bootstrap_resolvers = ['223.5.5.5:53', '119.29.29.29:53']
+ignore_system_dns = true
+
+# 网络就绪探测：连不上就等着，不乱退出
+netprobe_timeout = 30
+netprobe_address = '223.5.5.5:53'
+
+log_level = 2
+
+# 合成响应
+block_ipv6 = false
+block_unqualified = true
+block_undelegated = true
+reject_ttl = 10
+
+# 本地缓存
+cache = true
+cache_size = 4096
+cache_min_ttl = 60
+cache_max_ttl = 600
+cache_neg_min_ttl = 60
+cache_neg_max_ttl = 600
+
+[static]
+
+  # 不拉任何远程列表：设备上两个官方源都取不到，拉不到就 FATAL 退出（2027-01-01 实测）。
+  # 这里直接内联 DoH 服务器，启动即用、不带网络依赖。
+  [static.'alidns']
+    stamp = 'sdns://AgAAAAAAAAAACTIyMy41LjUuNQAOZG5zLmFsaWRucy5jb20KL2Rucy1xdWVyeQ'
+
+  [static.'dohpub']
+    stamp = 'sdns://AgAAAAAAAAAADDExOS4yOS4yOS4yOQAHZG9oLnB1YgovZG5zLXF1ZXJ5'
+
+  [static.'doh360']
+    stamp = 'sdns://AgAAAAAAAAAACzEwMS4yMjYuNC42AApkb2guMzYwLmNuCi9kbnMtcXVlcnk'
+
+[query_log]
+  # 排查期保留查询日志，便于核对某个域拿到了哪个地址
+  file = 'query.log'
+  format = 'tsv'
+
+[blocked_names]
+[blocked_ips]
+[allowed_names]
+[allowed_ips]
+
+[schedules]
+
+[broken_implementations]
+fragments_blocked = ['cisco', 'cisco-ipv6', 'cisco-familyshield', 'cisco-familyshield-ipv6', 'cleanbrowsing-adult', 'cleanbrowsing-adult-ipv6', 'cleanbrowsing-family', 'cleanbrowsing-family-ipv6', 'cleanbrowsing-security', 'cleanbrowsing-security-ipv6']
+
+[doh_client_x509_auth]
+
+[anonymized_dns]
+skip_incompatible = false
+
+[dns64]
+

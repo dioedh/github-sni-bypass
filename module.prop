@@ -1,6 +1,6 @@
 id=github-sni-bypass
 name=GitHub SNI Bypass (ciadpi)
-version=6 系最终预览版 (495)
-versionCode=495
+version=6 系最终版 (503)
+versionCode=503
 author=Delete&
-description=ColorOS 专用 GitHub 加速模块。本机 443 反代接管 GitHub 受管域，上游取自官方权威网段、现场实测取用，自签 CA 注入系统与火狐；release/objects 下载域可切镜像代取或官方 IP 直连，其余流量直通。
+description=ColorOS 专用 GitHub 加速模块。本机 443 反代接管 GitHub 受管域，上游取自官方权威网段、现场实测取用，自签 CA 注入系统与火狐；下载域先镜像代取，镜像失效自动回退直连，直连失败自动回镜像，其余流量直通。

@@ -45,7 +45,7 @@ if ($doBump) {
     # 递增只在裸数字上做，前缀原样保留，否则 [int]'v1' 会直接抛异常。
     $vp = if ($ver -cmatch '^v') { 'v' } else { '' }
     $bare = ($ver -replace '^v', '') -replace '\s*\(\d+\)\s*$', ''
-    # 封版名（<主> 系特殊版 / <主> 系最终版）不做数字递增：它是终态标签，
+    # 封版名（<主> 系特殊版 / <主> 系最终版 / <主> 系最终预览版）不做数字递增：它是终态标签，
     # 版本推进只走 versionCode，写回时保留原字样，只换括号里的版数。
     # 不认这个形式就会在下面 [int]'6 系特殊版' 直接抛 InvalidArgument，打包停在第一段。
     if ($bare -match '^(\d+\s*系(最终预览版|最终版|特殊版)|\d+(?:\.\d+){1,2}\s+\S+)$') {
@@ -98,7 +98,9 @@ if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force 
 
 # 排除按"规则"来，不靠文件名清单：清单法漏一个名字，那个文件就会跟着包上手机。
 # 加一个 install-adb.ps1 就得回来补一行，漏掉的代价是开发脚本被发到用户设备上执行。
-$excludeNames = @('install.zip', 'update.json', '.gitattributes', '.gitignore', 'placeholder')
+# .upload-baseline 是上传基线的记账文件（一个 versionCode 数字），属于仓库侧状态，
+# 进了包就等于把"上次什么时候上传的"一起发给设备，且设备侧没有任何代码读它。
+$excludeNames = @('install.zip', 'update.json', '.gitattributes', '.gitignore', 'placeholder', '.upload-baseline')
 $excludeDirs = @('dist', 'tools', '.git', 'src', 'run', '_history')   # run/ 是运行时打点目录，属设备侧产物
 $excludeExt = @('.ps1', '.md', '.zip', '.sha256')   # 开发侧脚本、文档、历史包，一律不进包
 

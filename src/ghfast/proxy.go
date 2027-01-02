@@ -1,388 +1,548 @@
+// 接管入口：443 上来的连接按 ClientHello 里的 ServerName 分流。
+//
+//   - ServerName 在清单内（含下级子域）→ 本地终止 TLS，用本地 CA 现签该域证书，
+//     然后按候选顺序逐条试连上游，谁先连上就把请求发给谁（边试边用）；
+//   - 不在清单内 → 用 SO_ORIGINAL_DST 取回原始目的地址，按字节原样透传。
+//     非受管流量必须原样走，否则模块一装整机 HTTPS 全废。
 package main
 
 import (
-	"context"
+	"bufio"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
 	"errors"
-	"log"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
-// startHTTPS 在 addr 上起一个 h2/http1.1 反代服务。证书照原样由 e.getCert 现签（受管域校验不变）。
-func (e *engine) startHTTPS(network, addr string) error {
-	ln, err := net.Listen(network, addr)
-	if err != nil {
-		return err
-	}
-	srv := &http.Server{
-		Handler: e,
-		TLSConfig: &tls.Config{
-			GetCertificate: e.getCert,
-			MinVersion:     tls.VersionTLS12,
-		},
-		ReadHeaderTimeout: 15 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		ErrorLog:          log.New(engLogWriter{e}, "", 0),
-	}
-	e.logf("监听 %s（http 反代）", addr)
-	go func() {
-		if err := srv.ServeTLS(ln, "", ""); err != nil && err != http.ErrServerClosed {
-			e.logf("%s 服务退出：%v", addr, err)
-		}
-	}()
-	return nil
+const soOriginalDst = 80
+const solIP = 0
+
+// bufConn 把已经预读过字节的连接重新包成 net.Conn，交给 tls.Server 继续读。
+// 不这么做，ClientHello 那几十个字节就丢了，握手必然失败。
+type bufConn struct {
+	net.Conn
+	r *bufio.Reader
 }
 
-// ---------------------------------------------------------------- HTTP 反代层 ----
-//
-// 这一层是 上游实现 `EnableConnectionPool = true`（HttpProxyServiceImpl.cs:97）的搬法。
-//
-// 之前的实现是 TLS 字节直通：一条客户端连接 ↔ 一条上游连接，引擎不理解 HTTP 请求边界，
-// 请求什么时候结束、连接能不能还回去都不知道，池化无从谈起。
-//
-// 换成反向代理后，池的粒度必须和 Titanium 一致：**按 UpStreamEndPoint（IP:Port）**。
-// 云端把 15 个 `*.githubusercontent.com` 指向同一个 23.235.37.133，Titanium 的池只建
-// 一条到该端点的连接；若按域名分池（本模块 1.2.3 及以前），就是 15 条连接各自对着
-// 这个间歇不通的 IP 握手，把浏览器的并发槽位全部占死——2026-12-29 18:51 实测就是这样
-// 出现的「先无样式、几秒后正常」。
-// 所以这里：Director 把 URL.Host 改写成上游端点、Host 头保留原域名，Transport 按端点
-// 缓存共享，同一端点的所有域共用一条连接（h2 下多路复用整页资源）。
+func (b *bufConn) Read(p []byte) (int, error) { return b.r.Read(p) }
 
-type engLogWriter struct{ e *engine }
-
-func (w engLogWriter) Write(p []byte) (int, error) {
-	w.e.logf("http: %s", strings.TrimRight(string(p), "\n"))
-	return len(p), nil
-}
-
-// endpointRT 按当前上游端点选 Transport，让同一端点的多个域名落在同一个连接池里。
-type endpointRT struct{ e *engine }
-
-func (r endpointRT) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Host == "" {
-		// 这次一条都没实测出来：直接回错，让 ErrorHandler 立刻 502。
-		// 绝不能退化成"用域名连"——那会经系统解析连回本机 443 自己，
-		// 变成 http2 等响应头挂死（2026-12-30 实测 github.io 就是这个死法，6 秒白等）。
-		return nil, errors.New("实测没选出可用上游")
-	}
-	// SNI 跟着域名走：req.Host 是保留下来的原始域名，用它取该域自己的 SNI，
-	// 不能按端点取（同端点被多域共用时会串，见 endpointFor 注释）。
-	host := strings.ToLower(strings.TrimSuffix(req.Host, "."))
-	// 首字节对冲只对无请求体的方法：GET/HEAD 天然幂等，重发一份不产生副作用。
-	// 目的就是砍掉"TCP 通、HTTP 静默"这种僵尸地址带来的等满 5 秒才换人的白屏。
-	if (req.Method == http.MethodGet || req.Method == http.MethodHead) && r.e.online() {
-		return r.roundTripHedged(req, host)
-	}
-	return r.roundTripOnce(req, host)
-}
-
-// roundTripOnce 是「发一次 → 真取不回就当场重测换人再发一次」的原始路径。
-func (r endpointRT) roundTripOnce(req *http.Request, host string) (*http.Response, error) {
-	resp, err := r.e.transportForEndpoint(req.URL.Host, host).RoundTrip(req)
-	if err == nil {
-		return resp, nil
-	}
-	// 这条上游真取不回内容了（响应头超时 / 连接被重置 / 正文提前断）：作废它，
-	// 用这次的真实请求路径当场重测换人，再发一次。这就是"现测现用"：
-	// 上游只在上一条真能取回内容时被复用，一旦取不回就换，不留到下一次。
-	// 只重试一次、只对无请求体的方法，避免把带 body 的请求重放。
-	if req.Method != http.MethodGet && req.Method != http.MethodHead {
-		return nil, err
-	}
-	if errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "context canceled") || req.Context().Err() != nil {
-		return nil, err // 客户端自己走了，不是上游的错，不重测
-	}
-	addr, _ := r.e.rematerialize(host, req.URL.Path)
-	if addr == "" {
-		// 这个域刚被重测过（5 秒防抖），说明换人已经在别处完成或正在进行。
-		// 先挂到正在进行的那一轮上等结果（有界），别让同批并发请求各自 502；
-		// 没有正在测的才只读缓存，缓存里空就快速失败，不让每个请求各测一遍。
-		if addr = r.e.joinProbe(host, 3*time.Second); addr == "" {
-			if addr, _ = r.e.cachedUpstream(host); addr == "" {
-				return nil, err
+func serve(ln net.Listener) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				continue
 			}
-		}
-	}
-	req.URL.Host = net.JoinHostPort(addr, "443")
-	return r.e.transportForEndpoint(req.URL.Host, host).RoundTrip(req)
-}
-
-// roundTripHedged 是首字节对冲：请求发出 1 秒还没拿到响应头，就向另一条候选并行发同一请求，
-// 先到者胜、另一条取消。用户 2026-12-30 拍定阈值 1 秒、每域并行上限 2 条。
-func (r endpointRT) roundTripHedged(req *http.Request, host string) (*http.Response, error) {
-	// 同一域并发对冲闸：首屏几十个资源同时慢下来时，不加这道闸就是请求整体翻倍。
-	if !r.e.hedgeAcquire(host) {
-		return r.roundTripOnce(req, host)
-	}
-	defer r.e.hedgeRelease(host)
-
-	ctx := req.Context()
-	type out struct {
-		resp *http.Response
-		err  error
-		alt  bool
-	}
-	ch := make(chan out, 2)
-
-	// 第一份：走当前缓存端点，立刻发（内部含失败即重测换人）。
-	gen1 := req.Clone(ctx)
-	go func() {
-		resp, err := r.roundTripOnce(gen1, host)
-		ch <- out{resp: resp, err: err}
-	}()
-
-	timer := time.NewTimer(hedgeDelay)
-	defer timer.Stop()
-	select {
-	case first := <-ch:
-		return first.resp, first.err
-	case <-timer.C:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-
-	curIP := req.URL.Host
-	if h, _, err := net.SplitHostPort(curIP); err == nil {
-		curIP = h
-	}
-	altIP, _ := r.e.pickAlternate(host, curIP)
-	if altIP == "" {
-		// 没有第二条候选：退回等第一份，不做无意义的翻倍。
-		first := <-ch
-		return first.resp, first.err
-	}
-
-	altCtx, altCancel := context.WithCancel(ctx)
-	defer altCancel()
-	gen2 := req.Clone(altCtx)
-	gen2.Body = nil
-	gen2.URL.Host = net.JoinHostPort(altIP, "443")
-	r.e.logf("对冲：%s 首字节 1 秒未到，并行改试 %s", host, altIP)
-	go func() {
-		resp, err := r.e.transportForEndpoint(gen2.URL.Host, host).RoundTrip(gen2)
-		ch <- out{resp: resp, err: err, alt: true}
-	}()
-
-	remaining, lastErr := 2, error(nil)
-	for remaining > 0 {
-		select {
-		case x := <-ch:
-			remaining--
-			if x.resp != nil {
-				altCancel()
-				if x.alt {
-					r.e.logf("对冲：%s 由备选 %s 胜出", host, altIP)
-				}
-				// 落败的那份若稍后才返回，把它的正文关掉，避免连接泄漏。
-				go func() {
-					select {
-					case y := <-ch:
-						if y.resp != nil {
-							y.resp.Body.Close()
-						}
-					case <-time.After(5 * time.Second):
-					}
-				}()
-				return x.resp, nil
-			}
-			lastErr = x.err
-			if x.alt {
-				// 备选也取不回：后台把这个域立刻重测一遍，别让缓存里留着慢地址。
-				go r.e.rematerializeAsync(host, req.URL.Path)
-			}
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	return nil, lastErr
-}
-
-// ServeHTTP 是 443 的入口（http.Server 的 Handler）。
-func (e *engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	if host == "" {
-		http.Error(w, "no host", http.StatusBadRequest)
-		return
-	}
-	// 照 上游实现的 TryGetDomainConfig：只服务清单里的域名，不做开放代理。
-	if !e.managed(host) {
-		e.logf("未受管域名 %q，拒绝服务", host)
-		http.Error(w, "not managed", http.StatusNotImplemented)
-		return
-	}
-	if e.modeRelay() {
-		http.Error(w, "relay mode", http.StatusNotImplemented)
-		return
-	}
-	// 下载域（objects / release-assets）两条腿互为备用：
-	//   镜像开 → 先走镜像站代取，镜像失败（站不可达 / 3xx 指向站外）就落直连；
-	//   直连模式下 → 先走直连，拿不到可用上游时由 ErrorHandler 回镜像。
-	// 两条腿各有一次机会，靠 mirrorTriedKey 标记避免来回打转。
-	// 资源 URL 留在原域、字节由本进程取回后回吐（照 上一代版本 的 RS_MIRROR_HARD）。
-	if e.isDownloadHost(host) && e.mirrorEnabled() {
-		if e.serveMirror(w, r, host) {
+			logf("accept 失败 %v", err)
 			return
 		}
-		r = r.WithContext(context.WithValue(r.Context(), mirrorTriedKey{}, true))
+		go handleConn(c)
 	}
-	e.proxyFor(host).ServeHTTP(w, r)
 }
 
-func (e *engine) modeRelay() bool {
-	v := strings.TrimSpace(os.Getenv("GHRP_MODE"))
-	if v == "" {
-		return false // 默认走 HTTP 反代（带连接池）
+func handleConn(c net.Conn) {
+	defer c.Close()
+	// 读 ClientHello 有时间窗：对方连上来不发数据就占着 goroutine，限制 10 秒。
+	c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	br := bufio.NewReaderSize(c, 4096)
+	sni, err := peekSNI(br)
+	c.SetReadDeadline(time.Time{})
+	if err != nil {
+		// 不是 TLS 的连接（明文 HTTP、探测包）直接丢弃，不转发。
+		return
 	}
-	return strings.EqualFold(v, "relay")
+	r := managed(sni)
+	if r == nil {
+		passThrough(c, br)
+		return
+	}
+	serveTLS(c, br, r, sni)
 }
 
-// proxyFor 每个受管域一个 ReverseProxy（Director 用得到域名），但 Transport 按上游端点共享。
-func (e *engine) proxyFor(host string) *httputil.ReverseProxy {
-	e.proxyMu.Lock()
-	defer e.proxyMu.Unlock()
-	if p, ok := e.proxies[host]; ok {
-		return p
+// peekSNI 从 ClientHello 里取 ServerName。只 Peek 不消费，随后由 bufConn 交回。
+func peekSNI(br *bufio.Reader) (string, error) {
+	hdr, err := br.Peek(5)
+	if err != nil {
+		return "", err
 	}
-	p := &httputil.ReverseProxy{
-		Director:      e.proxyDirector(host),
-		Transport:     endpointRT{e},
-		ErrorLog:      log.New(engLogWriter{e}, "", 0),
-		FlushInterval: 100 * time.Millisecond,
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			// 下载域的另一条腿：直连没拿到可用上游（或真取不回内容）时，改用镜像站代取。
-			// 这里用 mirrorFallbackOn（不看 mirror.mode）：手动选 direct 只是「直连先走」，
-			// 兜底这条腿必须还在，否则该请求只能 502。
-			// 镜像已经在入口那条腿试过就不再回，避免两边来回打转。
-			if e.isDownloadHost(host) && e.mirrorFallbackOn() {
-				if v, _ := r.Context().Value(mirrorTriedKey{}).(bool); !v {
-					if e.serveMirror(w, r, host) {
-						return
-					}
+	if hdr[0] != 22 { // 0x16 handshake
+		return "", errNotTLS
+	}
+	recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+	if recLen <= 0 || recLen > 16384 {
+		return "", errNotTLS
+	}
+	full, err := br.Peek(5 + recLen)
+	if err != nil {
+		return "", err
+	}
+	b := full[5:]
+	if len(b) < 4 || b[0] != 1 { // client_hello
+		return "", errNotTLS
+	}
+	p := 4 // handshake type + 3 字节长度
+	if len(b) < p+2+32 {
+		return "", errNotTLS
+	}
+	p += 2 + 32
+	if len(b) < p+1 {
+		return "", errNotTLS
+	}
+	p += 1 + int(b[p]) // session id
+	if len(b) < p+2 {
+		return "", errNotTLS
+	}
+	p += 2 + int(binary.BigEndian.Uint16(b[p:p+2])) // cipher suites
+	if len(b) < p+1 {
+		return "", errNotTLS
+	}
+	p += 1 + int(b[p]) // compression methods
+	if len(b) < p+2 {
+		return "", errNotTLS
+	}
+	end := p + 2 + int(binary.BigEndian.Uint16(b[p:p+2]))
+	p += 2
+	if end > len(b) {
+		end = len(b)
+	}
+	for p+4 <= end {
+		etype := binary.BigEndian.Uint16(b[p : p+2])
+		elen := int(binary.BigEndian.Uint16(b[p+2 : p+4]))
+		p += 4
+		if p+elen > end {
+			break
+		}
+		if etype == 0 && elen > 5 {
+			q := p + 2 // 跳过 server_name list 长度
+			if q+3 <= p+elen {
+				nl := int(binary.BigEndian.Uint16(b[q+1 : q+3]))
+				q += 3
+				if q+nl <= p+elen {
+					return string(b[q : q+nl]), nil
 				}
 			}
-			// 浏览器自己取消的请求不是故障（Firefox 的 collector 上报之类），
-			// 照 上游实现 不逐条记日志：一页能刷上万行，把整机 IO 拖慢。
-			if err != nil && !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "context canceled") {
-				e.logf("反代失败 %s%s：%v", host, r.URL.Path, err)
-			}
-			w.WriteHeader(http.StatusBadGateway)
-		},
+		}
+		p += elen
 	}
-	e.proxies[host] = p
-	return p
+	return "", errNotTLS
 }
 
-func (e *engine) proxyDirector(host string) func(*http.Request) {
-	return func(req *http.Request) {
-		// URL.Host 用上游端点，这样 Transport 的池 key 就是「IP:Port」，
-		// 与 Titanium 的 UpStreamEndPoint 同粒度；Host 头保留原域名，GitHub 按它路由。
-		ep, _ := e.endpointFor(host, req.URL.Path)
-		req.URL.Scheme = "https"
-		req.URL.Host = ep
-		req.Host = host
-		// 去掉反代痕迹：GitHub 用 Host 路由，不需要 X-Forwarded-*。
-		req.Header.Del("X-Forwarded-For")
-		req.Header.Del("X-Forwarded-Host")
-		req.Header.Del("X-Forwarded-Proto")
-	}
-}
-
-// endpointFor 返回该域这次要连的上游端点 "ip:443" 与连它时的 SNI。
+// serveTLS 受管域：本地终止 TLS，按 HTTP/1.1 逐条转发。
 //
-// 没有表：第一次访问该域时现场实测一条（官方网段 / 该域在 53 上的解析，并发连打，首通即用），
-// 之后直接复用缓存，不再在请求路径上做 TCP 探测；缓存地址真取不回内容才作废换人。
-// 不落盘、不预扫、不建候选池。
-func (e *engine) endpointFor(host, path string) (string, string) {
-	if ip, sni := e.liveUpstream(host, path); ip != "" {
-		ep := net.JoinHostPort(ip, "443")
-		e.epMu.Lock()
-		// 键必须带域名：同一个 Fastly 端点（185.199.108.0/22）会被 githubassets、
-		// github.io 等多个域共用，只按端点存 SNI 会让后写的域顶掉前一个域的 SNI，
-		// 拿错 SNI 连边缘就收不到响应头（2026-12-30 实测：githubassets 整批 http2 头超时）。
-		e.epSni[ep+"|"+host] = sni
-		e.epMu.Unlock()
-		return ep, sni
-	}
-	// 这次一条都没测出来：返回空端点，由 endpointRT 直接判失败（快速 502）。
-	// 以前的写法是回落到"用域名连"，结果连回本机自己把请求挂死，已废弃。
-	return "", ""
-}
-
-// transportForEndpoint 每个上游端点一份 Transport＝一份连接池。
-// 同一端点的所有受管域共用它，这就是 Titanium 连接池的粒度。
-func (e *engine) transportForEndpoint(ep, host string) *http.Transport {
-	e.epMu.Lock()
-	sni := e.epSni[ep+"|"+host]
-	e.epMu.Unlock()
-	// 缓存的键必须带上 SNI：同一 IP 可能被两个域用不同的 SNI 命中
-	// （github.com 用空 SNI、gist.github.com 用 github.com 当 SNI），
-	// 只按端点缓存会让后建的 Transport 顶掉先建的那个，两个域互相串。
-	key := ep + "|" + sni
-	e.proxyMu.Lock()
-	defer e.proxyMu.Unlock()
-	if t, ok := e.transports[key]; ok {
-		return t
-	}
-	epHost, epPort, err := net.SplitHostPort(ep)
-	if err != nil {
-		epHost, epPort = ep, "443"
-	}
-
-	t := &http.Transport{
-		// 用 DialContext 而不是 DialTLSContext：TLS 交给 Transport 自己握手，
-		// 这样 Go 才会按 ALPN 启用 h2 多路复用。自定义 DialTLSContext 时 Transport
-		// 会把连接当 h1.1 用（实测：103 个资源建了 48 条连接，不是 1 条）。
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			d := net.Dialer{Timeout: upConnTimeout}
-			c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(epHost, epPort))
-			if err != nil {
-				e.logf("上游连不上 %s：%v", ep, err)
-				return nil, err
+// 同一客户端连接上的多条请求复用同一条上游 TLS 连接（页面的 CSS/JS/图片
+// 走一条连接），上游说 close 才重建——这是 FastGithub 连接池的最小等价形式。
+func serveTLS(raw net.Conn, br *bufio.Reader, r *domainRule, sni string) {
+	tlsConn := tls.Server(&bufConn{Conn: raw, r: br}, &tls.Config{
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			name := hello.ServerName
+			if name == "" {
+				name = sni
 			}
-			return c, nil
+			return certFor(name)
 		},
-		TLSClientConfig: &tls.Config{
-			// 照 HttpProxyServiceImpl:268-284：连上游时改写或删除 ClientHello 的 server_name。
-			ServerName:         sni,
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: true,
-			NextProtos:         upstreamALPN(),
-		},
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        64,
-		MaxIdleConnsPerHost: 16,
-		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: 8 * time.Second,
-		// 上游实现 客户端源码一处超时都没设，超时全在 Titanium 库默认：建连 5000ms、socket 读 100s。
-		// Go 的 Transport 没有"每次读超时"，只有"响应头总超时"，不设就是无限等（比 Titanium 的 100s 还差）。
-		// 因此这里取它库里的建连超时值 5 秒，只在上游已连上却不回响应头时生效。
-		ResponseHeaderTimeout: 5 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
+		NextProtos: []string{"http/1.1"},
+	})
+	tlsConn.SetDeadline(time.Now().Add(15 * time.Second))
+	if err := tlsConn.Handshake(); err != nil {
+		logf("反代：%s 本地 TLS 握手失败 %v", sni, err)
+		return
 	}
-	e.transports[key] = t
-	return t
+	tlsConn.SetDeadline(time.Time{})
+
+	cr := bufio.NewReaderSize(tlsConn, 16384)
+	var up *tls.Conn
+	var upR *bufio.Reader
+	defer func() {
+		if up != nil {
+			up.Close()
+		}
+	}()
+
+	for {
+		req, err := http.ReadRequest(cr)
+		if err != nil {
+			return
+		}
+		req.URL.Scheme = "https"
+		req.URL.Host = sni
+		req.Host = sni
+		req.Header.Del("Proxy-Connection")
+
+		// 配了 Response 的域直接回自定义响应，不连上游（FastGithub 的阻断语义）。
+		if r.resp != nil {
+			writeResp(tlsConn, r.resp)
+			return
+		}
+
+		// 硬镜像域（三个下载域 + raw）固定先走镜像站：大文件一旦选错上游，用户看到的是进度条卡死。
+		// 镜像腿失败就落回下面的直连，直连再没有可用上游时整条请求才会失败。
+		if mirrorHard(sni) && (req.Method == "GET" || req.Method == "HEAD") {
+			if err := serveMirror(tlsConn, r, sni, req); err == nil {
+				if req.Close {
+					return
+				}
+				continue
+			} else {
+				logf("镜像：%s%s 落直连（%v）", sni, req.URL.RequestURI(), err)
+			}
+		}
+
+		if up == nil {
+			up, err = dialUpstream(r, sni)
+			if err != nil {
+				// 失败必须落日志：不记的话客户端只看得到 502，无从判断是候选空还是全连不上。
+				logf("反代：%s 无可用上游（%v）", sni, err)
+				writeStatus(tlsConn, 502)
+				return
+			}
+			upR = bufio.NewReaderSize(up, 16384)
+		}
+		if err := req.Write(up); err != nil {
+			up.Close()
+			up = nil
+			writeStatus(tlsConn, 502)
+			return
+		}
+		resp, err := http.ReadResponse(upR, req)
+		if err != nil {
+			// 上游这条连接废了：作废现役，本请求回 502，让浏览器重试并触发重新枚举。
+			up.Close()
+			up = nil
+			noteFail(sni, "")
+			writeStatus(tlsConn, 502)
+			return
+		}
+		if err := writeUpstreamResp(tlsConn, resp, noBodyResp(req, resp)); err != nil {
+			resp.Body.Close()
+			return
+		}
+		resp.Body.Close()
+		if resp.Close || req.Close {
+			return
+		}
+	}
 }
 
-// itoa 避免为了一个整数再引 strconv 到本文件。
-func itoa(n int) string {
-	if n <= 0 {
-		return "443"
-	}
-	var b [8]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
+// hopByHopHeaders 是逐跳头：只对单条连接有意义，不能照抄给客户端。
+// Content-Length / Transfer-Encoding 由 writeUpstreamResp 按本端协议重算，一并跳过。
+var hopByHopHeaders = map[string]bool{
+	"Connection":          true,
+	"Keep-Alive":          true,
+	"Proxy-Authenticate":  true,
+	"Proxy-Authorization": true,
+	"Te":                  true,
+	"Trailer":             true,
+	"Transfer-Encoding":   true,
+	"Upgrade":             true,
+	"Content-Length":      true,
 }
+
+// writeUpstreamResp 按本端协议（HTTP/1.1）重新编码上游响应，代替 resp.Write。
+//
+// resp.Write 会把上游的 Proto 原样抄出来：镜像站（Cloudflare / Fastly）回的是 HTTP/2，
+// 状态行就成了 `HTTP/2.0 200 OK`；而 h2 用帧自带边界，从不需要 Content-Length 或
+// Transfer-Encoding。1.1 客户端收到这样一份响应，既没有长度也没有 chunk 终止块，
+// 只能等连接关闭来判结束——本进程的转发连接是 keep-alive，于是响应永远「收得完、
+// 结不了束」（实测 raw 的 README 收到完整 2145 字节后又等满 25 秒超时）。
+// 协议版本、长度、分块这三件事必须由本地按 1.1 重新决定，不能依赖上游。
+func writeUpstreamResp(w io.Writer, resp *http.Response, noBody bool) error {
+	var h strings.Builder
+	fmt.Fprintf(&h, "HTTP/1.1 %d %s\r\n", resp.StatusCode, http.StatusText(resp.StatusCode))
+	for k, vs := range resp.Header {
+		if hopByHopHeaders[k] {
+			continue
+		}
+		for _, v := range vs {
+			h.WriteString(k)
+			h.WriteString(": ")
+			h.WriteString(v)
+			h.WriteString("\r\n")
+		}
+	}
+	if noBody {
+		h.WriteString("\r\n")
+		_, err := io.WriteString(w, h.String())
+		return err
+	}
+	if resp.ContentLength >= 0 {
+		fmt.Fprintf(&h, "Content-Length: %d\r\n\r\n", resp.ContentLength)
+		if _, err := io.WriteString(w, h.String()); err != nil {
+			return err
+		}
+		n, err := io.Copy(w, resp.Body)
+		if err != nil {
+			return err
+		}
+		if n != resp.ContentLength {
+			return fmt.Errorf("响应体短了 %d 字节（声明 %d）", resp.ContentLength-n, resp.ContentLength)
+		}
+		return nil
+	}
+	h.WriteString("Transfer-Encoding: chunked\r\n\r\n")
+	if _, err := io.WriteString(w, h.String()); err != nil {
+		return err
+	}
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := fmt.Fprintf(w, "%x\r\n", n); werr != nil {
+				return werr
+			}
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			if _, werr := io.WriteString(w, "\r\n"); werr != nil {
+				return werr
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			// 上游读断了就不补终止块：让客户端自己判为截断，不把半截当完整。
+			return rerr
+		}
+	}
+	_, err := io.WriteString(w, "0\r\n\r\n")
+	return err
+}
+
+// noBodyResp 判该响应是否没有响应体：HEAD、204、304 都不带 body。
+func noBodyResp(req *http.Request, resp *http.Response) bool {
+	return req.Method == http.MethodHead || resp.StatusCode == 204 || resp.StatusCode == 304
+}
+
+// dialUpstream 按候选顺序逐条试连，谁先连上就返回谁（FastGithub 的「边试边用」）。
+var (
+	rootPoolOnce sync.Once
+	rootPool     *x509.CertPool
+)
+
+// upRootPool 载入设备系统证书库，作为校验上游证书的根。
+// 上游发的是该域的真实证书，证书与域名对不上就说明这条地址不是该域的服务端：
+// 污染的 57.155.223.240，以及「TLS 通但 HTTP 403」的假命中，都在这里被剔掉。
+// 读不到证书库时返回 nil，调用方退回不校验，避免整条链路因缺根证书全灭。
+func upRootPool() *x509.CertPool {
+	rootPoolOnce.Do(func() {
+		pool := x509.NewCertPool()
+		n := 0
+		for _, dir := range []string{"/system/etc/security/cacerts", "/apex/com.android.conscrypt/cacerts"} {
+			ents, err := os.ReadDir(dir)
+			if err != nil {
+				continue
+			}
+			for _, e := range ents {
+				b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+				if err != nil {
+					continue
+				}
+				if pool.AppendCertsFromPEM(b) {
+					n++
+				}
+			}
+		}
+		if n > 0 {
+			rootPool = pool
+			logf("上游证书校验：载入 %d 张系统根证书", n)
+		} else {
+			logf("上游证书校验：设备证书库读不到，本次不校验")
+		}
+	})
+	return rootPool
+}
+
+func dialUpstream(r *domainRule, host string) (*tls.Conn, error) {
+	cands := candidates(r, host)
+	if len(cands) == 0 {
+		return nil, errNoCandidate
+	}
+	// 候选已经是 FastGithub 的口径：解析 → TCP 测速 → 淘汰连不上的 → 按延迟升序、全留。
+	// 这里不再按来源分段（原 st.pri 分段是段表时代的东西，已随段表从选路中退场）。
+	return dialAll(r, cands, host)
+}
+
+// dialAll 按候选顺序逐条建连，第一条成功的直接承载这次请求。
+// 对应 FastGithub.HttpServer 的 TcpReverseProxyHandler.CreateConnectionAsync：
+// await foreach + 逐条 ConnectAsync，失败 Dispose 换下一条，全败抛 AggregateException。
+// **不是并行竞速**：竞速会把整批地址的建连配额同时烧掉，而本机链路对同一目标 IP
+// 只有第一次建连能过（见文件头注释）,竞速等于自毁。
+func dialAll(r *domainRule, list []string, host string) (*tls.Conn, error) {
+	if len(list) == 0 {
+		return nil, errNoCandidate
+	}
+	sni := upstreamSNI(r, host)
+	var errs []error
+	for _, addr := range list {
+		conn, err := dialOne(r, sni, addr)
+		if err != nil {
+			// 单条失败要留痕：只有「谁失败、什么错」写清楚，才能分清是 TCP 不通还是
+			// TLS 握手被掐。只在失败时打，不随每次请求刷屏。
+			logf("反代：%s 候选 %s 连不上：%v", host, addr, err)
+			noteFail(host, addr)
+			errs = append(errs, fmt.Errorf("%s: %w", addr, err))
+			continue
+		}
+		noteGood(host, addr)
+		return conn, nil
+	}
+	e := errors.Join(errs...)
+	logf("反代：%s 候选 %d 条全部连不上：%v", host, len(list), e)
+	return nil, e
+}
+
+// dialOne 连一条地址：TCP 建连 + TLS 握手，各给一份 upConnTimeout 预算。
+func dialOne(r *domainRule, sni, addr string) (*tls.Conn, error) {
+	cfg := upTLSConfig(r, sni, addr)
+	d := &net.Dialer{Timeout: upConnTimeout}
+	raw, err := d.Dial("tcp", net.JoinHostPort(addr, "443"))
+	if err != nil {
+		return nil, err
+	}
+	raw.SetDeadline(time.Now().Add(upConnTimeout))
+	conn := tls.Client(raw, cfg)
+	if err := conn.Handshake(); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	raw.SetDeadline(time.Time{})
+	return conn, nil
+}
+
+// upTLSConfig 按 domains.conf 的 sni 档位生成上游 TLS 配置。
+// 证书校验分三档，与 DomainConfig 的 TlsSni / TlsIgnoreNameMismatch 对齐：
+//  1. 不发 SNI 或明确 ignore-name：不校验域名，但仍校验证书链（防假命中）；
+//  2. 有系统根池：按真名全量校验；
+//  3. 读不到根池：退回不校验（否则整条链路因缺根证书全灭）。
+func upTLSConfig(r *domainRule, sni, addr string) *tls.Config {
+	cfg := &tls.Config{ServerName: sni, NextProtos: []string{"http/1.1"}, MinVersion: tls.VersionTLS12}
+	// @ipaddress 变量要换成这条地址本身（FastGithub 的 TlsSniPattern.WithIPAddress）。
+	if strings.Contains(sni, "@ipaddress") {
+		cfg.ServerName = strings.ReplaceAll(sni, "@ipaddress", addr)
+	}
+	if sni == "" || r.ignoreName {
+		cfg.InsecureSkipVerify = true
+		if pool := upRootPool(); pool != nil {
+			cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+				if len(cs.PeerCertificates) == 0 {
+					return errStr("上游没有证书")
+				}
+				opts := x509.VerifyOptions{
+					Roots:         pool,
+					Intermediates: x509.NewCertPool(),
+					KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				}
+				for _, c := range cs.PeerCertificates[1:] {
+					opts.Intermediates.AddCert(c)
+				}
+				_, err := cs.PeerCertificates[0].Verify(opts)
+				return err
+			}
+		}
+	} else if pool := upRootPool(); pool != nil {
+		cfg.RootCAs = pool
+	} else {
+		cfg.InsecureSkipVerify = true
+	}
+	return cfg
+}
+
+// writeStatus 给客户端一个最简 HTTP 响应，用于上游不可用的收尾。
+func writeStatus(w io.Writer, code int) {
+	text := "Bad Gateway"
+	if code == 502 {
+		text = "Bad Gateway"
+	}
+	w.Write([]byte("HTTP/1.1 " + strconv.Itoa(code) + " " + text + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+}
+
+// writeResp 按 domains.conf 的 respond 选项直接应答，请求不进上游。
+// 对应 FastGithub 的 ResponseConfig：配了 Response，其余配置都不起作用。
+func writeResp(w io.Writer, rc *respRule) {
+	body := rc.content
+	ctype := rc.ctype
+	if ctype == "" {
+		ctype = "text/plain;charset=utf-8"
+	}
+	status := rc.status
+	if status == 0 {
+		status = 404
+	}
+	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		status, http.StatusText(status), ctype, len(body), body)
+}
+
+// passThrough 非受管域：取原始目的地址后按字节双向透传，不解密、不改内容。
+func passThrough(c net.Conn, br *bufio.Reader) {
+	dst, err := originalDst(c)
+	if err != nil {
+		logf("透传：取原始目的失败 %v", err)
+		return
+	}
+	up, err := net.DialTimeout("tcp", dst, 10*time.Second)
+	if err != nil {
+		logf("透传：连 %s 失败 %v", dst, err)
+		return
+	}
+	defer up.Close()
+	done := make(chan struct{}, 1)
+	go func() {
+		io.Copy(up, br) // br 里还压着已经读过的 ClientHello 字节
+		if tc, ok := up.(*net.TCPConn); ok {
+			tc.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	io.Copy(c, up)
+	<-done
+}
+
+// originalDst 从内核拿这条连接被 REDIRECT 之前的目的地址。
+func originalDst(c net.Conn) (string, error) {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return "", errNotTCP
+	}
+	raw, err := tc.SyscallConn()
+	if err != nil {
+		return "", err
+	}
+	var sa syscall.RawSockaddrInet4
+	var errno syscall.Errno
+	if err := raw.Control(func(fd uintptr) {
+		l := uint32(unsafe.Sizeof(sa))
+		_, _, errno = syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd,
+			uintptr(solIP), uintptr(soOriginalDst),
+			uintptr(unsafe.Pointer(&sa)), uintptr(unsafe.Pointer(&l)), 0)
+	}); err != nil {
+		return "", err
+	}
+	if errno != 0 {
+		return "", errno
+	}
+	ip := net.IPv4(sa.Addr[0], sa.Addr[1], sa.Addr[2], sa.Addr[3])
+	port := int(sa.Port>>8) | int(sa.Port&0xff)<<8
+	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
+}
+
+// ---- 错误值 ----
+
+var errNoCandidate = errStr("没有可用候选")
+var errNotTLS = errStr("不是 TLS 握手包")
+var errNotTCP = errStr("不是 TCP 连接")
+
+type errStr string
+
+func (e errStr) Error() string { return string(e) }

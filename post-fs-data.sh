@@ -69,6 +69,28 @@ if [ -n "$_ID" ]; then
     # 装配成功后把用户库里的 CA 登记为「已确认」，压掉系统那条「证书被第三方监控」通知。
     [ -f "$MODDIR/lib/certack.sh" ] && . "$MODDIR/lib/certack.sh" && certack_apply
   fi
+  # ---- 提前拉起：DNS（5353）＋ 反代引擎 ----
+  # Magisk 的 service.sh 实测到开机 8s 才被拉起，这里 3s 就能把两件都架起来，
+  # 网络一通就能用；两条函数都是 setsid 后台起、不等任何就绪状态，不会拖住
+  # post-fs-data（阻塞阶段，必须尽快返回）。service.sh 那边只做幂等补位。
+  if [ -f "$MODDIR/lib/early.sh" ]; then
+    . "$MODDIR/lib/early.sh"
+    _early_dns
+    _early_engine
+  fi
+  # ---- AdGuardHome 共存：抢在它启动之前把上游写好 ----
+  # 它的 service.sh 在 late_start 才起（实测开机 8s），这里 3-4s 就把 YAML 写好：
+  # 它启动时读到的就是「6 个基域 -> 本模块 15353」，于是本轮开机即生效——
+  # 不需要去读它的随机端口、不需要 kill 它、也不需要重启它的进程（§31 别人的模块只读
+  # 指的是不替对方做运维动作；写这一处域名限定上游是用户明确定下的共存机制）。
+  # 本模块 15353 没在听就绝不写：把 GitHub 指到没人应答的端口比不写糟得多。
+  # AGH_SELF_WAIT 给短上限：这里是阻塞阶段，不能久等（引擎刚起，正常一次 netstat 就命中）。
+  if [ -f "$MODDIR/lib/agh.sh" ]; then
+    AGH_SELF_WAIT=10
+    export AGH_SELF_WAIT
+    . "$MODDIR/lib/agh.sh"
+    agh_upstream_inject
+  fi
 fi
 # ---- 业务结束 ----
 

@@ -75,73 +75,53 @@ if [ -n "$_ID" ] && [ -f "$MODDIR/lib/ratelimit.sh" ]; then
   . "$MODDIR/lib/ratelimit.sh"
   rl_gc
 fi
-# ---- 业务：运行期补挂 + 守护拉起 ----
-# 装完包不重启设备也要生效：hosts 与证书库各补一次（两处都是幂等的）。
-# 守护：service.sh 自己就是常驻入口，目录锁保证只有一个守护；
-# 二进制内部还有一层 pid 锁，双保险，第二份起不来就直接退。
+# ---- DNS（dnscrypt-proxy 5353）＋ 反代引擎：lib/early.sh ----
+# 两件都已经由 post-fs-data（开机 3s）先拉过一轮，这里只做幂等补位：
+#   · 已在跑 → 只补写 run/svc.pid，不重复拉进程（引擎自己还有 flock 兜住）；
+#   · 早起的进程秒退 → 这一段把它补起来。
+# 不再等「dnscrypt-proxy is ready」：等它要等网络可用（实测开机 20s 才有网、
+# 29s 才 ready），把引擎压到 28.3s 才起（2027-01-02 实测）。引擎自身按需向
+# 5353 查、拿不到再问「跟随 53」，段表用上次刷新的 meta.json，不需要这里先等。
+if [ -n "$_ID" ] && [ -f "$MODDIR/lib/early.sh" ]; then
+  STATE_DIR=/data/adb/$_ID
+  export STATE_DIR
+  . "$MODDIR/lib/early.sh"
+  _early_dns
+  _early_engine
+fi
+
+# ---- AdGuardHome 串行接管：检测到它就把本模块 DNS 接管口挂成它的上游 ----
+# 不抢 53、不改它的端口与过滤：只往它 upstream_dns 里加「域名限定上游」，只接管 GitHub 域。
+# 本模块 DNS（127.0.0.1:15353）没在听就不注入——把 GitHub 解析指到没人应答的端口比不注入糟得多。
+# 没装 AdGuardHome 时整段自然跳过，模块保持纯独立。
+if [ -n "$_ID" ] && [ -f "$MODDIR/lib/agh.sh" ]; then
+  STATE="/data/adb/$_ID"
+  export STATE
+  . "$MODDIR/lib/agh.sh"
+  agh_upstream_inject
+fi
+
+# ---- 运行期补挂：证书库 + 火狐信任层（旧模块 上一代版本 三件原样搬入）----
+# 装完包不重启设备也要生效：post-fs-data 与这里共用同一份 lib/cacert.sh（幂等，已生效即跳过）。
+# 火狐自带根库、不认系统库里新增的 CA，必须把 CA 登记进 Conscrypt 用户库，
+# 并把「第三方证书根」开关（Fenix shared_prefs + Gecko user.js）置 true，否则火狐照旧报不受信任。
 if [ -n "$_ID" ]; then
   STATE=/data/adb/$_ID
   export STATE
-  # 与 post-fs-data 同一口径：证书挂载实现是旧模块 上一代版本 原样搬入，配置从 conf/config.conf 取。
+  # 与 post-fs-data 同一口径：证书实现是旧模块 上一代版本 原样搬入，配置从 conf/config.conf 取。
   [ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
-  # 443 转发模式（引擎读 GHRP_MODE）：http＝反代+连接池，relay＝字节直通回退。
-  export GHRP_MODE
-  # 下载域镜像（引擎读 GHRP_MIRROR_HARD / GHRP_MIRROR_STATION）：照 上一代版本 的 RS_MIRROR_HARD。
-  export GHRP_MIRROR_HARD GHRP_MIRROR_STATION
-  if [ -f "$MODDIR/lib/hosts.sh" ]; then
-    . "$MODDIR/lib/hosts.sh"
-    hosts_restore
-  fi
-  # ---- 接管：重定向规则由引擎自己装（src/ghfast/redirect_watch.go）----
-  # 启动建一次 → 内核网络事件驱动重建 → 规则为空时 30 秒补一次。
-  # 脚本侧不再扮演安装角色：以前在这里建一次导致两路并发叠规则，且开机没网就只装 0 条。
-  # ---- 引擎尽早起：重定向规则一装，443 就必须有人应答 ----
-  # post-fs-data 已经把域名钉到回环，如果这里先挂证书（146×2 张 + certack，几秒），
-  # 这段时间 443 没人听，开机后立刻打开 GitHub 就是连接被拒。
-  # 引擎只依赖 CA 目录与 conf，不依赖系统证书库挂载，所以放在 hosts 之后、证书之前，
-  # 后台跑，不等它，证书挂载照旧在这个进程里做。
-  _svc_lock="$_RUN/ghfast-svc.lock"
-  # 跨开机残留：设备异常/正常重启时 trap 不会执行，锁目录会留在 /data/adb 里；
-  # 下一开机 mkdir 直接失败，整个守护循环被跳过（实测：引擎不起、443 不监听）。
-  # 判据按 boot_id：锁里记的不是本次开机，就整块清掉重建。
-  _bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
-  if [ -d "$_svc_lock" ] && [ "$(cat "$_svc_lock/boot_id" 2>/dev/null)" != "$_bid" ]; then
-    rm -rf "$_svc_lock" 2>/dev/null
-  fi
-  _ENGINE_PID=''
-  if mkdir "$_svc_lock" 2>/dev/null; then
-    printf '%s\n' "$_bid" > "$_svc_lock/boot_id" 2>/dev/null
-    (
-      trap 'rm -rf "$_svc_lock" 2>/dev/null' EXIT INT TERM
-      while :; do
-        "$MODDIR/bin/ghfast" -state "$STATE" -conf "$MODDIR/conf"
-        sleep 3
-      done
-    ) &
-    _ENGINE_PID=$!
-    # 引擎已在后台循环里拉起（443 先有人应答），这里不再建重定向规则。
-    # 规则地址要靠逐域实测拿，而开机 2 秒时 53 还没起、-addrs 一条都测不出来，
-    # 装出来的链只有 owner RETURN（2026-12-30 实测：真重启后 GitHub 全程直连）。
-    # 建规则的唯一执行点是 boot-completed.sh（系统开机完成、网络就绪之后）。
-  fi
+  export GHRP_MODE GHRP_ENABLE GHRP_FF_PREF
   if [ -f "$MODDIR/lib/cacert.sh" ]; then
     . "$MODDIR/lib/cacert.sh"
     ca_install_all
     [ -f "$MODDIR/lib/certack.sh" ] && . "$MODDIR/lib/certack.sh" && certack_apply
   fi
-  # ---- 火狐信任层：旧模块 上一代版本 lib/fftrust.sh 原样搬入 ----
-  # 火狐自带根库，不认系统库新增 CA；必须把 CA 登记进 Conscrypt 用户库，
-  # 并把火狐「第三方证书根」开关（Fenix prefs + Gecko user.js）置 true。
   if [ -f "$MODDIR/lib/fftrust.sh" ]; then
     log() { echo "$(date '+%F %T') $*" >> "$STATE/ghrp-ca.log"; }
     . "$MODDIR/lib/fftrust.sh"
     ff_trust
   fi
-  _svc_lock="$_RUN/ghfast-svc.lock"
-  # 引擎已在上面（hosts 之后、证书之前）后台拉起，这里只等它，别重复拉一份。
-  [ -n "$_ENGINE_PID" ] && wait "$_ENGINE_PID"
 fi
-# ---- 业务结束 ----
 
 # ---- 动态检测：退出打点（整段可删）----
 # 常驻型模块（末尾 exec 守护进程、或写成死循环）不会执行到这里，

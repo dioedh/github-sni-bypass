@@ -185,7 +185,10 @@ ca_install_all() {
     return 0
   fi
 
-  BIN="$MODDIR/bin/ghrp"
+  # 反代引擎同时也是 CA 的签发者（-init 入口），装配脚本与它之间的契约只有
+  # CA_HASH_NAME 一行。二进制名跟着模块走：本模块引擎叫 ghfast，
+  # 旧名的 ghrp 已随重建删掉，这里必须同步，否则装配直接报「缺少可执行文件」。
+  BIN="$MODDIR/bin/ghfast"
   if [ ! -x "$BIN" ]; then
     ca_log "ERROR 缺少可执行文件 $BIN，跳过 CA 安装"
     return 1

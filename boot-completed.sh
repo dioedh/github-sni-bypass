@@ -47,11 +47,22 @@ _UP=$(cut -d. -f1 /proc/uptime 2>/dev/null)
 
 # 你的逻辑写在下面。默认什么都不做。
 
-# ---- 接管：重定向规则不在这里装 ----
-# 整链由引擎自己装（src/ghfast/redirect_watch.go）：启动建一次 → 内核网络事件
-# （链路 / IPv4 地址 / IPv4 路由变化）驱动重建 → 规则为空时 30 秒补一次。
-# 这里曾经也装一次，与引擎那一路并发 -F/-A，同一批地址各加一遍（35 条变 70 条，实测），
-# 而且只给一次机会：开机那一刻没网就装 0 条、当天再不会重建。安装点只留引擎一处。
+# ---- 火狐信任层：解锁后再跑一次（用原生时机，不自造等待）----
+# service.sh 跑在 late_start 阶段，那一刻用户区（CE）还没解锁，火狐的两个开关文件读不到；
+# 本脚本由系统在 sys.boot_completed=1 之后触发（Magisk 下 MMT 还会在外面包一层
+# 等 boot_completed 的逻辑），此刻 CE 必已可用——这是火狐层唯一正确的执行时机。
+# 同一入口 ff_trust 幂等：audit 全过只记一行、不重复登记；有缺项才补装。
+# 证书系统库那侧仍由 post-fs-data.sh 负责，这里只管火狐/用户库这层。
+if [ -n "$_ID" ] && [ -f "$MODDIR/lib/fftrust.sh" ]; then
+  STATE=/data/adb/$_ID
+  export STATE
+  [ -f "$MODDIR/conf/config.conf" ] && . "$MODDIR/conf/config.conf"
+  export GHRP_MODE GHRP_ENABLE GHRP_FF_PREF
+  log() { echo "$(date '+%F %T') $*" >> "$STATE/ghrp-ca.log"; }
+  . "$MODDIR/lib/fftrust.sh"
+  ff_trust
+fi
+# ---- 火狐信任层结束 ----
 
 # ---- 自检链：模块自己跑一遍检测，结论落 run/selfcheck.txt（§38）----
 # 只在这里拉一次：Magisk 下由 service.sh 等开机完成后调本脚本，KSU / APatch 走原生
