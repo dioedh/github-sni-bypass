@@ -7,6 +7,17 @@ ColorOS 定制模块（Magisk / KernelSU）：把 GitHub 受管域名的 443 流
 - **共存**：有 AdGuardHome 就做它的上游，没有就自己独占 53
 - **安装**：面具 / KernelSU 刷 zip → 重启一次，开机数秒即生效
 
+## 支持的浏览器
+
+**只适配并验收过 Chrome 与 Firefox 两个浏览器**，其他浏览器不承诺可用。
+
+| 浏览器 | 下载（官方） | 状态 |
+| --- | --- | --- |
+| Chrome for Android | [Google Play](https://play.google.com/store/apps/details?id=com.android.chrome) ／ [官网入口](https://www.google.com/chrome/) | 已适配，TLS 与本机证书链正常 |
+| Firefox for Android | [官网下载](https://www.mozilla.org/firefox/browsers/mobile/android/) ／ [全部版本 APK](https://www.mozilla.org/firefox/all/#product-android-release) | 已适配，另登记进 Conscrypt 用户库并打开「第三方证书根」 |
+
+其余浏览器在真机实测里过不去，原因不在模块转发，在浏览器自己的证书校验：ColorOS 自带浏览器对模块 CA 直接报 `unknown certificate`（连 `github.com` 本体都拒），Edge 能完成握手但静态资源域（`github.githubassets.com` 等）的上游地址在部分网络下全部超时。这两类不属于本模块能修的范围，所以不列进支持列表。
+
 ## 功能
 
 | # | 功能 | 做什么 | 落在哪 |
