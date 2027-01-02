@@ -9,14 +9,14 @@ ColorOS 定制模块（Magisk / KernelSU）：把 GitHub 受管域名的 443 流
 
 ## 支持的浏览器
 
-**只适配并验收过 Chromium 内核（Chrome）与 Firefox 两个浏览器**，其他浏览器不承诺可用。
+**只适配并验收过 Chrome 与 Firefox 两个浏览器**，其他浏览器不承诺可用。
 
 | 浏览器 | 下载 | 状态 |
 | --- | --- | --- |
-| Chromium（Chrome 同内核） | [下载](https://piracola.github.io/ChromiumPortable/#downloads) | 已适配，TLS 与本机证书链正常 |
+| Chrome for Android（手机版） | [Google Play](https://play.google.com/store/apps/details?id=com.android.chrome) ／ [官网](https://www.google.com/chrome/) | 已适配，TLS 与本机证书链正常 |
 | Firefox for Android | [下载](https://firefox.appinn.com/) | 已适配，另登记进 Conscrypt 用户库并打开「第三方证书根」 |
 
-说明：本仓库不托管浏览器安装包，上面两个入口指向第三方下载页。模块只在真机上验证过 Chromium 内核与 Firefox 两条证书信任链路。
+说明：本仓库不托管浏览器安装包——Chrome 走官方渠道（Play 商店 / 官网），Firefox 走第三方下载页。模块只在真机上验证过 Chrome 与 Firefox 两条证书信任链路。
 
 其余浏览器在真机实测里过不去，原因不在模块转发，在浏览器自己的证书校验：ColorOS 自带浏览器对模块 CA 直接报 `unknown certificate`（连 `github.com` 本体都拒），Edge 能完成握手但静态资源域（`github.githubassets.com` 等）的上游地址在部分网络下全部超时。这两类不属于本模块能修的范围，所以不列进支持列表。
 
