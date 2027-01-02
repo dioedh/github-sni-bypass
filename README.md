@@ -39,6 +39,28 @@ ColorOS 定制模块（Magisk / KernelSU）：把 GitHub 受管域名的 443 流
 | 没有 AdGuardHome | 模块目录不存在或已 disable | 自己 bind `127.0.0.1:53`（udp+tcp）独占，解析走 `dnscrypt-proxy` |
 
 判据不靠「53 上有没有人在 listen」：AdGuard 形态下 53 上一个人都没有，它的包在 `nat` 层就被改道到自己的随机端口，按 `ss` 判会把「它在工作」误判成「没人管」。
+### 订阅把 GitHub 当追踪器拦掉时，加一行正则例外
+
+AdGuard Home 接管 53 之后按订阅名单过滤。订阅里普遍把 `collector.github.com`、`copilot-telemetry.githubusercontent.com`、部分 `*.github.io` 当追踪器或恶意页拦掉，于是换网、冷启动这类要重新解析的时刻，对应域拿不到地址，表现就是 **502**。
+
+放行只需要一行正则例外（`@@` 起头，`/github/` 按正则匹配，一条覆盖 GitHub 全族）：
+
+```
+@@/github/$important
+```
+
+路径：管理页 → 过滤器 → 自定义过滤规则 → 粘贴这一行 → 保存。管理口每次开机端口会变，实际端口看 `/data/adb/agh/bin/AdGuardHome.yaml` 里 `http:` 下的 `address`。
+
+<p align="center"><a href="docs/adguard-custom-rules.webp" title="点击查看原图"><img src="docs/adguard-custom-rules.webp" width="240" alt="AdGuard Home 自定义规则：填入 @@/github/$important 后保存"></a></p>
+
+<sub>点击缩略图查看原图。</sub>
+
+- 为什么一条够：`/github/` 按字符串匹配域名，凡是名字里带 `github` 的域全部放行——`github.com`、`githubusercontent.com`、`githubassets.com`、`githubapp.com`、`github.dev`、`github.blog`、`githubstatus.com`、`githubcopilot.com`、`github.io` 及其所有子域；订阅以后新增的 GitHub 规则同样被压住。
+- `$important` 不能省：带该修饰的例外规则优先于任何不带它的拦截规则。
+- 别写成 `@@||github.com^`：那只覆盖 `github.com` 一个注册域，`githubusercontent.com` 这些同属 GitHub 的域照样被拦。
+- 放行按字符串判定，所以只对“名字里带 github”的域生效；将来受管域里若加入不含 `github` 字样的域（如 `ghcr.io`），要另外补一条对应例外。
+- 验一下：在它的查询日志里搜 `collector-cdn.github.com` 应为“允许”，再搜 `doubleclick.net` 应仍为“拦截”——只放行 GitHub，没削弱广告拦截。
+
 
 ## 下载域镜像
 
