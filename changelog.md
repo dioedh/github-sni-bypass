@@ -1,5 +1,17 @@
 # GitHub SNI Bypass
 
+## 6 系最终版 (503)
+- 出包口径：`build.ps1` 在模块目录内打包时按封版名分支自动 +1，502 → 503，
+  实得 `version=6 系最终版 (503)` / `versionCode=503`，包名 `github-sni-bypass-6 系最终版 (503).zip`（6270681 B）。
+- 上传记录：源码 push（`main` 提交 `1be263e`）、tag `v6-系最终版`、Release「6 系最终版 · 正式版」，
+  资产 `github-sni-bypass-6.503.zip`（6270681 B，sha256 `caf731e6525ae5a97dafc7e41446a584706f0872b8bb6cf9129f078dcf1c3cb1`）与同名 `.sha256`；
+  回读三项（200 / 大小 / SHA256）一致，上传基线记 503。仓库未建 `update.json`（规范只对已有该文件的模块同步）。
+- 回滚计划（发布规范 §3.5，三件齐备）：
+  - **触发条件**：刷入后模块不加载（目录被 disable 或 `module.prop` 缺失）；真重启后 5 分钟内 `/data/adb/github-sni-bypass/run/svc.pid` 无打点；
+    `verify.sh` 九项任一 FAIL；GitHub 完全打不开且 AdGuard 侧同域解析同时异常。
+  - **回滚步骤**：面具 / KernelSU 卸载 503 → 刷回 `dist/github-sni-bypass-6 系最终预览版 (502).zip`（`dist` 历史包全保留，不自动清理）→
+    `adb reboot` 真重启一次 → `su -c 'sh /data/adb/modules/github-sni-bypass/verify.sh'` 跑九项，九项全 0 失败即回到可用。
+  - **恢复时间目标**：10 分钟内（刷回 + 一次真重启约 3 分钟，九项验收约 2 分钟）。
 ## 6 系最终版 (502)
 - 封版：`6 系最终预览版 (502)` → `6 系最终版 (502)`，`versionCode` 仍 502（括号值 = versionCode），
   包名 `github-sni-bypass-6 系最终版 (502).zip`（不带 v）；`build.ps1` 的封版名分支本来就认 `最终版`，代码不动。
