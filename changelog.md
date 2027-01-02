@@ -1,6 +1,18 @@
 # GitHub SNI Bypass
 
 ## 6 系最终版 (503)
+- 版本号不升：本次只把内置段表换成当天现拉的官方快照，仍为 `6 系最终版 (503)` / `versionCode=503`，
+  包与平台资产原地平替（规范「资产不能原地改」被用户指令覆盖，记此一笔）。
+- 内置段表换成当天现拉的官方快照：`src/ghfast/resolve.go` 的 `builtinWeb` 从 2027-01 的 14 条 web 段
+  换成 `api.github.com/meta` 现拉（2027-01-02，HTTP 200 / 181699 B）的 **IPv4 115 段**（web 键原始 117 条，剔除 2 条 IPv6）。
+  用途不变：只界定 iptables 443 接管范围，只在读不到 `state/meta.json` 时用；选路与核验池仍只认 `meta.json`。
+- 重拉命令（写进注释里，不新增脚本）：
+  `curl -s https://api.github.com/meta | jq -r '.web[] | select(test("^[0-9.]+/[0-9]+$"))'`
+  官方改段后拿输出覆盖 `builtinWeb` 即可。
+- 编译参数与上一版一致：`GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w"`
+  （`go version -m` 核对 GOARCH/GOOS/CGO/trimpath 全对）；`go vet` exit 0；`gofmt -l` 无输出。
+- 二进制核对：新旧 sha256 不同、新二进制内含新增段（`57.155.223.240/28`、`135.235.149.144/28`、`74.161.79.192/28`），
+  且不再含旧快照特有的 `20.205.243.160/28`。
 - 出包口径：`build.ps1` 在模块目录内打包时按封版名分支自动 +1，502 → 503，
   实得 `version=6 系最终版 (503)` / `versionCode=503`，包名 `github-sni-bypass-6 系最终版 (503).zip`（6270681 B）。
 - 上传记录：源码 push（`main` 提交 `1be263e`）、tag `v6-系最终版`、Release「6 系最终版 · 正式版」，
