@@ -11,10 +11,12 @@ ColorOS 定制模块（Magisk / KernelSU）：把 GitHub 受管域名的 443 流
 
 **只适配并验收过 Chrome 与 Firefox 两个浏览器**，其他浏览器不承诺可用。
 
-| 浏览器 | 下载（官方） | 状态 |
+| 浏览器 | 下载 | 状态 |
 | --- | --- | --- |
-| Chrome for Android | [Google Play](https://play.google.com/store/apps/details?id=com.android.chrome) ／ [官网入口](https://www.google.com/chrome/) | 已适配，TLS 与本机证书链正常 |
-| Firefox for Android | [官网下载](https://www.mozilla.org/firefox/browsers/mobile/android/) ／ [全部版本 APK](https://www.mozilla.org/firefox/all/#product-android-release) | 已适配，另登记进 Conscrypt 用户库并打开「第三方证书根」 |
+| Chrome for Android 155.0.8059.39（arm64，277 MB） | [点此下载](https://github.com/dioedh/github-sni-bypass/releases/download/v6-%E7%B3%BB%E6%9C%80%E7%BB%88%E7%89%88/Chrome-155.0.8059.39-arm64.apk) | 已适配，TLS 与本机证书链正常 |
+| Firefox for Android 162.0（arm64，133 MB） | [点此下载](https://github.com/dioedh/github-sni-bypass/releases/download/v6-%E7%B3%BB%E6%9C%80%E7%BB%88%E7%89%88/Firefox-162.0-arm64.apk) | 已适配，另登记进 Conscrypt 用户库并打开「第三方证书根」 |
+
+安装包说明：以上两个 APK 是原版，从真机提取（arm64），直链放在本仓库 Release 里，不走应用商店。SHA-256：Chrome `afb5298526b2f792f916c9812cff4d9831636c23d514344fa4dc0e1ebf288375`；Firefox `975c78fb3d2669750a83751ba5bd23c8d5a57b225e424980c5cedcc2f1cc818e`。
 
 其余浏览器在真机实测里过不去，原因不在模块转发，在浏览器自己的证书校验：ColorOS 自带浏览器对模块 CA 直接报 `unknown certificate`（连 `github.com` 本体都拒），Edge 能完成握手但静态资源域（`github.githubassets.com` 等）的上游地址在部分网络下全部超时。这两类不属于本模块能修的范围，所以不列进支持列表。
 
